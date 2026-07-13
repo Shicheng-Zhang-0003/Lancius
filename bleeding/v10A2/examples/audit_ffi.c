@@ -67,7 +67,20 @@ int main() {
     if (math_pass) printf("  ✅ FFI Math Verified.\n");
     else printf("  ❌ FFI Math Corrupted.\n");
 
-    lancius_graph_destroy_stable(g);
+    
+printf("\n[5/5] Testing FFI Error Boundary (Intentional Shape Mismatch)...\n");
+lancius_tensor_handle Bad_A = lancius_add_input(g, 2, 3);
+lancius_tensor_handle Bad_B = lancius_add_input(g, 2, 3); // 2x3 and 2x3 cannot be MatMuled!
+lancius_tensor_handle Bad_C = lancius_add_matmul(g, Bad_A, Bad_B);
+
+if (lancius_get_last_error() == LANCIUS_ERR_SHAPE_MISMATCH) {
+    printf("  ✅ FFI correctly caught Shape Mismatch.\n");
+    printf("  🛡️ Error String: \"%s\"\n", lancius_get_error_string(lancius_get_last_error()));
+} else {
+    printf("  ❌ FFI FAILED to catch Shape Mismatch!\n");
+}
+
+lancius_graph_destroy_stable(g);
     lancius_destroy_context(ctx);
 
     printf("\n================================================================\n");
