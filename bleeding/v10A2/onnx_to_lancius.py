@@ -256,4 +256,6 @@ def convert(onnx_path, lancius_path):
     print(f"✅ Translated {len(nodes)} nodes to {lancius_path}")
 
 if __name__ == "__main__":
-    convert("pytorch_lenet.onnx", "pytorch_lenet.lancius")
+    in_p = sys.argv[1] if len(sys.argv) > 1 else "pytorch_lenet.onnx"
+    out_p = sys.argv[2] if len(sys.argv) > 2 else "pytorch_lenet.lancius"
+    convert(in_p, out_p)
