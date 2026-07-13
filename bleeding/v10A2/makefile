@@ -28,7 +28,7 @@ train_mnist: examples/train_mnist.c liblancius.a
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(OBJS) liblancius.a train_mnist
+	rm -f $(OBJS) liblancius.a train_mnist src/runtime/lancius_memory_planner.o src/core/lancius_stable_api.o
 
 .PHONY: all clean
 
@@ -98,3 +98,7 @@ audit_threadpool_parity: examples/audit_threadpool_parity.c liblancius.a
 
 audit_nan_injection: examples/audit_nan_injection.c liblancius.a
 	$(CC) $(CFLAGS) -o $@ $< liblancius.a $(LDFLAGS) -fopenmp -lpthread
+
+# --- v10A2 Adversarial Alpha: Diamond Graph Test ---
+test_diamond_memory: examples/test_diamond_memory.c liblancius.a src/runtime/lancius_memory_planner.o
+	$(CC) $(CFLAGS) -fsanitize=address -fno-omit-frame-pointer -g -o $@ $< src/runtime/lancius_memory_planner.o liblancius.a $(LDFLAGS) -fsanitize=address

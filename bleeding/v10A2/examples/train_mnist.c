@@ -92,13 +92,8 @@ int main() {
     lancius_node* Z2 = lancius_matmul(g, H1, W2);
     lancius_node* A2 = lancius_add(g, Z2, lancius_broadcast(g, b2, BATCH_SIZE, 10));
 
-    // TRUE MSE: Scale the loss by 1/(Batch*Classes) IN THE IR GRAPH
-    // The Autodiff engine will automatically scale all gradients by 1/640!
-    lancius_node* diff = lancius_sub(g, A2, Y);
-    lancius_node* sq = lancius_mul(g, diff, diff);
-    lancius_node* sq_sum = lancius_sum(g, sq);
-    lancius_node* scale = lancius_const(g, 1.0 / (BATCH_SIZE * 10.0), 1, 1);
-    lancius_node* loss = lancius_mul(g, sq_sum, scale);
+    // V10A2 FIX: Use Cross-Entropy for Classification (Guaranteed Positive Loss)
+    lancius_node* loss = lancius_cross_entropy(g, A2, Y);
 
     printf("[3/5] Compiling Backward Pass & Scheduling Waves...\n");
     lancius_training_graph* tg = lancius_ir_autodiff(g, loss);
