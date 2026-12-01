@@ -164,8 +164,10 @@ def level_realized(algo, params, steps, rep, struct, level):
     """
     final_exact = (rep[-1] is not None
                    and F(rep[-1]) == F(steps[-1]["value"]))
-    struct_ok = all(F(struct.get(k)) == F(params[k]) for k in algo.structure_keys)
-    struct_moved = any(F(struct.get(k)) != F(params[k]) for k in algo.structure_keys)
+    struct_ok = all(_struct_val(struct.get(k)) == _struct_val(params[k])
+                    for k in algo.structure_keys)
+    struct_moved = any(_struct_val(struct.get(k)) != _struct_val(params[k])
+                       for k in algo.structure_keys)
     if level == 1.0:
         return all(rep[i] is not None and F(rep[i]) == F(s["value"])
                    for i, s in enumerate(steps)) and struct_ok
@@ -213,9 +215,12 @@ def check(algo, params, steps, rep, struct):
     for k in algo.structure_keys:
         want = params[k]
         got = struct.get(k)
-        if got is None or F(got) != want:
+        if got is None or _struct_val(got) != _struct_val(want):
             struct_ok = 0
-            d = float(abs(F(got) - want)) if got is not None else 1.0
+            try:
+                d = float(abs(_struct_val(got) - _struct_val(want)))
+            except TypeError:
+                d = 1.0
             struct_diff.append(min(d, 1e6))
     struct_rel = (sum(struct_diff) / len(struct_diff)) if struct_diff else 0.0
 
@@ -227,8 +232,23 @@ def check(algo, params, steps, rep, struct):
         got = struct.get(k)
         if got is None:
             coef_errs.append(1.0); continue
-        denom = abs(want) if want != 0 else F(1)
-        coef_errs.append(min(float(abs(F(got) - want) / denom), 1e6))
+        try:
+            want_v = _struct_val(want)
+            got_v = _struct_val(got)
+            if isinstance(want_v, tuple):
+                # list-valued key: max relative error across elements
+                if len(want_v) != len(got_v):
+                    coef_errs.append(1.0); continue
+                errs = []
+                for wv, gv in zip(want_v, got_v):
+                    d = abs(wv) if wv != 0 else F(1)
+                    errs.append(float(abs(gv - wv) / d))
+                coef_errs.append(min(max(errs), 1e6))
+            else:
+                denom = abs(want_v) if want_v != 0 else F(1)
+                coef_errs.append(min(float(abs(got_v - want_v) / denom), 1e6))
+        except TypeError:
+            coef_errs.append(1.0)
 
     # final result
     final_exp = F(steps[-1]["value"])
@@ -266,6 +286,17 @@ def check(algo, params, steps, rep, struct):
 def _log1p(x):
     import math
     return math.log1p(min(x, 1e12))
+
+
+def _struct_val(v):
+    """Convert a structure value to a comparable Fraction/tuple form.
+
+    Handles scalars (Fraction/int) and nested lists/tuples of Fractions,
+    which I7 algorithms use for coefficient vectors, matrices, etc.
+    """
+    if isinstance(v, (list, tuple)):
+        return tuple(_struct_val(x) for x in v)
+    return F(v)
 
 
 # ---------------------------------------------------------------------------
