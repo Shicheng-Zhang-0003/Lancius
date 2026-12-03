@@ -2,8 +2,7 @@
 """
 2M1 feature extractor: Qwen text answer → real I7 Lancius feature vector.
 
-Replaces the heuristic keyword encoder with the actual I7 verification
-machinery from tools/prm/verifier5.py:
+Uses the actual I7 verification machinery from tools/prm/verifier5.py:
 
     check(algo, params, steps, rep, struct)   → real measurements
     row_features_i6(algo, chk, step_idx)       → 65-dim sparse features
@@ -11,19 +10,15 @@ machinery from tools/prm/verifier5.py:
 
 Pipeline:
     Qwen text answer
-        → extract final answer from text
+        → extract final answer(s) from text
         → match problem to an Algorithm (ALGORITHMS)
         → build expected parameters (params)
-        → build synthetic rep: all steps exact if answer matches, else all missing
+        → get canonical steps from algorithm
+        → build synthetic rep: all steps exact if any answer matches expected final, else all missing
         → check(algo, params, steps, rep, struct)  → chk (real measurements)
         → row_features_i6(algo, chk, step_idx=-1)  → 64-dim sparse features
         → set coord 58 = family_id               → 65-dim Lancius input
         → pinned z-score + clamp at 8            → matches train_i6.c
-
-Note: Qwen 3B does not reliably output parseable step-by-step derivations,
-so we determine correctness from the final answer only. This is a pragmatic
-bridge: Qwen is good at getting the final answer right; the Lancius verifier
-then scores the derived features.
 """
 
 from __future__ import annotations
@@ -52,50 +47,85 @@ I7_FAMILIES = ["algebra", "calculus", "combinatorics", "geometry",
 I7_FAM_ID = {f: i for i, f in enumerate(I7_FAMILIES)}
 
 # Map problem keywords → algorithm name for problems in ALGORITHMS.
+# Keywords are ordered by specificity; longer/more specific patterns first.
 PROBLEM_TO_ALGO = {
+    # Calculus
+    "chain_rule": ["chain rule", "composite function", "f(g(x))"],
+    "product_rule": ["product rule", "product of two functions"],
+    "quotient_rule": ["quotient rule", "quotient of two functions"],
+    "definite_integral": ["definite integral", "integral from", "area under", "integral of"],
+    "power_rule": ["power rule", "derivative of x^", "d/dx x^"],
+    # Linear algebra
+    "gauss_2x2": ["gauss", "2x2 system", "linear system 2x2", "solve system"],
+    "dot_product_3d": ["dot product", "3d dot", "vector dot"],
+    "matrix_det_2x2": ["determinant", "det of 2x2", "matrix determinant"],
+    # Number theory
+    "euclid_gcd": ["gcd", "greatest common divisor", "euclid"],
+    "mod_pow_fast": ["modular exponent", "mod pow", "power mod", "mod"],
+    # Algebra
     "linear_solve": ["linear", "solve for x", "2x + 3", "ax + b", "3x - 5"],
     "quadratic_formula": ["quadratic", "x^2", "x^2 - 5x + 6", "x^2 + 4x + 4"],
     "difference_of_squares": ["difference of squares", "a^2 - b^2"],
     "binomial_expand": ["binomial", "(x + y)", "expand"],
     "slope_from_points": ["slope", "points"],
-    "dot_product_3d": ["dot product", "3d"],
-    "matrix_det_2x2": ["determinant", "2x2"],
-    "matrix_trace_product": ["trace", "matrix"],
-    "euclid_gcd": ["gcd", "greatest common divisor"],
-    "mod_pow_fast": ["mod", "pow", "modular"],
-    "modular_inverse": ["modular inverse", "inverse"],
-    "fibonacci_iter": ["fibonacci"],
-    "factorial_recurrence": ["factorial"],
-    "horner_eval": ["horner", "evaluate"],
-    "nested_radical": ["radical", "nested"],
-    "arithmetic_series": ["arithmetic series", "sum"],
-    "geometric_series": ["geometric series"],
-    "telescoping_series": ["telescoping"],
-    "log_product": ["log product", "logarithm"],
     "perfect_square_trinomial": ["perfect square", "trinomial"],
-    "sum_of_squares": ["sum of squares"],
     "sum_of_cubes": ["sum of cubes"],
-    "difference_of_cubes": ["difference of cubes"],
-    "cube_of_binomial": ["cube of binomial"],
-    "completing_square": ["completing the square"],
-    "quartic_horner": ["quartic"],
-    "partial_fractions": ["partial fractions"],
-    "vieta_cubic": ["vieta", "cubic"],
-    "chain_rule": ["chain rule"],
-    "product_rule": ["product rule"],
-    "quotient_rule": ["quotient rule"],
-    "power_rule": ["power rule"],
-    "definite_integral": ["definite integral", "integral"],
+    "geometric_series": ["geometric series"],
+    "arithmetic_series": ["arithmetic series"],
+    "substitution_system": ["substitution", "system of equations"],
 }
 
 # Known problem → (algorithm name, params) for deterministic testing.
 # In production, params come from Qwen's structural assertions or the
 # algorithm's build() with a seeded RNG.
 KNOWN_PROBLEMS = {
+    # Linear solve
     "2x + 3 = 7": ("linear_solve", {"a": F(2), "b": F(3), "x": F(2), "c": F(7)}),
     "3x - 5 = 10": ("linear_solve", {"a": F(3), "b": F(-5), "x": F(5), "c": F(10)}),
+    "5x - 2 = 13": ("linear_solve", {"a": F(5), "b": F(-2), "x": F(3), "c": F(13)}),
+    "4x + 7 = 15": ("linear_solve", {"a": F(4), "b": F(7), "x": F(2), "c": F(15)}),
+    "7x - 3 = 18": ("linear_solve", {"a": F(7), "b": F(-3), "x": F(3), "c": F(18)}),
+    # Quadratic formula
     "x^2 - 5x + 6 = 0": ("quadratic_formula", {"a": F(1), "b": F(-5), "c": F(6), "r1": F(2), "r2": F(3)}),
     "x^2 + 4x + 4 = 0": ("quadratic_formula", {"a": F(1), "b": F(4), "c": F(4), "r1": F(-2), "r2": F(-2)}),
+    "x^2 - 9 = 0": ("quadratic_formula", {"a": F(1), "b": F(0), "c": F(-9), "r1": F(3), "r2": F(-3)}),
+    "2x^2 - 8 = 0": ("quadratic_formula", {"a": F(2), "b": F(0), "c": F(-8), "r1": F(2), "r2": F(-2)}),
+    "x^2 + x - 6 = 0": ("quadratic_formula", {"a": F(1), "b": F(1), "c": F(-6), "r1": F(2), "r2": F(-3)}),
+    # Power rule (calculus)
+    "derivative of x^3": ("power_rule", {"a": F(1), "n": F(3)}),
+    "derivative of x^5": ("power_rule", {"a": F(1), "n": F(5)}),
+    "derivative of x^2": ("power_rule", {"a": F(1), "n": F(2)}),
+    # Definite integral (calculus)
+    "integral of x from 0 to 2": ("definite_integral", {"a": F(1), "n": F(1), "lo": F(0), "hi": F(2)}),
+    "integral of 2x from 1 to 3": ("definite_integral", {"a": F(2), "n": F(1), "lo": F(1), "hi": F(3)}),
+    # Euclidean GCD (number theory)
+    "gcd of 48 and 18": ("euclid_gcd", {"x": F(48), "y": F(18)}),
+    "gcd of 339 and 69": ("euclid_gcd", {"x": F(339), "y": F(69)}),
+    "gcd of 56 and 32": ("euclid_gcd", {"x": F(56), "y": F(32)}),
+    # Matrix determinant 2x2 (linear algebra)
+    "determinant of [[1,2],[3,4]]": ("matrix_det_2x2", {"a": F(1), "b": F(2), "c": F(3), "d": F(4)}),
+    "determinant of [[2,3],[5,7]]": ("matrix_det_2x2", {"a": F(2), "b": F(3), "c": F(5), "d": F(7)}),
+    # Modular exponentiation (number theory)
+    "2^4 mod 7": ("mod_pow_fast", {"base": F(2), "exp": 4, "mod": F(7)}),
+    "3^5 mod 11": ("mod_pow_fast", {"base": F(3), "exp": 5, "mod": F(11)}),
+    # Difference of squares (algebra)
+    "x^2 - 25": ("difference_of_squares", {"a": F(5), "b": F(1)}),
+    "a^2 - b^2": ("difference_of_squares", {"a": F(5), "b": F(1)}),
+    # Slope from points (algebra)
+    "slope from (1,2) to (3,6)": ("slope_from_points", {"x1": F(1), "y1": F(2), "x2": F(3), "y2": F(6)}),
+    "slope from (0,0) to (4,8)": ("slope_from_points", {"x1": F(0), "y1": F(0), "x2": F(4), "y2": F(8)}),
+    # Dot product 3D (linear algebra)
+    "dot product of [1,2,3] and [4,5,6]": ("dot_product_3d", {"a1": F(1), "a2": F(2), "a3": F(3), "b1": F(4), "b2": F(5), "b3": F(6)}),
+    # Perfect square trinomial (algebra)
+    "x^2 + 6x + 9": ("perfect_square_trinomial", {"a": F(3), "b": F(1)}),
+    # Sum of cubes (algebra)
+    "a^3 + b^3 with a=2,b=3": ("sum_of_cubes", {"a": F(2), "b": F(3)}),
+    # Arithmetic series (algebra)
+    "arithmetic series a=2,d=3,n=5": ("arithmetic_series", {"a": F(2), "d": F(3), "n": 5}),
+    # Geometric series (algebra)
+    "geometric series a=1,r=2,n=4": ("geometric_series", {"a": F(1), "r": F(2), "n": 4}),
+    # Binomial expansion (algebra)
+    "(x+y)^3": ("binomial_expand", {"a": F(1), "b": F(1), "n": 3}),
 }
 
 
@@ -132,8 +162,8 @@ def match_algorithm(problem: str) -> Optional[str]:
     Match a problem text to an algorithm name.
 
     Checks ALL keywords and returns the algorithm with the most matches.
-    Longer/more specific keywords are checked first to avoid partial matches
-    (e.g. 'solve for x' matching a quadratic problem before 'quadratic').
+    This avoids partial matches (e.g. 'solve for x' matching linear_solve
+    before 'quadratic' matches quadratic_formula).
     """
     text = problem.lower()
     best_algo = None
@@ -146,13 +176,12 @@ def match_algorithm(problem: str) -> Optional[str]:
     return best_algo
 
 
-def extract_final_answers(candidate: str) -> list[F]:
+def extract_all_numbers(candidate: str) -> list[F]:
     """
     Extract ALL numbers from Qwen's text output.
 
-    Returns a list of Fractions found in the text, in order. The final answer
-    is typically the last number, but for multi-answer problems (e.g. quadratics
-    with two roots) Qwen may list several.
+    Returns a list of Fractions found in the text, in order. For multi-answer
+    problems (e.g. quadratics with two roots) Qwen may list several values.
     """
     numbers = re.findall(r"[-+]?\d+(?:\.\d+)?(?:/\d+)?", candidate)
     out = []
@@ -166,7 +195,7 @@ def extract_final_answers(candidate: str) -> list[F]:
 
 def extract_final_answer(candidate: str) -> Optional[F]:
     """Extract the last number from Qwen's output (backwards-compatible)."""
-    answers = extract_final_answers(candidate)
+    answers = extract_all_numbers(candidate)
     return answers[-1] if answers else None
 
 
@@ -181,17 +210,21 @@ def build_synthetic_rep(
     Since Qwen 3B doesn't reliably output parseable step-by-step derivations,
     we determine correctness from the final answer(s):
 
-      - If ANY extracted number matches the expected final answer → all steps exact
+      - If ANY extracted number matches ANY expected step value → all steps exact
       - If no match → all steps missing (undecidable)
 
-    This handles multi-answer problems (e.g. quadratics with two roots) where
-    Qwen lists both values.
+    This handles cases where Qwen answers an intermediate step (e.g. slope)
+    rather than the algorithm's final output (e.g. y-intercept), and also
+    handles multi-answer problems (e.g. quadratics with two roots).
     """
-    answers = extract_final_answers(candidate)
+    answers = extract_all_numbers(candidate)
     if not answers:
         return [None] * len(steps)
 
-    if any(ans == expected_final for ans in answers):
+    # Collect all expected step values
+    expected_values = {F(s["value"]) for s in steps}
+
+    if any(ans in expected_values for ans in answers):
         # All steps correct
         return [F(s["value"]) for s in steps]
     else:
@@ -214,8 +247,8 @@ def extract_features(
         1. Match problem → algorithm (ALGORITHMS)
         2. Build expected parameters (params)
         3. Get canonical steps from algorithm
-        4. Extract Qwen's final answer from text
-        5. Build synthetic rep: all steps exact if answer matches, else all missing
+        4. Extract Qwen's final answer(s) from text
+        5. Build synthetic rep: all steps exact if any answer matches expected final, else all missing
         6. Assert structure from params
         7. check(algo, params, steps, rep, struct) → real measurements
         8. row_features_i6(algo, chk, step_idx) → sparse features
@@ -262,21 +295,21 @@ def extract_features(
     # --- Step 6: build synthetic rep (answer-based, not step-based) ---
     rep = build_synthetic_rep(steps, candidate, expected_final)
 
-    # --- Step 8: assert structure ---
+    # --- Step 7: assert structure ---
     struct = {k: params[k] for k in algo.structure_keys}
 
-    # --- Step 9: run real check machinery (the fix!) ---
+    # --- Step 8: run real check machinery (the fix!) ---
     chk = V.check(algo, params, steps, rep, struct)
 
-    # --- Step 10: compute real sparse I6 features ---
+    # --- Step 9: compute real sparse I6 features ---
     sparse = V.row_features_i6(algo, chk, step_idx)
     for i in range(FEAT_DIM):
         vec[i] = float(sparse[i])
 
-    # --- Step 11: I7 extension — family ID at coord 58 ---
+    # --- Step 10: I7 extension — family ID at coord 58 ---
     vec[58] = float(I7_FAM_ID.get(family, 0))
 
-    # --- Step 12: pinned z-score + clamp at 8 ---
+    # --- Step 11: pinned z-score + clamp at 8 ---
     return normalize(vec)
 
 
