@@ -5,7 +5,7 @@
 #include <math.h>
 #include <time.h>
 
-int test_extreme_values() {
+static int test_extreme_values(void) {
     printf("[SOAK 1] Extreme Value Fuzzing (The Infinity Hammer)...\n");
     lancius_graph* g = lancius_graph_create();
     lancius_node* X = lancius_input(g, 1, 10);
@@ -13,8 +13,8 @@ int test_extreme_values() {
     lancius_node* Z1 = lancius_matmul(g, X, W1);
     lancius_node* R1 = lancius_relu(g, Z1); (void)R1;
 
-    double* x_data = (double*)malloc(10 * sizeof(double));
-    double* w_data = (double*)calloc(100, sizeof(double));
+    double* x_data = (double *)(void *)malloc(10 * sizeof(double));
+    double* w_data = (double *)(void *)calloc(100, sizeof(double));
 
     x_data[0] = 1e15; x_data[1] = -1e15; x_data[2] = INFINITY; x_data[3] = NAN;
     for(int i=4; i<10; i++) x_data[i] = 1.0;
@@ -32,7 +32,7 @@ int test_extreme_values() {
     return 1;
 }
 
-int test_kv_cache_stress() {
+static int test_kv_cache_stress(void) {
     printf("[SOAK 2] KV-Cache Runtime Stress (v11A2, 2000 steps)...\n");
 
     size_t n_heads = 2;
@@ -75,8 +75,8 @@ int test_kv_cache_stress() {
     lancius_node* attn = lancius_attention(g, Q_in, K_in, V_in);
     lancius_node_bind_transformer_state(attn, cache);
 
-    lancius_node_bind_external(K_in, (void*)lancius_kv_cache_k_buffer(cache, NULL));
-    lancius_node_bind_external(V_in, (void*)lancius_kv_cache_v_buffer(cache, NULL));
+    lancius_node_bind_external(K_in, lancius_kv_cache_k_buffer(cache, NULL));
+    lancius_node_bind_external(V_in, lancius_kv_cache_v_buffer(cache, NULL));
 
     lancius_schedule* sched = lancius_ir_schedule(g);
     lancius_arena* scratch = lancius_arena_create(1024 * 1024);
@@ -88,9 +88,9 @@ int test_kv_cache_stress() {
         return 0;
     }
 
-    double* q = (double*)malloc(hidden_size * sizeof(double));
-    double* k = (double*)malloc(hidden_size * sizeof(double));
-    double* v = (double*)malloc(hidden_size * sizeof(double));
+    double* q = (double *)(void *)malloc(hidden_size * sizeof(double));
+    double* k = (double *)(void *)malloc(hidden_size * sizeof(double));
+    double* v = (double *)(void *)malloc(hidden_size * sizeof(double));
 
     if (!q || !k || !v) {
         printf("  ❌ FAIL: OOM allocating Q/K/V stress buffers\n");
@@ -142,7 +142,7 @@ int test_kv_cache_stress() {
     return 1;
 }
 
-int test_random_byte_injection() {
+static int test_random_byte_injection(void) {
     printf("[SOAK 3] Random Byte Injection (10,000 malformed binaries)...\n");
     srand(42);
     for(int i=0; i<10000; i++) {
@@ -164,7 +164,7 @@ int test_random_byte_injection() {
     return 1;
 }
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  LANCIUS v10S: ADVERSARIAL SOAK GAUNTLET\n");
     printf("================================================================\n");

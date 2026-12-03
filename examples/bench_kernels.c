@@ -36,6 +36,8 @@
  * Not a gate member: timing is machine-dependent and must never be able to
  * turn the suite red. Its absence from `make check` is deliberate.
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include <lancius.h>
 #include <lancius/lancius_kernels.h>
 
@@ -147,9 +149,8 @@ int main(void) {
     printf("  FLOP formulas are printed in bench_kernels.c; rates are\n");
     printf("  measurements on THIS machine, not targets and not comparisons.\n");
     printf("================================================================\n");
-    int nproc = 1;
 #ifdef _OPENMP
-    nproc = omp_get_num_procs();
+    int nproc = omp_get_num_procs();
     printf("  OpenMP: enabled, max_threads=%d, num_procs=%d\n",
            omp_get_max_threads(), nproc);
 #else

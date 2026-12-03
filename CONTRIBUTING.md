@@ -101,6 +101,13 @@ All contributions must pass:
 
 `make check-mutation` and `.github/workflows/gate.yml` run on every push.
 
+The stable release was validated across GCC 13/14/15 and Clang 18 (67/67
+strict compile-clean at `-O1` and `-O3 -mavx2 -mfma`), aarch64 cross-build
+and 32-bit x86 (`-m32`, 67/67 compile-clean). The makefile derives `-mavx2
+-mfma` from `$(CC) -dumpmachine`, so cross builds do not receive x86-only
+flags; a CMake cross build additionally needs a toolchain file setting
+`CMAKE_SYSTEM_PROCESSOR`.
+
 New primitives must carry:
 
 -   known-answer tests (exact expected values)
@@ -112,12 +119,14 @@ New primitives must carry:
 Each document owns one thing (single-owner rule):
 
 -   `README.md` — project overview and build instructions
--   `STATUS.md` — current milestone status
+-   `STATUS.md` — current release status and the live gate matrix
 -   `KNOWN_LIMITATIONS.md` — explicit boundaries
 -   `CHANGELOG.md` — per-batch fix history
+-   `docs/INDEX.md` — consolidated documentation map (entry point)
 -   `docs/ARCHITECTURE.md` — subsystem contracts
 -   `docs/DESPOT_TRUTH_V2.md` — mathematical audit
--   `docs/v12R2_SCOPE.md` — current milestone scope
+-   `docs/v12R2_SCOPE.md` — completed milestone scope, delivered as V1.2-Stable
+-   `docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md` — stable release notes
 -   `SECURITY.md` — security policy and improvements
 -   `CONTRIBUTING.md` — this file
 

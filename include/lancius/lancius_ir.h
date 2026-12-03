@@ -271,8 +271,8 @@ void lancius_graph_sync_runtime_to_legacy(lancius_graph* g);
 void lancius_node_set_owner(lancius_node* n, lancius_memory_owner owner);
 lancius_memory_owner lancius_node_get_owner(const lancius_node* n);
 
-void lancius_node_bind_external(lancius_node* n, void* data);
-void lancius_node_bind_external_int8(lancius_node* n, int8_t* data);
+void lancius_node_bind_external(lancius_node* n, const void* data);
+void lancius_node_bind_external_int8(lancius_node* n, const int8_t* data);
 
 void lancius_node_bind_owned_heap(lancius_node* n, void* data);
 void lancius_node_bind_owned_heap_int8(lancius_node* n, int8_t* data);

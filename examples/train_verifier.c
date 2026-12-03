@@ -133,7 +133,7 @@ static corpus load(const char* dir, const char* split, size_t feat,
     snprintf(p, sizeof p, "%s/%s.X.bin", dir, split);
     c.n = n_expect;
     size_t xb = c.n*feat*sizeof(double);
-    c.X = (double*)read_bin(p, xb, "X");
+    c.X = (double *)(void *)read_bin(p, xb, "X");
     /* Poison-row guard: NaN/Inf features kill training silently otherwise. */
     for (size_t i = 0; i < c.n*feat; i++)
         if (!isfinite(c.X[i])) {
@@ -165,17 +165,17 @@ static size_t nparams(void){
 }
 
 static void minit(model* m){
-    m->W1=(double*)xcalloc(FEAT*H1,8,"W1");  m->b1=(double*)xcalloc(H1,8,"b1");
-    m->W2=(double*)xcalloc(H1*H2,8,"W2");    m->b2=(double*)xcalloc(H2,8,"b2");
-    m->W3=(double*)xcalloc(H2*NCLASS,8,"W3");m->b3=(double*)xcalloc(NCLASS,8,"b3");
-    m->mW1=(double*)xcalloc(FEAT*H1,8,"mW1");m->mb1=(double*)xcalloc(H1,8,"mb1");
-    m->mW2=(double*)xcalloc(H1*H2,8,"mW2");  m->mb2=(double*)xcalloc(H2,8,"mb2");
-    m->mW3=(double*)xcalloc(H2*NCLASS,8,"mW3");m->mb3=(double*)xcalloc(NCLASS,8,"mb3");
-    m->gW1=(double*)xcalloc(FEAT*H1,8,"gW1");m->gb1=(double*)xcalloc(H1,8,"gb1");
-    m->gW2=(double*)xcalloc(H1*H2,8,"gW2");  m->gb2=(double*)xcalloc(H2,8,"gb2");
-    m->gW3=(double*)xcalloc(H2*NCLASS,8,"gW3");m->gb3=(double*)xcalloc(NCLASS,8,"gb3");
-    m->Xb=(double*)xcalloc(BATCH*FEAT,8,"Xb");
-    m->Tb=(double*)xcalloc(BATCH*NCLASS,8,"Tb");
+    m->W1=(double *)(void *)xcalloc(FEAT*H1,8,"W1");  m->b1=(double *)(void *)xcalloc(H1,8,"b1");
+    m->W2=(double *)(void *)xcalloc(H1*H2,8,"W2");    m->b2=(double *)(void *)xcalloc(H2,8,"b2");
+    m->W3=(double *)(void *)xcalloc(H2*NCLASS,8,"W3");m->b3=(double *)(void *)xcalloc(NCLASS,8,"b3");
+    m->mW1=(double *)(void *)xcalloc(FEAT*H1,8,"mW1");m->mb1=(double *)(void *)xcalloc(H1,8,"mb1");
+    m->mW2=(double *)(void *)xcalloc(H1*H2,8,"mW2");  m->mb2=(double *)(void *)xcalloc(H2,8,"mb2");
+    m->mW3=(double *)(void *)xcalloc(H2*NCLASS,8,"mW3");m->mb3=(double *)(void *)xcalloc(NCLASS,8,"mb3");
+    m->gW1=(double *)(void *)xcalloc(FEAT*H1,8,"gW1");m->gb1=(double *)(void *)xcalloc(H1,8,"gb1");
+    m->gW2=(double *)(void *)xcalloc(H1*H2,8,"gW2");  m->gb2=(double *)(void *)xcalloc(H2,8,"gb2");
+    m->gW3=(double *)(void *)xcalloc(H2*NCLASS,8,"gW3");m->gb3=(double *)(void *)xcalloc(NCLASS,8,"gb3");
+    m->Xb=(double *)(void *)xcalloc(BATCH*FEAT,8,"Xb");
+    m->Tb=(double *)(void *)xcalloc(BATCH*NCLASS,8,"Tb");
     double s1=sqrt(2.0/((double)FEAT+(double)H1));
     double s2=sqrt(2.0/((double)H1+(double)H2));
     double s3=sqrt(2.0/((double)H2+(double)NCLASS));
@@ -304,8 +304,8 @@ static void apply_step(model* m, double lr){
 static void fwd_logits(const model* m,const double* X,size_t n,double* z){
     #pragma omp parallel
     {
-        double* hid1=(double*)malloc(H1*sizeof(double));
-        double* hid2=(double*)malloc(H2*sizeof(double));
+        double* hid1=(double *)(void *)malloc(H1*sizeof(double));
+        double* hid2=(double *)(void *)malloc(H2*sizeof(double));
         if(!hid1||!hid2) die("fwd tmp");
         #pragma omp for schedule(static)
         for(size_t i=0;i<n;i++){
@@ -338,7 +338,7 @@ typedef struct {
 
 static void eval_split(met* mo, met* ms, const model* md,
                        const double* X, const int* L, const int* S, size_t n){
-    double* z=(double*)malloc(n*NCLASS*sizeof(double));
+    double* z=(double *)(void *)malloc(n*NCLASS*sizeof(double));
     if(!z) die("eval z");
     fwd_logits(md,X,n,z);
     memset(mo,0,sizeof *mo); memset(ms,0,sizeof *ms);
@@ -494,7 +494,7 @@ static int verify_lancius(const char* path, const model* m,
                lancius_graph_destroy(g); return -1; }
     lancius_arena* ar = lancius_arena_create(256u*1024u*1024u);
     if (!ar) { lancius_graph_destroy(g); return -1; }
-    lancius_node_bind_external(Xn, (double*)X);
+    lancius_node_bind_external(Xn, X);
     lancius_schedule* sch = lancius_ir_schedule(g);
     if (!sch) { lancius_arena_destroy(ar); lancius_graph_destroy(g); return -1; }
     lancius_schedule_execute(sch, ar);
@@ -524,7 +524,7 @@ static int verify_lancius(const char* path, const model* m,
                 lancius_schedule_destroy(sch); lancius_arena_destroy(ar);
                 lancius_graph_destroy(g); return -1; }
     double worst = 0.0;
-    double* ref = (double*)malloc(n*NCLASS*sizeof(double));
+    double* ref = (double *)(void *)malloc(n*NCLASS*sizeof(double));
     if (!ref) { fprintf(stderr, "oom verify\n"); return -1; }
     fwd_logits(m, X, n, ref);
     for (size_t i = 0; i < n*NCLASS; i++) {
@@ -545,11 +545,11 @@ static void gradcheck(void){
     size_t save_batch = BATCH;
     BATCH = n;
     model m; memset(&m,0,sizeof m);
-    m.W1=(double*)xcalloc(FEAT*H1,8,"gW1"); m.b1=(double*)xcalloc(H1,8,"gb1");
-    m.W2=(double*)xcalloc(H1*H2,8,"gW2");   m.b2=(double*)xcalloc(H2,8,"gb2");
-    m.W3=(double*)xcalloc(H2*NCLASS,8,"gW3");m.b3=(double*)xcalloc(NCLASS,8,"gb3");
-    m.Xb=(double*)xcalloc(BATCH*FEAT,8,"gXb");
-    m.Tb=(double*)xcalloc(BATCH*NCLASS,8,"gTb");
+    m.W1=(double *)(void *)xcalloc(FEAT*H1,8,"gW1"); m.b1=(double *)(void *)xcalloc(H1,8,"gb1");
+    m.W2=(double *)(void *)xcalloc(H1*H2,8,"gW2");   m.b2=(double *)(void *)xcalloc(H2,8,"gb2");
+    m.W3=(double *)(void *)xcalloc(H2*NCLASS,8,"gW3");m.b3=(double *)(void *)xcalloc(NCLASS,8,"gb3");
+    m.Xb=(double *)(void *)xcalloc(BATCH*FEAT,8,"gXb");
+    m.Tb=(double *)(void *)xcalloc(BATCH*NCLASS,8,"gTb");
     double* X = m.Xb;                 /* bindings read these in place */
     int*    L =(int*)xcalloc(n,8,"gL");
     rseed(SEED^0x5EEDu);
@@ -569,7 +569,7 @@ static void gradcheck(void){
     lancius_schedule_execute(BS, ARENA);
     if (lancius_get_error()!=LANCIUS_ERROR_OK) die("gc execute");
     lancius_clear_error();
-    double* GW=(double*)xcalloc(H1*H2,8,"gcGW");
+    double* GW=(double *)(void *)xcalloc(H1*H2,8,"gcGW");
     lancius_node* gn = TG->grad_nodes[NW2->id];
     if(!gn||!gn->runtime_data) die("gc grad");
     memcpy(GW, gn->runtime_data, H1*H2*8);
@@ -578,8 +578,8 @@ static void gradcheck(void){
     lancius_arena_destroy(ARENA); ARENA=NULL;
 
     /* central differences of mean-CE in plain fp64 */
-    double* h1=(double*)xcalloc(H1,8,"gc h1");
-    double* h2=(double*)xcalloc(H2,8,"gc h2");
+    double* h1=(double *)(void *)xcalloc(H1,8,"gc h1");
+    double* h2=(double *)(void *)xcalloc(H2,8,"gc h2");
     double ce=0;
     #define FORWARD_CE(M) do{ \
         ce=0; \
@@ -691,8 +691,8 @@ int main(int argc, char** argv){
     }
     size_t nval=(size_t)(VALFRAC*(double)tr.n), nfit=tr.n-nval;
 
-    double* mu=(double*)xcalloc(FEAT,8,"mu");
-    double* sd=(double*)xcalloc(FEAT,8,"sd");
+    double* mu=(double *)(void *)xcalloc(FEAT,8,"mu");
+    double* sd=(double *)(void *)xcalloc(FEAT,8,"sd");
     for(size_t q=0;q<nfit;q++){ size_t i=idx[q];
         for(size_t k=0;k<FEAT;k++) mu[k]+=tr.X[i*FEAT+k]; }
     for(size_t k=0;k<FEAT;k++) mu[k]/=(double)nfit;
@@ -729,7 +729,7 @@ int main(int argc, char** argv){
     tgraph_build(&m);
 
     /* val split kept contiguous for eval */
-    double* valX=(double*)xcalloc(nval*FEAT,8,"valX");
+    double* valX=(double *)(void *)xcalloc(nval*FEAT,8,"valX");
     int* valL=(int*)xcalloc(nval,8,"valL");
     int* valS=(int*)xcalloc(nval,8,"valS");
     for(size_t q=0;q<nval;q++){
@@ -854,7 +854,7 @@ int main(int argc, char** argv){
             fclose(mf);
             int* nrows=(int*)xcalloc((size_t)nalgo,sizeof(int),"nrows");
             int* nok  =(int*)xcalloc((size_t)nalgo,sizeof(int),"nok");
-            double* z=(double*)malloc(te.n*NCLASS*8);
+            double* z=(double *)(void *)malloc(te.n*NCLASS*8);
             if (z) {
                 fwd_logits(&m,te.X,te.n,z);
                 for(size_t i=0;i<te.n;i++){

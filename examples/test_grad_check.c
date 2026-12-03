@@ -7,7 +7,7 @@
 #define EPS 1e-5
 #define TOL 1e-4
 
-double compute_loss(lancius_schedule* sched, lancius_arena* scratch, lancius_node* loss_node) {
+static double compute_loss(lancius_schedule* sched, lancius_arena* scratch, lancius_node* loss_node) {
     for(uint32_t w=0; w<sched->wave_count; w++) {
         for(uint32_t k=0; k<sched->waves[w].node_count; k++) {
             lancius_node* n = sched->waves[w].nodes[k];
@@ -24,7 +24,7 @@ double compute_loss(lancius_schedule* sched, lancius_arena* scratch, lancius_nod
     return l;
 }
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  Lancius: FINITE DIFFERENCE GRADIENT CHECKER (RED TEAM)    \n");
     printf("================================================================\n\n");

@@ -566,9 +566,11 @@ static int cmd_demo(void) {
     }
     printf("-- step 2/2: run %s (static, zero fill) --\n", model);
     {
+        char a_mode[] = "--mode", a_static[] = "static", a_fill[] = "--fill";
+        char a_zero[] = "zero", a_show[] = "--show", a_eight[] = "8";
         char *av[7];
-        av[0] = model; av[1] = "--mode"; av[2] = "static"; av[3] = "--fill";
-        av[4] = "zero"; av[5] = "--show"; av[6] = "8";
+        av[0] = (char*)model; av[1] = a_mode; av[2] = a_static; av[3] = a_fill;
+        av[4] = a_zero; av[5] = a_show; av[6] = a_eight;
         rc = cmd_run(7, av);
     }
     if (rc != 0) {
@@ -608,8 +610,9 @@ static int cmd_quickstart(void) {
     if (!tui_read(buf, sizeof(buf))) return 0;
     if (buf[0] == '0') return 0;
     {
+        char verifier[] = "verifier";
         char *av[1];
-        av[0] = "verifier";
+        av[0] = verifier;
         cmd_train(1, av);
     }
     printf("\n");
@@ -708,9 +711,10 @@ static int cmd_datasets(int argc, char **argv) {
             return 1;
         }
         {
+            char py[] = "python3", script[] = "tools/data/manage_datasets.py", dl[] = "download";
             char *xa[5];
-            xa[0] = "python3"; xa[1] = "tools/data/manage_datasets.py";
-            xa[2] = "download"; xa[3] = argv[1]; xa[4] = NULL;
+            xa[0] = py; xa[1] = script;
+            xa[2] = dl; xa[3] = argv[1]; xa[4] = NULL;
             return run_argv(xa[0], xa);
         }
     }
@@ -721,22 +725,24 @@ static int cmd_datasets(int argc, char **argv) {
             return 1;
         }
         {
+            char prog[] = "./distill_prm800k", st[] = "--selftest";
             char *selftest[3];
-            selftest[0] = "./distill_prm800k";
-            selftest[1] = "--selftest";
+            selftest[0] = prog;
+            selftest[1] = st;
             selftest[2] = NULL;
             if (run_argv(selftest[0], selftest) != 0) return 1;
         }
         if (argc > 1) {
             /* Despot truth: overlong args truncated then RAN (was: ignored
              * snprintf return). Fail instead; exec (no shell) kills injection. */
+            char prog[] = "./distill_prm800k";
             char *xa[256];
             int i, ac = 0;
             if (argc - 1 > 250) {
                 printf("FAIL: too many distill args (%d)\n", argc - 1);
                 return 1;
             }
-            xa[ac++] = "./distill_prm800k";
+            xa[ac++] = prog;
             for (i = 1; i < argc; i++) {
                 if (strlen(argv[i]) > 1024) {
                     printf("FAIL: distill arg too long\n");
@@ -973,7 +979,7 @@ static int cmd_run(int argc, char **argv) {
     double *owned[256] = {0};
     lancius_arena *scratch_keep = NULL;
     void *static_buf = NULL;
-    lancius_node *out = NULL;
+    const lancius_node *out = NULL;
     uint32_t k;
     int rc = 0;
     for (i = 0; i < argc; i++) {
@@ -1201,7 +1207,7 @@ static int cmd_run(int argc, char **argv) {
     /* output: CE-logits convention else last computed node */
     for (k = 0; k < g->node_count; k++) {
         if (g->nodes[k]->op == LANCIUS_OP_CROSS_ENTROPY && g->nodes[k]->input_count > 0) {
-            out = (lancius_node *)g->nodes[k]->inputs[0];
+            out = g->nodes[k]->inputs[0];
             break;
         }
     }
@@ -1307,12 +1313,14 @@ static int cmd_eval(int argc, char **argv) {
         return 1;
     }
     {
+        char modelbuf[512], a_mode[] = "--mode", a_fill[] = "--fill", a_zero[] = "zero";
         char *sub[5];
         char modebuf[16];
+        snprintf(modelbuf, sizeof(modelbuf), "%s", model);
         snprintf(modebuf, sizeof(modebuf), "%s", mode);
-        sub[0] = (char*)model;
-        sub[1] = (char*)"--mode"; sub[2] = modebuf;
-        sub[3] = (char*)"--fill"; sub[4] = (char*)"zero";
+        sub[0] = modelbuf;
+        sub[1] = a_mode; sub[2] = modebuf;
+        sub[3] = a_fill; sub[4] = a_zero;
         int rc = cmd_run(5, sub);
         if (rc != 0) { printf("FAIL: eval run failed\n"); return rc; }
     }
@@ -1371,8 +1379,9 @@ static int cmd_convert(int argc, char **argv) {
         }
         {
             /* Despot truth: no shell (was: injection via filenames). */
+            char py[] = "python3", script[] = "tools/onnx/onnx_to_lancius.py";
             char *xa[5];
-            xa[0] = "python3"; xa[1] = "tools/onnx/onnx_to_lancius.py";
+            xa[0] = py; xa[1] = script;
             xa[2] = argv[1]; xa[3] = argv[2]; xa[4] = NULL;
             return run_argv(xa[0], xa);
         }
@@ -1395,8 +1404,9 @@ static int cmd_convert(int argc, char **argv) {
             return 1;
         }
         {
+            char py[] = "python3", script[] = "tools/onnx/export_lancius_onnx.py";
             char *xa[5];
-            xa[0] = "python3"; xa[1] = "tools/onnx/export_lancius_onnx.py";
+            xa[0] = py; xa[1] = script;
             xa[2] = argv[1]; xa[3] = argv[2]; xa[4] = NULL;
             return run_argv(xa[0], xa);
         }
@@ -1430,14 +1440,15 @@ static int cmd_export(int argc, char **argv) {
     }
     /* Despot truth: no shell + no silent truncation (was: both). */
     {
+        char py[] = "python3", script[] = "tools/onnx/export_lancius_pytorch.py";
         char *xa[256];
         int ac = 0;
         if (argc > 250) {
             printf("FAIL: too many export args (%d)\n", argc);
             return 1;
         }
-        xa[ac++] = "python3";
-        xa[ac++] = "tools/onnx/export_lancius_pytorch.py";
+        xa[ac++] = py;
+        xa[ac++] = script;
         for (i = 1; i < argc; i++) {
             if (strlen(argv[i]) > 1024) {
                 printf("FAIL: export arg too long\n");
@@ -1478,8 +1489,9 @@ static void print_verb_help(const char *verb) {
         return;
     }
     if (strcmp(verb, "datasets") == 0) {
+        char help[] = "help";
         char *av[1];
-        av[0] = "help";
+        av[0] = help;
         cmd_datasets(1, av);
         return;
     }
@@ -1660,6 +1672,7 @@ static int tui_do_datasets(void) {
     }
     if (strcmp(a, "pull") == 0) {
         int net;
+        char pull[] = "pull";
         if (!tui_prompt("target (mnist|cifar10|vision|prm800k|all) [vision]", b, sizeof(b))) return 0;
         if (!b[0]) snprintf(b, sizeof(b), "vision");
         if (tui_back_word(b)) return 0;
@@ -1672,13 +1685,14 @@ static int tui_do_datasets(void) {
             printf("network: offline — pull needs network. Cached data (status) still works.\n");
             return 1;
         }
-        av[0] = "pull";
+        av[0] = pull;
         av[1] = b;
         av[2] = NULL;
         return cmd_datasets(2, av);
     }
     if (strcmp(a, "distill") == 0) {
-        av[0] = "distill";
+        char distill[] = "distill";
+        av[0] = distill;
         return cmd_datasets(1, av);
     }
     printf("unknown datasets command '%s' (list|status|pull|distill)\n", a);
@@ -1715,6 +1729,7 @@ static int tui_do_train(void) {
 
 static int tui_do_run(void) {
     char m[512], mode[64], fill[64], topk[64], show[64];
+    char a_mode[] = "--mode", a_fill[] = "--fill", a_topk[] = "--topk", a_show[] = "--show";
     char *av[11];
     int ac = 0;
     if (!tui_prompt("model path [test_model.lancius]", m, sizeof(m))) return 0;
@@ -1742,10 +1757,10 @@ static int tui_do_run(void) {
     if (tui_back_word(show)) return 0;
     /* Despot truth: the show answer was prompted then dropped (stayed 16). */
     av[ac++] = m;
-    av[ac++] = "--mode"; av[ac++] = mode;
-    av[ac++] = "--fill"; av[ac++] = fill;
-    av[ac++] = "--topk"; av[ac++] = topk;
-    av[ac++] = "--show"; av[ac++] = show;
+    av[ac++] = a_mode; av[ac++] = mode;
+    av[ac++] = a_fill; av[ac++] = fill;
+    av[ac++] = a_topk; av[ac++] = topk;
+    av[ac++] = a_show; av[ac++] = show;
     return cmd_run(ac, av);
 }
 
@@ -1761,8 +1776,9 @@ static int tui_do_info(void) {
     }
     if (!tui_prompt("list every node? (yes|no) [no]", yn, sizeof(yn))) return 0;
     if (strcmp(yn, "yes") == 0 || strcmp(yn, "y") == 0) {
+        char nodes[] = "--nodes";
         av[0] = m;
-        av[1] = "--nodes";
+        av[1] = nodes;
         return cmd_info(2, av);
     }
     av[0] = m;
@@ -1776,27 +1792,30 @@ static int tui_do_convert(void) {
     if (!kind[0]) snprintf(kind, sizeof(kind), "onnx2lancius");
     if (tui_back_word(kind)) return 0;
     if (strcmp(kind, "onnx2lancius") == 0) {
+        char dir[] = "onnx2lancius";
         if (!tui_prompt("in.onnx", a, sizeof(a))) return 0;
         if (tui_back_word(a)) return 0;
         if (!tui_prompt("out.lancius", b, sizeof(b))) return 0;
         if (tui_back_word(b)) return 0;
-        av[0] = "onnx2lancius";
+        av[0] = dir;
         av[1] = a;
         av[2] = b;
         return cmd_convert(3, av);
     }
     if (strcmp(kind, "lancius2onnx") == 0) {
+        char dir[] = "lancius2onnx";
         if (!tui_prompt("in.lancius", a, sizeof(a))) return 0;
         if (tui_back_word(a)) return 0;
         if (!tui_prompt("out.onnx", b, sizeof(b))) return 0;
         if (tui_back_word(b)) return 0;
-        av[0] = "lancius2onnx";
+        av[0] = dir;
         av[1] = a;
         av[2] = b;
         return cmd_convert(3, av);
     }
     if (strcmp(kind, "pytorch") == 0) {
         char c[512];
+        char py[] = "pytorch", onnx[] = "--onnx";
         char *avx[5];
         int acx = 0;
         if (!tui_prompt("in.lancius", a, sizeof(a))) return 0;
@@ -1804,11 +1823,11 @@ static int tui_do_convert(void) {
         if (!tui_prompt("out.py", b, sizeof(b))) return 0;
         if (tui_back_word(b)) return 0;
         if (!tui_prompt("also onnx path (empty=skip)", c, sizeof(c))) return 0;
-        avx[acx++] = "pytorch";
+        avx[acx++] = py;
         avx[acx++] = a;
         avx[acx++] = b;
         if (c[0]) {
-            avx[acx++] = "--onnx";
+            avx[acx++] = onnx;
             avx[acx++] = c;
         }
         return cmd_export(acx, avx);

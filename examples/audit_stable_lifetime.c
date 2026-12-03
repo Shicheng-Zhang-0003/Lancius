@@ -15,9 +15,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Test-only diagnostic exported by the static library. */
-extern size_t lancius_debug_live_handle_count(void);
-
 static int checks = 0;
 static int failures = 0;
 

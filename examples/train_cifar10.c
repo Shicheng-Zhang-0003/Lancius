@@ -27,19 +27,13 @@ double lr = 0.0003; // V12 Safe LR // V10: Bumped LR for He Init
 
 /* Despot truth: unchecked fread/system (was: truncated bins trained on
  * uninit bytes, failed downloads proceeded anyway). */
-uint32_t read_int(FILE* f) {
-    uint8_t b[4];
-    if (!f || fread(b, 1, 4, f) != 4) { fprintf(stderr, "FATAL: truncated read\n"); exit(1); }
-    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | (uint32_t)b[3];
-}
-
 static int cifar_step(const char* cmd) {
     int rc = system(cmd);
     if (rc != 0) { fprintf(stderr, "FATAL: step failed (%d): %s\n", rc, cmd); return 0; }
     return 1;
 }
 
-void download_cifar10() {
+static void download_cifar10(void) {
     if (access("datasets/cifar10/cifar-10-batches-bin/data_batch_1.bin", F_OK) == 0) return;
     printf("[1/5] Downloading CIFAR-10 Binary Dataset...\n");
     if (!cifar_step("curl -s -L https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz -o datasets/cifar10/cifar-10-binary.tar.gz")) exit(1);
@@ -63,7 +57,7 @@ void download_cifar10() {
     if (access("datasets/cifar10/cifar-10-batches-bin/data_batch_1.bin", F_OK) != 0) { fprintf(stderr, "FATAL: CIFAR-10 download incomplete\n"); exit(1); }
 }
 
-void load_cifar10(uint8_t* X, uint8_t* Y, const char** files, int num_files) {
+static void load_cifar10(uint8_t* X, uint8_t* Y, const char** files, int num_files) {
     int offset = 0;
     for(int f=0; f<num_files; f++) {
         FILE* fp = fopen(files[f], "rb");
@@ -78,7 +72,7 @@ void load_cifar10(uint8_t* X, uint8_t* Y, const char** files, int num_files) {
 }
 
 // V10: He Initialization (Kaiming) for ReLU networks
-void he_init(double* w, size_t total_elements, size_t fan_in) {
+static void he_init(double* w, size_t total_elements, size_t fan_in) {
     double std_dev = sqrt(2.0 / fan_in);
     for(size_t i=0; i<total_elements; i++) {
         double u1 = ((double)rand() + 1.0) / ((double)RAND_MAX + 2.0);
@@ -88,16 +82,16 @@ void he_init(double* w, size_t total_elements, size_t fan_in) {
     }
 }
 
-void adam_step(double* w, double* g, double* m, double* v, size_t sz, double lr, double b1, double b2, double eps, int t) {
+static void adam_step(double* w, double* g, double* m, double* v, size_t sz, double step_lr, double b1, double b2, double eps, int t) {
     double bc1 = 1.0 - pow(b1, t); double bc2 = 1.0 - pow(b2, t);
     for(size_t i=0; i<sz; i++) {
         m[i] = b1 * m[i] + (1.0 - b1) * g[i];
         v[i] = b2 * v[i] + (1.0 - b2) * g[i] * g[i];
-        w[i] -= lr * (m[i] / bc1) / (sqrt(v[i] / bc2) + eps);
+        w[i] -= step_lr * (m[i] / bc1) / (sqrt(v[i] / bc2) + eps);
     }
 }
 
-int main() {
+int main(void) {
     srand(42);
     printf("================================================================\n");
     printf("  Lancius: CIFAR-10 Notepad (Same Padding + He Init)         \n");
@@ -154,29 +148,29 @@ int main() {
     lancius_node* Y = lancius_input(g, BATCH_SIZE, 10);
     lancius_node* loss = lancius_cross_entropy(g, A2, Y);
 
-    double* x_batch = (double*)calloc(BATCH_SIZE * 3072, sizeof(double)); CIFAR_NEED(x_batch, "x_batch");
-    double* y_batch = (double*)calloc(BATCH_SIZE * 10, sizeof(double)); CIFAR_NEED(y_batch, "y_batch");
+    double* x_batch = (double *)(void *)calloc(BATCH_SIZE * 3072, sizeof(double)); CIFAR_NEED(x_batch, "x_batch");
+    double* y_batch = (double *)(void *)calloc(BATCH_SIZE * 10, sizeof(double)); CIFAR_NEED(y_batch, "y_batch");
 
-    double* w1 = (double*)calloc(16*3*5*5, sizeof(double)); CIFAR_NEED(w1, "w1"); he_init(w1, 16*3*5*5, 3*5*5);
-    double* w2 = (double*)calloc(32*16*5*5, sizeof(double)); CIFAR_NEED(w2, "w2"); he_init(w2, 32*16*5*5, 16*5*5);
-    double* w3 = (double*)calloc(2048*120, sizeof(double)); CIFAR_NEED(w3, "w3"); he_init(w3, 2048*120, 2048);
-    double* b1_d = (double*)calloc(120, sizeof(double)); CIFAR_NEED(b1_d, "b1");
-    double* w4 = (double*)calloc(120*10, sizeof(double)); CIFAR_NEED(w4, "w4"); he_init(w4, 120*10, 120);
-    double* b2_d = (double*)calloc(10, sizeof(double)); CIFAR_NEED(b2_d, "b2");
+    double* w1 = (double *)(void *)calloc(16*3*5*5, sizeof(double)); CIFAR_NEED(w1, "w1"); he_init(w1, 16*3*5*5, 3*5*5);
+    double* w2 = (double *)(void *)calloc(32*16*5*5, sizeof(double)); CIFAR_NEED(w2, "w2"); he_init(w2, 32*16*5*5, 16*5*5);
+    double* w3 = (double *)(void *)calloc(2048*120, sizeof(double)); CIFAR_NEED(w3, "w3"); he_init(w3, 2048*120, 2048);
+    double* b1_d = (double *)(void *)calloc(120, sizeof(double)); CIFAR_NEED(b1_d, "b1");
+    double* w4 = (double *)(void *)calloc(120*10, sizeof(double)); CIFAR_NEED(w4, "w4"); he_init(w4, 120*10, 120);
+    double* b2_d = (double *)(void *)calloc(10, sizeof(double)); CIFAR_NEED(b2_d, "b2");
 
-    double* m_w1 = (double*)calloc(16*3*5*5, sizeof(double)); CIFAR_NEED(m_w1, "m_w1"); double* v_w1 = (double*)calloc(16*3*5*5, sizeof(double)); CIFAR_NEED(v_w1, "v_w1");
-    double* m_w2 = (double*)calloc(32*16*5*5, sizeof(double)); CIFAR_NEED(m_w2, "m_w2"); double* v_w2 = (double*)calloc(32*16*5*5, sizeof(double)); CIFAR_NEED(v_w2, "v_w2");
-    double* m_w3 = (double*)calloc(2048*120, sizeof(double)); CIFAR_NEED(m_w3, "m_w3"); double* v_w3 = (double*)calloc(2048*120, sizeof(double)); CIFAR_NEED(v_w3, "v_w3");
-    double* m_b1 = (double*)calloc(120, sizeof(double)); CIFAR_NEED(m_b1, "m_b1"); double* v_b1 = (double*)calloc(120, sizeof(double)); CIFAR_NEED(v_b1, "v_b1");
-    double* m_w4 = (double*)calloc(120*10, sizeof(double)); CIFAR_NEED(m_w4, "m_w4"); double* v_w4 = (double*)calloc(120*10, sizeof(double)); CIFAR_NEED(v_w4, "v_w4");
-    double* m_b2 = (double*)calloc(10, sizeof(double)); CIFAR_NEED(m_b2, "m_b2"); double* v_b2 = (double*)calloc(10, sizeof(double)); CIFAR_NEED(v_b2, "v_b2");
+    double* m_w1 = (double *)(void *)calloc(16*3*5*5, sizeof(double)); CIFAR_NEED(m_w1, "m_w1"); double* v_w1 = (double *)(void *)calloc(16*3*5*5, sizeof(double)); CIFAR_NEED(v_w1, "v_w1");
+    double* m_w2 = (double *)(void *)calloc(32*16*5*5, sizeof(double)); CIFAR_NEED(m_w2, "m_w2"); double* v_w2 = (double *)(void *)calloc(32*16*5*5, sizeof(double)); CIFAR_NEED(v_w2, "v_w2");
+    double* m_w3 = (double *)(void *)calloc(2048*120, sizeof(double)); CIFAR_NEED(m_w3, "m_w3"); double* v_w3 = (double *)(void *)calloc(2048*120, sizeof(double)); CIFAR_NEED(v_w3, "v_w3");
+    double* m_b1 = (double *)(void *)calloc(120, sizeof(double)); CIFAR_NEED(m_b1, "m_b1"); double* v_b1 = (double *)(void *)calloc(120, sizeof(double)); CIFAR_NEED(v_b1, "v_b1");
+    double* m_w4 = (double *)(void *)calloc(120*10, sizeof(double)); CIFAR_NEED(m_w4, "m_w4"); double* v_w4 = (double *)(void *)calloc(120*10, sizeof(double)); CIFAR_NEED(v_w4, "v_w4");
+    double* m_b2 = (double *)(void *)calloc(10, sizeof(double)); CIFAR_NEED(m_b2, "m_b2"); double* v_b2 = (double *)(void *)calloc(10, sizeof(double)); CIFAR_NEED(v_b2, "v_b2");
 
-    double* grad_w1 = (double*)calloc(16*3*5*5, sizeof(double)); CIFAR_NEED(grad_w1, "grad_w1");
-    double* grad_w2 = (double*)calloc(32*16*5*5, sizeof(double)); CIFAR_NEED(grad_w2, "grad_w2");
-    double* grad_w3 = (double*)calloc(2048*120, sizeof(double)); CIFAR_NEED(grad_w3, "grad_w3");
-    double* grad_b1 = (double*)calloc(120, sizeof(double)); CIFAR_NEED(grad_b1, "grad_b1");
-    double* grad_w4 = (double*)calloc(120*10, sizeof(double)); CIFAR_NEED(grad_w4, "grad_w4");
-    double* grad_b2 = (double*)calloc(10, sizeof(double)); CIFAR_NEED(grad_b2, "grad_b2");
+    double* grad_w1 = (double *)(void *)calloc(16*3*5*5, sizeof(double)); CIFAR_NEED(grad_w1, "grad_w1");
+    double* grad_w2 = (double *)(void *)calloc(32*16*5*5, sizeof(double)); CIFAR_NEED(grad_w2, "grad_w2");
+    double* grad_w3 = (double *)(void *)calloc(2048*120, sizeof(double)); CIFAR_NEED(grad_w3, "grad_w3");
+    double* grad_b1 = (double *)(void *)calloc(120, sizeof(double)); CIFAR_NEED(grad_b1, "grad_b1");
+    double* grad_w4 = (double *)(void *)calloc(120*10, sizeof(double)); CIFAR_NEED(grad_w4, "grad_w4");
+    double* grad_b2 = (double *)(void *)calloc(10, sizeof(double)); CIFAR_NEED(grad_b2, "grad_b2");
 
     X->runtime_data = x_batch;
     Y->runtime_data = y_batch;
@@ -306,7 +300,7 @@ int main() {
     int correct = 0, evaluated = 0;
     // Hostile fix: track A2 (logits) by pointer identity via loss inputs[0].
     // A2 is fwd_to_full[orig A2 id]; loss_node is full CE; its inputs[0] is full A2.
-    lancius_node* A2_full = (tg->loss_node && tg->loss_node->input_count > 0) ? (lancius_node*)tg->loss_node->inputs[0] : NULL;
+    const lancius_node* A2_full = (tg->loss_node && tg->loss_node->input_count > 0) ? tg->loss_node->inputs[0] : NULL;
     for(int i=0; i<NUM_TEST; i+=BATCH_SIZE) {
         int rows = NUM_TEST - i;
         if (rows > BATCH_SIZE) rows = BATCH_SIZE;
@@ -323,7 +317,7 @@ int main() {
         }
         lancius_schedule_execute(sched, scratch);
 
-        lancius_node* P_node = A2_full;
+        const lancius_node* P_node = A2_full;
 
         /* Despot truth: break on missing logits still counted stale pred=0 as
          * correct when label was 0 (was: inflated accuracy). Skip instead. */

@@ -52,6 +52,7 @@
 #include <stdbool.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <omp.h>
 
 #include <lancius.h>
 #include <lancius/lancius_autodiff.h>
@@ -105,6 +106,10 @@ static int    HARD_NEG_START = 2;    /* begin mining after this epoch (1-based) 
  * 1-step label ambiguity, which the cleaned corpus removes. */
 static size_t POS_REPEAT = 1;
 static size_t OVERALL_REPEAT = 4;
+
+/* Early stopping */
+static int    EARLY_STOP_PATIENCE = 0;   /* 0 = disabled */
+static double EARLY_STOP_MIN_DELTA = 1e-7;
 
 static const double LEVEL[NCMAX] = {-1.0, -0.5, 0.0, 0.5, 1.0, 0, 0, 0};
 
@@ -161,7 +166,7 @@ static corpus load(const char* dir, const char* split, size_t feat,
     snprintf(p, sizeof p, "%s/%s.X.bin", dir, split);
     c.n = n_expect;
     size_t xb = c.n*feat*sizeof(double);
-    c.X = (double*)read_bin(p, xb, "X");
+    c.X = (double *)(void *)read_bin(p, xb, "X");
     /* Poison-row guard: NaN/Inf features kill training silently otherwise. */
     for (size_t i = 0; i < c.n*feat; i++)
         if (!isfinite(c.X[i])) {
@@ -193,17 +198,17 @@ static size_t nparams(void){
 }
 
 static void minit(model* m){
-    m->W1=(double*)xcalloc((size_t)FEAT*H1,8,"W1");  m->b1=(double*)xcalloc(H1,8,"b1");
-    m->W2=(double*)xcalloc((size_t)H1*H2,8,"W2");    m->b2=(double*)xcalloc(H2,8,"b2");
-    m->W3=(double*)xcalloc((size_t)H2*NCLASS,8,"W3");m->b3=(double*)xcalloc(NCLASS,8,"b3");
-    m->mW1=(double*)xcalloc((size_t)FEAT*H1,8,"mW1");m->mb1=(double*)xcalloc(H1,8,"mb1");
-    m->mW2=(double*)xcalloc((size_t)H1*H2,8,"mW2");  m->mb2=(double*)xcalloc(H2,8,"mb2");
-    m->mW3=(double*)xcalloc((size_t)H2*NCLASS,8,"mW3");m->mb3=(double*)xcalloc(NCLASS,8,"mb3");
-    m->gW1=(double*)xcalloc((size_t)FEAT*H1,8,"gW1");m->gb1=(double*)xcalloc(H1,8,"gb1");
-    m->gW2=(double*)xcalloc((size_t)H1*H2,8,"gW2");  m->gb2=(double*)xcalloc(H2,8,"gb2");
-    m->gW3=(double*)xcalloc((size_t)H2*NCLASS,8,"gW3");m->gb3=(double*)xcalloc(NCLASS,8,"gb3");
-    m->Xb=(double*)xcalloc(BATCH*FEAT,8,"Xb");
-    m->Tb=(double*)xcalloc(BATCH*NCLASS,8,"Tb");
+    m->W1=(double *)(void *)xcalloc((size_t)FEAT*H1,8,"W1");  m->b1=(double *)(void *)xcalloc(H1,8,"b1");
+    m->W2=(double *)(void *)xcalloc((size_t)H1*H2,8,"W2");    m->b2=(double *)(void *)xcalloc(H2,8,"b2");
+    m->W3=(double *)(void *)xcalloc((size_t)H2*NCLASS,8,"W3");m->b3=(double *)(void *)xcalloc(NCLASS,8,"b3");
+    m->mW1=(double *)(void *)xcalloc((size_t)FEAT*H1,8,"mW1");m->mb1=(double *)(void *)xcalloc(H1,8,"mb1");
+    m->mW2=(double *)(void *)xcalloc((size_t)H1*H2,8,"mW2");  m->mb2=(double *)(void *)xcalloc(H2,8,"mb2");
+    m->mW3=(double *)(void *)xcalloc((size_t)H2*NCLASS,8,"mW3");m->mb3=(double *)(void *)xcalloc(NCLASS,8,"mb3");
+    m->gW1=(double *)(void *)xcalloc((size_t)FEAT*H1,8,"gW1");m->gb1=(double *)(void *)xcalloc(H1,8,"gb1");
+    m->gW2=(double *)(void *)xcalloc((size_t)H1*H2,8,"gW2");  m->gb2=(double *)(void *)xcalloc(H2,8,"gb2");
+    m->gW3=(double *)(void *)xcalloc((size_t)H2*NCLASS,8,"gW3");m->gb3=(double *)(void *)xcalloc(NCLASS,8,"gb3");
+    m->Xb=(double *)(void *)xcalloc(BATCH*FEAT,8,"Xb");
+    m->Tb=(double *)(void *)xcalloc(BATCH*NCLASS,8,"Tb");
     double s1=sqrt(2.0/((double)FEAT+(double)H1));
     double s2=sqrt(2.0/((double)H1+(double)H2));
     double s3=sqrt(2.0/((double)H2+(double)NCLASS));
@@ -329,8 +334,8 @@ static void apply_step(model* m, double lr){
 static void fwd_logits(const model* m,const double* X,size_t n,double* z){
     #pragma omp parallel
     {
-        double* hid1=(double*)malloc(H1*sizeof(double));
-        double* hid2=(double*)malloc(H2*sizeof(double));
+        double* hid1=(double *)(void *)malloc(H1*sizeof(double));
+        double* hid2=(double *)(void *)malloc(H2*sizeof(double));
         if(!hid1||!hid2) die("fwd tmp");
         #pragma omp for schedule(static)
         for(size_t i=0;i<n;i++){
@@ -366,7 +371,7 @@ static void eval_split(met* mo, met* ms, const model* md,
                        double logit_scale){
     if (!(logit_scale > 0.0) || !isfinite(logit_scale))
         die("logit scale must be finite and positive");
-    double* z=(double*)malloc(n*NCLASS*sizeof(double));
+    double* z=(double *)(void *)malloc(n*NCLASS*sizeof(double));
     if(!z) die("eval z");
     fwd_logits(md,X,n,z);
     memset(mo,0,sizeof *mo); memset(ms,0,sizeof *ms);
@@ -542,7 +547,7 @@ static int verify_lancius(const char* path, const model* m,
                lancius_graph_destroy(g); return -1; }
     lancius_arena* ar = lancius_arena_create(256u*1024u*1024u);
     if (!ar) { lancius_graph_destroy(g); return -1; }
-    lancius_node_bind_external(Xn, (double*)X);
+    lancius_node_bind_external(Xn, X);
     lancius_schedule* sch = lancius_ir_schedule(g);
     if (!sch) { lancius_arena_destroy(ar); lancius_graph_destroy(g); return -1; }
     lancius_schedule_execute(sch, ar);
@@ -572,7 +577,7 @@ static int verify_lancius(const char* path, const model* m,
                 lancius_schedule_destroy(sch); lancius_arena_destroy(ar);
                 lancius_graph_destroy(g); return -1; }
     double worst = 0.0;
-    double* ref = (double*)malloc(n*NCLASS*sizeof(double));
+    double* ref = (double *)(void *)malloc(n*NCLASS*sizeof(double));
     fwd_logits(m, X, n, ref);
     for (size_t i = 0; i < n*NCLASS; i++) {
         double d = fabs(ref[i] - out->runtime_data[i]);
@@ -634,7 +639,7 @@ static void build_epoch_index(const model* m, const corpus* tr,
 
     /* Evaluate on train to find misclassified rows. */
     size_t eval_n = tr->n;
-    double* z=(double*)malloc(eval_n*NCLASS*sizeof(double));
+    double* z=(double *)(void *)malloc(eval_n*NCLASS*sizeof(double));
     if(!z) die("hardneg z");
     fwd_logits(m, tr->X, eval_n, z);
     size_t nwrong=0;
@@ -695,6 +700,13 @@ int main(int argc, char** argv){
         else if (!strcmp(argv[i], "--overall-repeat") && i+1 < argc) OVERALL_REPEAT=(size_t)strtoul(argv[++i],NULL,10);
         else if (!strcmp(argv[i], "--hard-negative-frac") && i+1 < argc) HARD_NEG_FRAC=strtod(argv[++i],NULL);
         else if (!strcmp(argv[i], "--hard-negative-start") && i+1 < argc) HARD_NEG_START=(int)strtol(argv[++i],NULL,10);
+        else if (!strcmp(argv[i], "--early-stop-patience") && i+1 < argc) EARLY_STOP_PATIENCE=(int)strtol(argv[++i],NULL,10);
+        else if (!strcmp(argv[i], "--early-stop-min-delta") && i+1 < argc) EARLY_STOP_MIN_DELTA=strtod(argv[++i],NULL);
+        else if (!strcmp(argv[i], "--cores") && i+1 < argc) {
+            int ncores = atoi(argv[++i]);
+            if (ncores > 0) omp_set_num_threads(ncores);
+        }
+        else if (!strcmp(argv[i], "--early-stop-min-delta") && i+1 < argc) EARLY_STOP_MIN_DELTA=strtod(argv[++i],NULL);
         else if (!strcmp(argv[i], "--export-lancius") && i+1 < argc) export_path=argv[++i];
         else if (!strcmp(argv[i], "--lancius-rows") && i+1 < argc) lancius_rows=(size_t)strtoul(argv[++i],NULL,10);
         else if (!strcmp(argv[i], "--verify-lancius")) do_verify_rt=1;
@@ -727,6 +739,7 @@ int main(int argc, char** argv){
         "  [--export-lancius PATH] [--lancius-rows N] [--verify-lancius]\n"
         "  [--resume PATH] [--save-dir D] [--strict-targets]\n"
         "  [--hard-negative-frac f] [--hard-negative-start EPOCH]\n"
+  "  [--early-stop-patience N] [--early-stop-min-delta D]\n"
         "\n"
         "I6 trainer: 65 -> H1 -> H2 -> 5 verifier, CE loss, persistent graph,\n"
         "algorithm-held-out validation. Overall and per-step MAE/MSE target < 1e-3.\n");
@@ -777,7 +790,7 @@ int main(int argc, char** argv){
         if (nv < 1) nv = 1;
         if (nv >= tr.n) nv = tr.n / 2;
         va.n = nv;
-        va.X = (double*)xcalloc(nv*FEAT,8,"va.X");
+        va.X = (double *)(void *)xcalloc(nv*FEAT,8,"va.X");
         va.L = (int*)xcalloc(nv,8,"va.L");
         va.S = (int*)xcalloc(nv,8,"va.S");
         va.A = (int*)xcalloc(nv,8,"va.A");
@@ -791,8 +804,8 @@ int main(int argc, char** argv){
 
     /* z-score normalization: use pinned --mu-sd if provided (so training
      * and evaluation share the same feature space), otherwise fit from train. */
-    double* mu=(double*)xcalloc(FEAT,8,"mu");
-    double* sd=(double*)xcalloc(FEAT,8,"sd");
+    double* mu=(double *)(void *)xcalloc(FEAT,8,"mu");
+    double* sd=(double *)(void *)xcalloc(FEAT,8,"sd");
     int mu_sd_loaded = 0;
     if (mu_sd_path) {
         FILE* f=fopen(mu_sd_path,"r");
@@ -809,7 +822,8 @@ int main(int argc, char** argv){
             if (nm==65 && ns==65) {
                 for(size_t k=0;k<65;k++) if(!(sd[k]>1e-12)) sd[k]=1.0;
                 mu_sd_loaded = 1;
-                printf("using pinned MU/SD from %s\n", mu_sd_path);
+                printf("using pinned MU/SD from %s\n  mu[0]=%.6g sd[0]=%.6g mu[32]=%.6g sd[32]=%.6g\n",
+                       mu_sd_path, mu[0], sd[0], mu[32], sd[32]);
             } else {
                 fprintf(stderr, "WARN: --mu-sd %s has %d MU / %d SD lines, "
                         "falling back to train fit\n", mu_sd_path, nm, ns);
@@ -820,11 +834,25 @@ int main(int argc, char** argv){
     }
     if (!mu_sd_loaded) {
         zscore_fit(&tr, mu, sd);
-        printf("fitted MU/SD from train rows\n");
+        printf("fitted MU/SD from train rows\n  mu[0]=%.6g sd[0]=%.6g mu[32]=%.6g sd[32]=%.6g\n",
+               mu[0], sd[0], mu[32], sd[32]);
     }
     zscore_apply(&tr, mu, sd);
     zscore_apply(&va, mu, sd);
     zscore_apply(&te, mu, sd);
+
+    /* Class balance validation: warn if any class has zero training examples. */
+    size_t class_hist[NCLASS];
+    for(size_t c=0;c<NCLASS;c++) class_hist[c]=0;
+    for(size_t i=0;i<tr.n;i++) if(tr.L[i] >= 0 && (size_t)tr.L[i] < NCLASS) class_hist[tr.L[i]]++;
+    fprintf(stderr, "class histogram (train):");
+    for(size_t c=0;c<NCLASS;c++) fprintf(stderr, " c%zu=%zu", c, class_hist[c]);
+    fprintf(stderr, "\n");
+    for(size_t c=0;c<NCLASS;c++) {
+        if (class_hist[c] == 0)
+            fprintf(stderr, "WARN: class %zu (level %+.1f) has zero training rows\n",
+                    c, LEVEL[c]);
+    }
 
     size_t npos=0, nover=0;
     for(size_t i=0;i<tr.n;i++) {
@@ -868,6 +896,7 @@ int main(int argc, char** argv){
     if (has_ckpt && (ckpt_step < 0 || !isfinite(ckpt_best)))
         die("resume checkpoint has invalid step or best score");
     double best_score = has_ckpt ? ckpt_best : INFINITY;
+    int epochs_since_improvement = 0;
     if (nfit == 0) die("training split is empty");
     size_t steps_per_epoch = nfit / BATCH + (nfit % BATCH != 0);
     if (steps_per_epoch == 0 || steps_per_epoch > (size_t)INT_MAX / (size_t)EPOCHS)
@@ -875,6 +904,10 @@ int main(int argc, char** argv){
     int total_steps = EPOCHS * (int)steps_per_epoch;
     size_t start_epoch = has_ckpt ? (size_t)ckpt_step / steps_per_epoch : 0;
     if (start_epoch > (size_t)EPOCHS) start_epoch = (size_t)EPOCHS;
+
+    if (EARLY_STOP_PATIENCE > 0)
+        printf("early stopping: patience=%d min_delta=%.3g\n",
+               EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA);
 
     printf("================================================================\n");
     printf("  Lancius I6 decision-surface trainer  %zu -> %zu -> %zu -> %zu\n"
@@ -894,15 +927,15 @@ int main(int argc, char** argv){
         for (size_t s = 0; s < nidx; s += BATCH) {
             size_t rows = nidx - s;
             if (rows > BATCH) rows = BATCH;
-            /* Fill batch buffers. */
+            /* Fill batch buffers. Pad partial batches by repeating the last
+             * row (its loss weight is 1/rows for all copies, so the mean over
+             * the batch equals the mean over unique rows). */
+            size_t ri_last = idx[s + rows - 1];
             for (size_t i = 0; i < BATCH; i++) {
-                /* Replay the tail to fill the fixed graph batch, assigning
-                 * each copy 1/repeats of its row's weight. */
                 size_t copy = i % rows;
-                size_t repeats = BATCH / rows + (copy < BATCH % rows);
-                double row_weight = (double)BATCH /
-                                    ((double)rows * (double)repeats);
                 size_t ri = idx[s + copy];
+                if (i >= rows) ri = ri_last;   /* pad: repeat last row */
+                double row_weight = 1.0 / (double)rows;
                 memcpy(m.Xb + i*FEAT, tr.X + ri*FEAT, FEAT*sizeof(double));
                 for(size_t c=0;c<NCLASS;c++)
                     m.Tb[i*NCLASS+c] = (tr.L[ri]==(int)c)?row_weight:0.0;
@@ -981,6 +1014,20 @@ int main(int argc, char** argv){
             fprintf(stderr, "WARN: val MAE still %.6f after hard-negative mining; "
                     "consider more data or a wider trunk\n", mo.mae);
         }
+
+        /* Early stopping: stop if no improvement for EARLY_STOP_PATIENCE epochs. */
+        if (EARLY_STOP_PATIENCE > 0) {
+            if (improved) {
+                epochs_since_improvement = 0;
+            } else {
+                epochs_since_improvement++;
+                if (epochs_since_improvement >= EARLY_STOP_PATIENCE) {
+                    printf("early stopping at epoch %d/%d: no improvement for %d epochs\n",
+                           ep+1, EPOCHS, EARLY_STOP_PATIENCE);
+                    break;
+                }
+            }
+        }
     }
 
     /* Final test evaluation with the best state loaded (if we saved one). */
@@ -1020,6 +1067,14 @@ int main(int argc, char** argv){
     }
     for(size_t i=0;i<(size_t)H2*NCLASS;i++) m.W3[i] *= calibration_scale;
     for(size_t i=0;i<NCLASS;i++) m.b3[i] *= calibration_scale;
+    /* Save calibrated state as best.bin so resume continues from the
+     * calibrated model and the exported .lancius matches best.bin. */
+    {
+        char path_best_cal[1024];
+        snprintf(path_best_cal,sizeof path_best_cal,"%s/best.bin",save_dir);
+        if (save_state(path_best_cal, &m, mu, sd, (long)g_step, best_score) != 0)
+            fprintf(stderr, "WARN: failed to save calibrated best.bin\n");
+    }
     eval_split(&cmo, &cms, &m, va.X, va.L, va.S, va.n, 1.0);
     printf("VALIDATION calibration: logit_scale=%.6g overall MAE=%.9g MSE=%.9g "
            "per-step MAE=%.9g MSE=%.9g\n",

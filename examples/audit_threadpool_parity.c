@@ -4,7 +4,7 @@
 #include <math.h>
 #include <string.h>
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  LANCIUS v10S: THREADPOOL PARITY & RACE CONDITION AUDIT      \n");
     printf("================================================================\n\n");

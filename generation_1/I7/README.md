@@ -1,7 +1,14 @@
 # Generation 7 (I7) — verifier research line
 
-I7 is the verifier lineage **I1 → I2 → I3 → I6 → I7**. It takes the exact
-same training and architecture as I6, scaled back up to the I1/I2/I3 width:
+**Shipped as part of V1.2-Stable.** I7 is the verifier lineage
+**I1 → I2 → I3 → I6 → I7**. Its configuration, trainer, and scope are
+described below. The generated corpus (`generation_1/I7/corpus/`) and the
+verified model exports (`generation_1/I7/models_verified/`) are build
+artifacts: they are **not committed** (see `.gitignore`) and are reproduced
+from the tree.
+
+I7 takes the exact same training and architecture as I6, scaled back up to
+the I1/I2/I3 width:
 
 **65 → 4096 → 2560 → 5, 10,771,461 parameters**
 

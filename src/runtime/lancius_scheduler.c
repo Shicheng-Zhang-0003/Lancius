@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-lancius_schedule* lancius_ir_schedule(lancius_graph* g) {
+lancius_schedule* lancius_ir_schedule(const lancius_graph* g) {
     if (!g || g->node_count == 0) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return NULL; }
     lancius_schedule* sched = (lancius_schedule*)calloc(1, sizeof(lancius_schedule));
     if (!sched) { lancius_set_error(LANCIUS_ERROR_OOM); return NULL; }
@@ -731,7 +731,7 @@ static void execute_node_math(lancius_node* n) {
         /* Despot V6 truth: validate inputs before deref (was NULL-deref). */
         if (!n->inputs || n->input_count < 2 || !n->inputs[0] || !n->inputs[1]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
         double* a = n->inputs[0]->runtime_data; double* b = n->inputs[1]->runtime_data;
-        int8_t* b_int8 = n->inputs[1]->runtime_data_int8;
+        const int8_t* b_int8 = n->inputs[1]->runtime_data_int8;
 
         /* Despot truth: INT8 Add is row-bias only ([1,N] bias + [R,N] act).
          * Any other broadcast with INT8 bias falls through to exact FP64
@@ -808,7 +808,7 @@ static void execute_node_math(lancius_node* n) {
 
         double* a = n->inputs[0]->runtime_data;
         double* b = n->inputs[1]->runtime_data;
-        int8_t* b_int8 = n->inputs[1]->runtime_data_int8;
+        const int8_t* b_int8 = n->inputs[1]->runtime_data_int8;
 
         // V10S ONNX Mixed-Precision MatMul
         if (b_int8 && a) {
@@ -1114,11 +1114,11 @@ static void lancius_schedule_prepare_buffers(lancius_schedule* schedule) {
                     if (n->dtype == LANCIUS_DTYPE_FP32) {
                         n->runtime_data = NULL;
                         n->rt->buffer = NULL;
-                        n->runtime_data_f32 = (float*)((uint8_t*)schedule->static_pool + off);
+                        n->runtime_data_f32 = (float*)(uintptr_t)((uint8_t*)schedule->static_pool + off);
                         n->rt->buffer_f32 = n->runtime_data_f32;
                         n->rt->f32_owner = LANCIUS_MEMORY_POOL;
                     } else {
-                        n->runtime_data = (double*)((uint8_t*)schedule->static_pool + off);
+                        n->runtime_data = (double*)(uintptr_t)((uint8_t*)schedule->static_pool + off);
                         n->rt->buffer = n->runtime_data;
                         n->rt->buffer_owner = LANCIUS_MEMORY_POOL;
                     }
@@ -1177,7 +1177,7 @@ void lancius_schedule_execute(lancius_schedule* schedule, lancius_arena* scratch
             if (n->op == LANCIUS_OP_CONST) {
                 if(!n->runtime_data) {
                     if (schedule->plan && schedule->plan->offsets && schedule->plan->is_pooled && n->id < schedule->plan->max_id && schedule->plan->is_pooled[n->id] && schedule->static_pool) {
-                        n->runtime_data = (double*)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
+                        n->runtime_data = (double*)(uintptr_t)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
                     } else {
                         n->runtime_data = (double*)lancius_arena_alloc(scratch, nbytes_checked, 32); /* A3 */
                     }
@@ -1194,7 +1194,7 @@ void lancius_schedule_execute(lancius_schedule* schedule, lancius_arena* scratch
                     float* buf_f32 = NULL;
 
                     if (schedule->plan && schedule->plan->offsets && schedule->plan->is_pooled && n->id < schedule->plan->max_id && schedule->plan->is_pooled[n->id] && schedule->static_pool) {
-                        buf_f32 = (float*)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
+                        buf_f32 = (float*)(uintptr_t)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
                     } else {
                         buf_f32 = (float*)lancius_arena_alloc(scratch, nbytes_checked, 32);
                     }
@@ -1211,7 +1211,7 @@ void lancius_schedule_execute(lancius_schedule* schedule, lancius_arena* scratch
                 }
             } else if (!n->runtime_data) {
                 if (schedule->plan && schedule->plan->offsets && schedule->plan->is_pooled && n->id < schedule->plan->max_id && schedule->plan->is_pooled[n->id] && schedule->static_pool) {
-                        n->runtime_data = (double*)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
+                        n->runtime_data = (double*)(uintptr_t)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
                     } else {
                         n->runtime_data = (double*)lancius_arena_alloc(scratch, nbytes_checked, 32); /* A3 */
                     }
@@ -1266,7 +1266,7 @@ void lancius_schedule_execute_parallel(lancius_schedule* schedule, lancius_arena
             if (n->op == LANCIUS_OP_CONST) {
                 if(!n->runtime_data) {
                     if (schedule->plan && schedule->plan->offsets && schedule->plan->is_pooled && n->id < schedule->plan->max_id && schedule->plan->is_pooled[n->id] && schedule->static_pool) {
-                        n->runtime_data = (double*)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
+                        n->runtime_data = (double*)(uintptr_t)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
                     } else {
                         n->runtime_data = (double*)lancius_arena_alloc(scratch, nbytes_checked, 32); /* A3 */
                     }
@@ -1282,7 +1282,7 @@ void lancius_schedule_execute_parallel(lancius_schedule* schedule, lancius_arena
                     float* buf_f32 = NULL;
 
                     if (schedule->plan && schedule->plan->offsets && schedule->plan->is_pooled && n->id < schedule->plan->max_id && schedule->plan->is_pooled[n->id] && schedule->static_pool) {
-                        buf_f32 = (float*)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
+                        buf_f32 = (float*)(uintptr_t)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
                     } else {
                         buf_f32 = (float*)lancius_arena_alloc(scratch, nbytes_checked, 32);
                     }
@@ -1299,7 +1299,7 @@ void lancius_schedule_execute_parallel(lancius_schedule* schedule, lancius_arena
                 }
             } else if (!n->runtime_data) {
                 if (schedule->plan && schedule->plan->offsets && schedule->plan->is_pooled && n->id < schedule->plan->max_id && schedule->plan->is_pooled[n->id] && schedule->static_pool) {
-                        n->runtime_data = (double*)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
+                        n->runtime_data = (double*)(uintptr_t)((uint8_t*)schedule->static_pool + schedule->plan->offsets[n->id]);
                     } else {
                         n->runtime_data = (double*)lancius_arena_alloc(scratch, nbytes_checked, 32); /* A3 */
                     }
@@ -1395,7 +1395,7 @@ size_t lancius_schedule_peak_memory(lancius_schedule* schedule) {
 // =====================================================================
 // PREP FOR PHASE 3: STATIC MEMORY LIVENESS ANALYZER
 // =====================================================================
-lancius_liveness_profile lancius_analyze_liveness(lancius_graph* g) {
+lancius_liveness_profile lancius_analyze_liveness(const lancius_graph* g) {
     lancius_liveness_profile profile = {0, 0, 0};
     if (!g) return profile;
 
@@ -1448,9 +1448,9 @@ void lancius_schedule_execute_static(lancius_schedule* schedule, void* flat_buff
                 size_t off = schedule->plan->offsets[n->id];
                 if (off > schedule->plan->peak_memory || nbytes > schedule->plan->peak_memory - off) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); continue; }
                 if (n->dtype == LANCIUS_DTYPE_FP32) {
-                    n->runtime_data_f32 = (float*)((uint8_t*)flat_buffer + off);
+                    n->runtime_data_f32 = (float*)(uintptr_t)((uint8_t*)flat_buffer + off);
                 } else {
-                    n->runtime_data = (double*)((uint8_t*)flat_buffer + off);
+                    n->runtime_data = (double*)(uintptr_t)((uint8_t*)flat_buffer + off);
                 }
                 lancius_node_set_owner(n, LANCIUS_MEMORY_POOL);
                 lancius_runtime_sync_from_legacy(n);
@@ -1497,10 +1497,10 @@ void lancius_schedule_execute_static(lancius_schedule* schedule, void* flat_buff
 
             // Assign the flat buffer pointer directly to the node
             if (n->dtype == LANCIUS_DTYPE_FP32) {
-                n->runtime_data_f32 = (float*)((char*)flat_buffer + offset);
+                n->runtime_data_f32 = (float*)(uintptr_t)((char*)flat_buffer + offset);
                 n->runtime_data = NULL;
             } else {
-                n->runtime_data = (double*)((char*)flat_buffer + offset);
+                n->runtime_data = (double*)(uintptr_t)((char*)flat_buffer + offset);
             }
 
                 /* A1: mirror static pool buffer into runtime state */
