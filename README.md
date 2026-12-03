@@ -814,6 +814,7 @@ For public GitHub releases, internal milestones are mapped as follows:
 | `v12R2.3`          | `V1.2-RC3.3`          | Historical point release: corpus label-noise floor removed; prior I6 metric headline withdrawn after audit |
 | `v12R2.4`          | `V1.2-RC3.4`          | Final point release: compact I6 family experts, corrected trainer numerics, 150-algorithm expanded stress bundle |
 | `v12R2` (1.2.0)    | `V1.2-Stable`         | **Stable release:** consolidates the V1.2-RC3.x line and hardens cross-compiler / cross-architecture builds |
+| `v13R1`            | `V1.3-RC1` (dev line) | **Next development milestone:** Lancius Generation 2 Models — new model line, same gate discipline |
 
 ### Current Milestone
 
@@ -835,17 +836,17 @@ Stable baseline: V1.1-Stable. Previous development milestone: v12R1.
 
 ### Next Milestone
 
-The next development milestone is `v12R3` (the R3 freeze/hardening phase),
-followed by the `v12S` stable release candidate. Scope is fixed in the
-scope document for that milestone; candidate work listed anywhere else is
-stale unless that document says so.
+The next development milestone is `v13R1`, dedicated to **Lancius Generation 2 Models**.
+It opens the v13 series after V1.2-Stable; scope is fixed in
+`docs/v13R1_SCOPE.md`. Generation 2 Models is a new model line trained and
+evaluated under the same gate discipline as the v12 cycle.
 
 ### Stable Release
 
 `V1.2-Stable` **is** the stable release of the 1.2 cycle. It supersedes
 `V1.1-Stable` while keeping the v2 model format and stable C ABI compatible.
-The next stable release will be `v12S`, cut after the v12 cycle completes its
-hardening gate.
+The next stable release will be `v13S` (public `V1.3`), cut after the v13
+cycle completes its hardening gate.
 <!-- /SECTION:ROADMAP -->
 
 <!-- SECTION:SECURITY -->
@@ -854,7 +855,8 @@ hardening gate.
 Lancius `v12R2` is a development milestone, not a hardened release.
 Report issues privately before public disclosure; treat untrusted model
 files as untrusted input (CRC is integrity, not trust). The policy lives
-in **`SECURITY.md`** — stated there, not repeated here.
+in **`SECURITY.md`** — stated there, not repeated here. The current release
+is `V1.2-Stable`; development continues on `v13R1` (Generation 2 Models).
 <!-- /SECTION:SECURITY -->
 
 <!-- SECTION:LICENSE -->
