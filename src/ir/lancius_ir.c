@@ -889,9 +889,9 @@ void lancius_runtime_sync_from_legacy(lancius_node* n) {
 void lancius_runtime_sync_to_legacy(lancius_node* n) {
     if (!n || !n->rt) return;
 
-    n->runtime_data = (double*)n->rt->buffer;
-    n->runtime_data_int8 = n->rt->buffer_int8;
-    n->runtime_data_f32 = n->rt->buffer_f32;
+    n->runtime_data = (double*)(uintptr_t)n->rt->buffer;
+    n->runtime_data_int8 = (int8_t*)(uintptr_t)n->rt->buffer_int8;
+    n->runtime_data_f32 = (float*)(uintptr_t)n->rt->buffer_f32;
     n->dtype = n->rt->dtype;
     n->scale = n->rt->scale;
 }
@@ -920,32 +920,32 @@ lancius_memory_owner lancius_node_get_owner(const lancius_node* n) {
     return n->rt->buffer_owner;
 }
 
-void lancius_node_bind_external(lancius_node* n, void* data) {
+void lancius_node_bind_external(lancius_node* n, const void* data) {
     if (!n) return;
 
     /* Rebinding must not orphan a graph-owned allocation. */
     if (n->rt && n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP &&
-        n->runtime_data && (void*)n->runtime_data != data) {
-        free(n->runtime_data);
+        n->runtime_data && n->runtime_data != data) {
+        free((void*)(uintptr_t)n->runtime_data);
     }
-    n->runtime_data = (double*)data;
+    n->runtime_data = (double*)(uintptr_t)data;
 
     if (n->rt) {
-        n->rt->buffer = data;
+        n->rt->buffer = (void*)(uintptr_t)data;
         n->rt->buffer_owner = LANCIUS_MEMORY_EXTERNAL;
         n->rt->owner = LANCIUS_MEMORY_EXTERNAL;
         n->rt->dtype = n->dtype; /* A3 external */
     }
 }
 
-void lancius_node_bind_external_int8(lancius_node* n, int8_t* data) {
+void lancius_node_bind_external_int8(lancius_node* n, const int8_t* data) {
     if (!n) return;
 
     if (n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP &&
         n->runtime_data_int8 && n->runtime_data_int8 != data) {
-        free(n->runtime_data_int8);
+        free((void*)(uintptr_t)n->runtime_data_int8);
     }
-    n->runtime_data_int8 = data;
+    n->runtime_data_int8 = (int8_t*)(uintptr_t)data;
 
     if (n->rt) {
         n->rt->buffer_int8 = data;
@@ -962,10 +962,10 @@ void lancius_node_bind_owned_heap(lancius_node* n, void* data) {
     }
 
     if (n->rt && n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP &&
-        n->runtime_data && (void*)n->runtime_data != data) {
-        free(n->runtime_data);
+        n->runtime_data && n->runtime_data != data) {
+        free((void*)(uintptr_t)n->runtime_data);
     }
-    n->runtime_data = (double*)data;
+    n->runtime_data = (double*)(uintptr_t)data;
 
     if (n->rt) {
         n->rt->buffer = data;
@@ -985,9 +985,9 @@ void lancius_node_bind_owned_heap_int8(lancius_node* n, int8_t* data) {
 
     if (n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP &&
         n->runtime_data_int8 && n->runtime_data_int8 != data) {
-        free(n->runtime_data_int8);
+        free((void*)(uintptr_t)n->runtime_data_int8);
     }
-    n->runtime_data_int8 = data;
+    n->runtime_data_int8 = (int8_t*)(uintptr_t)data;
 
     if (n->rt) {
         n->rt->buffer_int8 = data;
@@ -1001,7 +1001,7 @@ void lancius_node_bind_external_f32(lancius_node* n, float* data) {
 
     if (n->rt && n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP &&
         n->runtime_data_f32 && n->runtime_data_f32 != data) {
-        free(n->runtime_data_f32);
+        free((void*)(uintptr_t)n->runtime_data_f32);
     }
     n->runtime_data_f32 = data;
 
@@ -1024,7 +1024,7 @@ void lancius_node_bind_owned_heap_f32(lancius_node* n, float* data) {
 
     if (n->rt && n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP &&
         n->runtime_data_f32 && n->runtime_data_f32 != data) {
-        free(n->runtime_data_f32);
+        free((void*)(uintptr_t)n->runtime_data_f32);
     }
     n->runtime_data_f32 = data;
 
@@ -1042,14 +1042,14 @@ void lancius_node_release_owned(lancius_node* n) {
 
     if (n->rt) {
         if (n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP && n->runtime_data) {
-            free(n->runtime_data);
+            free((void*)(uintptr_t)n->runtime_data);
             n->runtime_data = NULL;
             n->rt->buffer = NULL;
             n->rt->buffer_owner = LANCIUS_MEMORY_EXTERNAL;
         }
 
         if (n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP && n->runtime_data_int8) {
-            free(n->runtime_data_int8);
+            free((void*)(uintptr_t)n->runtime_data_int8);
             n->runtime_data_int8 = NULL;
             n->rt->buffer_int8 = NULL;
             n->rt->int8_owner = LANCIUS_MEMORY_EXTERNAL;
@@ -1058,7 +1058,7 @@ void lancius_node_release_owned(lancius_node* n) {
         /* Despot truth: f32 has its own owner (was aliased to buffer_owner,
          * leaking owned f32 or freeing external fp64). */
         if (n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP && n->runtime_data_f32) {
-            free(n->runtime_data_f32);
+            free((void*)(uintptr_t)n->runtime_data_f32);
             n->runtime_data_f32 = NULL;
             n->rt->buffer_f32 = NULL;
             n->rt->f32_owner = LANCIUS_MEMORY_EXTERNAL;

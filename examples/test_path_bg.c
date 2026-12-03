@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  Lancius: Path B (Serialization) & Path G (Permute) Test   \n");
     printf("================================================================\n\n");

@@ -1,10 +1,10 @@
-# Lancius v12R2 Known Limitations
+# Lancius V1.2-Stable Known Limitations
 
-This document defines the explicit boundaries of the v12R2
-development milestone.
+This document defines the explicit boundaries of the V1.2-Stable release.
 
-A development milestone is not defined by having every feature. It is defined
-by having a clear and reliable contract.
+A stable release is not defined by having every feature. It is defined by
+having a clear and reliable contract — what is supported, what is
+experimental or deferred, and what is intentionally unclaimed.
 
 ## Supported
 
@@ -27,7 +27,7 @@ The following areas are intentionally not considered stable:
 
 ## Training Status
 
-Lancius v12R2 is inference-first, mute-mathematician-first (<100M, scores never speaks).
+Lancius V1.2-Stable is inference-first, mute-mathematician-first (<100M, scores never speaks).
 
 Training-related components may exist in the codebase but should be
 considered experimental development preview, not production-grade.
@@ -77,12 +77,11 @@ buffers bound by pointer).
 ### I6 verifier status and scope
 
 RC3.3's 65 → 4096 → 2560 → 5 warm-started experts are historical release
-artifacts; their old continuous MAE/MSE target claim was withdrawn. The
-current V1.2-RC3.4 release in `generation_1/I6/` uses a new sparse input
-schema, fresh initialization, and algorithm-held-out evaluation. Its four
-experts pass the held-out `1e-3` gates and the expanded generated-condition
-sweep; test scores and measured limits are recorded in
-`generation_1/I6/README.md`.
+artifacts; their old continuous MAE/MSE target claim was withdrawn. V1.2-Stable
+ships the V1.2-RC3.4 release's I6 results: a new sparse input schema, fresh
+initialization, and algorithm-held-out evaluation. Its four experts pass the
+held-out `1e-3` gates and the expanded generated-condition sweep; test scores
+and measured limits are recorded in `generation_1/I6/README.md`.
 
 - **Synthetic labels.** Training labels come from the generator's
   injected-defect derivations, not human-written proofs. The scale and
@@ -109,7 +108,15 @@ Primary supported environment:
 -   Linux
 -   x86_64 CPU
 
-Additional architectures may require validation.
+Additional architectures verified:
+
+-   aarch64 (GCC `gcc-aarch64-linux-gnu` 14.2.0): full sources compile clean at
+  the extended strict flag set; 43 ARM64 binaries cross-built; 7 smoke binaries
+  pass under qemu-user.
+-   x86 32-bit ILP32 (GCC `-m32`, GCC 14.4.0): 67/67 translation units compile
+  clean at the extended strict flag set.
+
+Windows/MSVC is not a target; POSIX (`pthread.h`, `unistd.h`) is assumed.
 
 ## Fatal Invariants
 
@@ -266,8 +273,10 @@ Proven by `make check-ubstrict` (UBSan alone, `-fno-sanitize-recover=all`):
 
 Proven by `make check-mutation`:
 
-- The gate catches 18 of 18 injected defects (19 tries); 1 further mutation was verified
-  behaviourally equivalent and is reported as neutral, not as a pass
+- The gate catches 17 of the 18 located injected defects (20 tries); 2 targets
+  cannot be located in the current tree (recorded coverage gaps, not holes), 1
+  further mutation was verified behaviourally equivalent and is reported as
+  neutral, not as a pass
 
 **V9 contract tightenings (no format break, additive API only):**
 

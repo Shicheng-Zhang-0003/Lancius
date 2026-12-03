@@ -1,5 +1,52 @@
 # Lancius Changelog
 
+## V1.2-Stable (2026-12-02) — stable release of the 1.2 cycle; cross-compiler and cross-architecture hardening
+
+V1.2-Stable consolidates the `v12R2` milestone and the V1.2-RC3.x point
+releases into the stable 1.2 release. The v2 model format, stable C ABI, and
+numerical definitions are unchanged from V1.1-Stable; retrained weights and
+loss trajectories from the RC3.x line carry forward unchanged.
+
+**Identity:** tag `V1.2-Stable`, `LANCIUS_VERSION_STRING "v1.2.0"`,
+`LANCIUS_VERSION_PHASE "Stable"`, `LANCIUS_VERSION_PUBLIC "V1.2-Stable"`,
+numeric 1.2.0, milestone 12.
+
+**Cross-compiler hardening.** All 67 translation units in `src/` and
+`examples/` compile clean under the extended strict flag set (`-Wall -Wextra
+-Wpedantic -Werror -Wcast-align -Wcast-qual -Wwrite-strings -Wformat=2
+-Wlogical-op -Wmissing-declarations -Wmissing-prototypes -Wnested-externs
+-Wold-style-definition -Wpacked -Wpointer-arith -Wredundant-decls -Wshadow
+-Wstrict-prototypes -Wswitch-default -Wswitch-enum -Wundef -Wunused -Wvarargs
+-std=c11 -fPIC -fopenmp`) at both `-O1` and `-O3 -mavx2 -mfma` on GCC 13,
+GCC 14 and GCC 15, and on Clang 18 against its compatible flag subset. Portability
+defects fixed (behaviour-neutral on 64-bit): `(uintptr_t)` offset casts,
+`_POSIX_C_SOURCE 200809L` where `clock_gettime` is used, an ILP32-safe
+autodiff capacity guard, `PRIu64` handle printing, removed dead locals,
+pinned `v2_header` layout via `_Static_assert`, and a makefile that derives
+`-mavx2 -mfma` from `$(CC) -dumpmachine` instead of assuming an x86-64 host.
+
+**Cross-architecture hardening.** Verified end to end:
+- aarch64 (`gcc-aarch64-linux-gnu` 14.2.0): 67/67 compile-clean, 43 ARM64
+  binaries cross-built, 7 smoke binaries pass under qemu-user;
+- x86 32-bit ILP32 (GCC 14.4.0 `-m32`): 67/67 compile-clean;
+- CMake static + shared builds green under GCC 14 and GCC 15.
+
+**Validation:** `make check`, `make check-long`, `make check-sanitizers`,
+`make check-ubstrict` (29 clean / 0 findings), `make check-physics` (56
+checks / 0 failures), `make check-mutation` (17 caught / 1 neutral / 0 holes /
+2 skipped coverage gaps), external oracle 46/46 kernels, 45/45 graph ops,
+169/169 train-lib, 11/11 conv2d, 13/13 reductions+softmax — all green on GCC
+13, 14 and 15. Full tally in `STATUS.md`.
+
+**Documentation:** consolidated index `docs/INDEX.md`; canonical stable notes
+`docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`; all historical docs
+bannered as superseded; `KNOWN_LIMITATIONS.md`, `MANIFEST.md`, `SECURITY.md`
+and `CONTRIBUTING.md` updated for the stable line; `generation_1/I7/corpus/`
+and `generation_1/I7/models_verified/` gitignored (generated corpora, not
+committed).
+
+Release record: `docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`.
+
 ## V1.2-RC3.4 (2026-11-25) — compact I6 flagship, expanded audit, training math corrections
 
 RC3.4 replaces the withdrawn RC3.3 I6 headline with a fresh four-expert model

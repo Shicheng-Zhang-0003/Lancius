@@ -102,7 +102,7 @@ int lancius_sandbox_check_graph(const lancius_graph *g,
 
     {
         lancius_liveness_profile prof =
-            lancius_analyze_liveness((lancius_graph *)g);
+            lancius_analyze_liveness(g);
         lancius_error aerr = lancius_get_error();
 
         if (aerr != LANCIUS_ERROR_OK) {

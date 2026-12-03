@@ -30,6 +30,9 @@ I7_CLIP=5.0
 I7_WARMUP=0.03
 I7_EVAL_FRAC=0.5
 I7_CORES=3
+# Early stopping (0 = disabled)
+I7_EARLY_STOP_PATIENCE=0
+I7_EARLY_STOP_MIN_DELTA=1e-7
 
 # Families (8)
 I7_FAMILIES="algebra calculus linear_algebra number_theory probability combinatorics geometry logic"
@@ -55,6 +58,8 @@ train_one() {
     --mu-sd "$MUSD" \
     --overall-repeat 2 --pos-repeat 1 \
     --hard-negative-frac 0 --hard-negative-start 2 \
+    --early-stop-patience "$I7_EARLY_STOP_PATIENCE" \
+    --early-stop-min-delta "$I7_EARLY_STOP_MIN_DELTA" \
     --lancius-rows 128 \
     --export-lancius "$model_out" \
     --verify-lancius --strict-targets \

@@ -294,8 +294,11 @@ break;
             case LANCIUS_OP_LAYERNORM: n = lancius_layernorm(tg->graph, in0, in1, in2); break;
             case LANCIUS_OP_RMSNORM: n = lancius_rmsnorm(tg->graph, in0, in1); break;
             case LANCIUS_OP_GELU: n = lancius_gelu(tg->graph, in0); break;
+            case LANCIUS_OP_GQA: n = NULL; break; /* GQA forward not yet implemented in trainer */
             case LANCIUS_OP_SWIGLU: n = lancius_swiglu(tg->graph, in0, in1); break;
-            case LANCIUS_OP_GQA: n = lancius_gqa(tg->graph, in0, in1, in2, old->kernel_h, old->kernel_w); break;
+            case LANCIUS_OP_EMBEDDING: n = NULL; break; /* EMBEDDING forward not yet implemented in trainer */
+            case LANCIUS_OP_KV_CACHE_READ: n = NULL; break; /* KV_CACHE_READ forward not yet implemented */
+            case LANCIUS_OP_KV_CACHE_WRITE: n = NULL; break; /* KV_CACHE_WRITE forward not yet implemented */
             case LANCIUS_OP_ROPE: {
                 size_t s[4] = {1,1,1,1};
                 for (uint8_t _i = 0; _i < old->ndim && _i < 4; _i++) s[_i] = old->shape[_i];
@@ -358,11 +361,14 @@ break;
                     lancius_runtime_sync_from_legacy(n);
                     // Track node in training graph
                     if (tg->graph->node_count >= tg->graph->node_cap) {
-                        size_t new_cap = tg->graph->node_cap == 0 ? 1024 : (size_t)tg->graph->node_cap * 2;
-                        if (new_cap >= (size_t)UINT32_MAX + 1) {
+                        /* ILP32-safe: check before doubling so node_cap*2 cannot
+                         * wrap size_t. On 32-bit, (size_t)UINT32_MAX + 1 is 0,
+                         * which made the old guard always true. */
+                        if ((size_t)tg->graph->node_cap > (size_t)UINT32_MAX / 2) {
                             lancius_set_error(LANCIUS_ERROR_INTERNAL);
                             autodiff_abort(tg, fwd_to_full, NULL);return NULL;
                         }
+                        size_t new_cap = tg->graph->node_cap == 0 ? 1024 : (size_t)tg->graph->node_cap * 2;
                         lancius_node** nn = (lancius_node**)realloc(tg->graph->nodes, sizeof(lancius_node*) * new_cap);
                         if (!nn) {
                             lancius_set_error(LANCIUS_ERROR_OOM);
@@ -700,15 +706,15 @@ break;
                             lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
                             autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
                         }
-                        for (int d = (int)fwd_n->ndim - 1; d >= 0; d--) {
-                            if (in_shape[d] == 1 && out_shape[d] > 1) {
-                                lancius_node* r = lancius_sum_axis_nd(tg->graph, grad, (uint32_t)d);
+                        for (int dd = (int)fwd_n->ndim - 1; dd >= 0; dd--) {
+                            if (in_shape[dd] == 1 && out_shape[dd] > 1) {
+                                lancius_node* r = lancius_sum_axis_nd(tg->graph, grad, (uint32_t)dd);
                                 if (!r) {
                                     lancius_set_error(LANCIUS_ERROR_INTERNAL);
                                     autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
                                 }
                                 grad = r;
-                                cur_shape[d] = 1;
+                                cur_shape[dd] = 1;
                             }
                         }
                     }
@@ -750,7 +756,7 @@ break;
                 lancius_set_error(LANCIUS_ERROR_INVALID_PERMUTATION);
                 autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
             }
-            for(int i=0; i<4; i++) inv_axes[fwd_n->axes[i]] = i;
+            for(int ii=0; ii<4; ii++) inv_axes[fwd_n->axes[ii]] = ii;
             {
                 lancius_node* pg = lancius_permute(tg->graph, grad_out, inv_axes[0], inv_axes[1], inv_axes[2], inv_axes[3]);
                 if (!pg || !accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, pg, fwd_to_full)) {

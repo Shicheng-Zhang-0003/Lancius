@@ -1,9 +1,14 @@
 # Generation 6 (I6) — verifier research line
 
-I6 is the verifier lineage **I1 → I2 → I3 → I6**. V1.2-RC3.4 publishes the
-compact sparse-schema experts described here. The earlier RC3.3 results and
-reproduction commands below remain as historical release records; their
-large-model feature contract does not describe the RC3.4 models.
+**Shipped as part of V1.2-Stable.** I6 is the verifier lineage
+**I1 → I2 → I3 → I6**. V1.2-RC3.4 first published the compact sparse-schema
+experts described here; V1.2-Stable consolidates that line and its assets.
+Download the I6 reproducibility bundle from the V1.2-Stable GitHub release:
+`docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`.
+
+The earlier RC3.3 results and reproduction commands below remain as
+historical release records; their large-model feature contract does not
+describe the RC3.4/V1.2-Stable models.
 Download the [RC3.4 I6 reproducibility bundle](https://github.com/Shicheng-Zhang-0003/Lancius/releases/download/V1.2-RC3.4/I6-RC3.4-reproducibility-bundle.tar.gz)
 for the four exported experts, checkpoints, logs, corpus, normalizer, and
 complete stress outputs.

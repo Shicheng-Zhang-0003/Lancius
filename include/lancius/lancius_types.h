@@ -46,9 +46,9 @@ typedef enum {
 } lancius_memory_owner;
 
 typedef struct lancius_runtime_state {
-    void* buffer;
-    int8_t* buffer_int8;
-    float* buffer_f32;
+    const void* buffer;
+    const int8_t* buffer_int8;
+    const float* buffer_f32;
     lancius_dtype dtype;
     double scale;
     /* v12R1: per-channel quantization scales (NULL = per-tensor .scale) */

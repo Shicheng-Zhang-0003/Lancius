@@ -50,7 +50,7 @@ static int naive_attention(double* out, const double* q, const double* k, const 
     return 0;
 }
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  LANCIUS v10S STABLE: FLASH ATTENTION AUDIT (SRAM TILING)       \n");
     printf("================================================================\n\n");

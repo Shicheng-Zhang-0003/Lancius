@@ -1,5 +1,12 @@
 # Lancius Despot Truth Batch V2 — Full Mathematical, Programming, Operational Audit
 
+> **Historical audit ledger (retained for provenance).** This document records
+> the despot truth batches (V2–V10) that the V1.2-Stable release was validated
+> against. The gates it describes — `make check`, `make check-oracle`,
+> `make check-physics`, `make check-sanitizers`, `make check-ubstrict`,
+> `make check-mutation` — are the current standing gates and remain green on
+> GCC 13/14/15. Section numbers (§12–21) refer to this ledger.
+
 **Scope:** every kernel, executor, gradient, shape formula, serializer field, converter mapping, trainer scale, harness exit code.
 **Policy:** plausible outputs are not proof. Every lie fails loud. Every fix is re-proven by independent execution (`make check` + `probe_v2`).
 **Temp execution:** all scratch builds, probes, and logs run under `/tmp/opencode/lancius-despot-logs`; repo stays clean; no privileged paths.
