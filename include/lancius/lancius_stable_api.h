@@ -82,6 +82,9 @@ LANCIUS_EXPORT size_t lancius_tensor_element_count(lancius_tensor_handle t);
 /* A3: dtype query API */
 LANCIUS_EXPORT int lancius_tensor_get_dtype(lancius_tensor_handle t);
 
+/* Diagnostic: report number of live graph handles (for regression audits). */
+LANCIUS_EXPORT size_t lancius_debug_live_handle_count(void);
+
 #ifdef __cplusplus
 }
 #endif

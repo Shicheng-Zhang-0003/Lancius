@@ -68,8 +68,8 @@ static double san_loss(const double* X, const double* W, size_t R, size_t C, uin
     lancius_graph* g = lancius_graph_create();
     lancius_node* xn = lancius_input(g, R, C);
     lancius_node* wn = lancius_input(g, C, C);
-    lancius_node_bind_external(xn, (void*)X);
-    lancius_node_bind_external(wn, (void*)W);
+    lancius_node_bind_external(xn, X);
+    lancius_node_bind_external(wn, W);
     lancius_node* m  = lancius_matmul(g, xn, wn);
     lancius_node* rd = lancius_sum_axis_nd(g, m, axis);
     lancius_node* sm = lancius_sum(g, rd);
@@ -121,7 +121,7 @@ static void h1_sticky_error_contract(void) {
         };
         for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
             size_t n = 1; for (uint8_t d = 0; d < cases[i].nd; d++) n *= cases[i].d[d];
-            double* x = (double*)malloc(n * sizeof(double));
+            double* x = (double *)(void *)malloc(n * sizeof(double));
             fill_seq(x, n, 1.0, 1.0);
             lancius_graph* g = lancius_graph_create();
             lancius_node* in;
@@ -166,14 +166,14 @@ static void h1_sticky_error_contract(void) {
      * expansion that the VJP is defined in terms of. */
     for (uint32_t axis = 0; axis < 2; axis++) {
         size_t R = 5, C = 4;
-        double* x = (double*)malloc(R*C*sizeof(double));
-        double* w = (double*)malloc(C*C*sizeof(double));
+        double* x = (double *)(void *)malloc(R*C*sizeof(double));
+        double* w = (double *)(void *)malloc(C*C*sizeof(double));
         for (size_t i = 0; i < R*C; i++)  x[i] = 0.3 - 0.07*(double)i;
         for (size_t i = 0; i < C*C; i++)  w[i] = 0.2 + 0.03*(double)i;
 
         /* analytic gradient */
-        double* gW = (double*)calloc(C*C, sizeof(double));
-        double* gX = (double*)calloc(R*C, sizeof(double));
+        double* gW = (double *)(void *)calloc(C*C, sizeof(double));
+        double* gX = (double *)(void *)calloc(R*C, sizeof(double));
         lancius_graph* g = lancius_graph_create();
         lancius_node* xn = lancius_input(g, R, C);
         lancius_node* wn = lancius_input(g, C, C);
@@ -239,7 +239,7 @@ static void h2_softmax_stability(void) {
      * row becomes NaN. With it, the result is a clean distribution. */
     {
         size_t R = 2, C = 4;
-        double* z = (double*)malloc(R*C*sizeof(double));
+        double* z = (double *)(void *)malloc(R*C*sizeof(double));
         z[0] = 1.0e5;  z[1] = 1.0e5 - 1.0; z[2] = 1.0e5 - 2.0; z[3] = 1.0e5 - 3.0;
         z[4] = -1.0e5; z[5] = -1.0e5 + 1.0; z[6] = -1.0e5 + 2.0; z[7] = -1.0e5 + 3.0;
         lancius_graph* g = lancius_graph_create();
@@ -268,8 +268,8 @@ static void h2_softmax_stability(void) {
     /* cross-entropy with huge logits must also stay finite */
     {
         size_t R = 2, C = 3;
-        double* z = (double*)malloc(R*C*sizeof(double));
-        double* y = (double*)calloc(R*C, sizeof(double));
+        double* z = (double *)(void *)malloc(R*C*sizeof(double));
+        double* y = (double *)(void *)calloc(R*C, sizeof(double));
         z[0] = 900.0; z[1] = 800.0; z[2] = 700.0;
         z[3] = -900.0; z[4] = -800.0; z[5] = -700.0;
         y[0] = 1.0; y[4] = 1.0;
@@ -298,9 +298,9 @@ static void h2_softmax_stability(void) {
     {
         size_t S = 4, H = 2, D = 4;
         size_t n = S*H*D;
-        double* q = (double*)malloc(n*sizeof(double));
-        double* k = (double*)malloc(n*sizeof(double));
-        double* v = (double*)malloc(n*sizeof(double));
+        double* q = (double *)(void *)malloc(n*sizeof(double));
+        double* k = (double *)(void *)malloc(n*sizeof(double));
+        double* v = (double *)(void *)malloc(n*sizeof(double));
         fill_seq(q, n, 200.0, 1.0);
         fill_seq(k, n, 200.0, -1.0);
         fill_seq(v, n, 1.0, 0.25);
@@ -424,14 +424,25 @@ static void h4_arena_alignment_cap(void) {
     int b = failures;
     SECTION("H4 arena refuses absurd alignment (OOM-DoS guard)");
     lancius_arena* a = lancius_arena_create(1 << 20);
+    /* Arch-portable absurd alignments, both far above the 1MB cap. On LP64 keep
+     * the historical 1<<60 probe: mutation_test.sh's arena false-positive
+     * exemption keys on exactly that value, so changing it would hide the
+     * mutation. ILP32 cannot express 1<<60 and uses 2^30/2^31 instead. */
+#if SIZE_MAX > 0xFFFFFFFFu
+    const size_t absurd1 = (size_t)1 << 60;
+    const size_t absurd2 = (size_t)1 << 40;
+#else
+    const size_t absurd1 = (size_t)1 << 30;
+    const size_t absurd2 = (size_t)1 << 31;
+#endif
     lancius_clear_error();
-    void* p = lancius_arena_alloc(a, 16, (size_t)1 << 60);
-    CHECK(p == NULL, "H4 alignment 1<<60 refused (was an unbounded grow)");
+    void* p = lancius_arena_alloc(a, 16, absurd1);
+    CHECK(p == NULL, "H4 absurd alignment (1<<60-style) refused (was an unbounded grow)");
     CHECK(lancius_get_error() == LANCIUS_ERROR_OVERFLOW,
           "H4 absurd alignment reports OVERFLOW");
     lancius_clear_error();
-    p = lancius_arena_alloc(a, 16, (size_t)1 << 40);
-    CHECK(p == NULL, "H4 alignment 1<<40 refused");
+    p = lancius_arena_alloc(a, 16, absurd2);
+    CHECK(p == NULL, "H4 absurd alignment (second probe) refused");
     CHECK(lancius_get_error() == LANCIUS_ERROR_OVERFLOW,
           "H4 alignment 1<<40 reports OVERFLOW");
     /* non-power-of-two alignment is refused */
@@ -462,14 +473,14 @@ static void h5_quantizer_exactness(void) {
     {
         size_t C_out = 4, C_in = 3, Kh = 3, Kw = 3;
         size_t n = C_out*C_in*Kh*Kw;
-        double* w = (double*)malloc(n*sizeof(double));
+        double* w = (double *)(void *)malloc(n*sizeof(double));
         for (size_t i = 0; i < n; i++) w[i] = sin((double)i) * 0.37;
         double maxabs = 0.0;
         for (size_t i = 0; i < n; i++) { double a = fabs(w[i]); if (a > maxabs) maxabs = a; }
 
         lancius_graph* g = lancius_graph_create();
         lancius_node* wn = lancius_input_4d(g, C_out, C_in, Kh, Kw);
-        wn->runtime_data = (double*)malloc(n*sizeof(double));
+        wn->runtime_data = (double *)(void *)malloc(n*sizeof(double));
         memcpy(wn->runtime_data, w, n*sizeof(double));
         lancius_node_bind_owned_heap(wn, wn->runtime_data);
         lancius_clear_error();
@@ -509,14 +520,14 @@ static void h5_quantizer_exactness(void) {
         size_t C_out = 3, C_in = 2, Kh = 2, Kw = 2;
         size_t n = C_out*C_in*Kh*Kw;
         size_t per = n / C_out;
-        double* w = (double*)malloc(n*sizeof(double));
+        double* w = (double *)(void *)malloc(n*sizeof(double));
         for (size_t c = 0; c < C_out; c++)
             for (size_t j = 0; j < per; j++)
                 w[c*per + j] = cos((double)(c*per + j)) * (0.5 + 0.7 * (double)c);
 
         lancius_graph* g = lancius_graph_create();
         lancius_node* wn = lancius_input_4d(g, C_out, C_in, Kh, Kw);
-        wn->runtime_data = (double*)malloc(n*sizeof(double));
+        wn->runtime_data = (double *)(void *)malloc(n*sizeof(double));
         memcpy(wn->runtime_data, w, n*sizeof(double));
         lancius_node_bind_owned_heap(wn, wn->runtime_data);
         lancius_clear_error();
@@ -561,7 +572,7 @@ static void h5_quantizer_exactness(void) {
         size_t n = C_out*C_in*Kh*Kw;
         lancius_graph* g = lancius_graph_create();
         lancius_node* wn = lancius_input_4d(g, C_out, C_in, Kh, Kw);
-        wn->runtime_data = (double*)calloc(n, sizeof(double));
+        wn->runtime_data = (double *)(void *)calloc(n, sizeof(double));
         lancius_node_bind_owned_heap(wn, wn->runtime_data);
         lancius_clear_error();
         lancius_quantize_graph(g);
@@ -582,8 +593,8 @@ static void h6_fusion_shape_guard(void) {
         size_t N = 1, Cin = 2, Hin = 6, Win = 6, Cout = 3, Kh = 3, Kw = 3;
         size_t Hout = Hin + 2 - Kh + 1, Wout = Win + 2 - Kw + 1;
         size_t nin = N*Cin*Hin*Win, nw = Cout*Cin*Kh*Kw;
-        double* in = (double*)malloc(nin*sizeof(double));
-        double* w = (double*)malloc(nw*sizeof(double));
+        double* in = (double *)(void *)malloc(nin*sizeof(double));
+        double* w = (double *)(void *)malloc(nw*sizeof(double));
         fill_seq(in, nin, -0.5, 0.1);
         fill_seq(w, nw, 0.2, -0.03);
         lancius_graph* g = lancius_graph_create();
@@ -595,7 +606,7 @@ static void h6_fusion_shape_guard(void) {
         lancius_node* r = lancius_relu(g, c);
         lancius_clear_error();
         lancius_schedule* s = run(g);
-        double* sep = (double*)malloc(N*Cout*Hout*Wout*sizeof(double));
+        double* sep = (double *)(void *)malloc(N*Cout*Hout*Wout*sizeof(double));
         memcpy(sep, r->runtime_data, N*Cout*Hout*Wout*sizeof(double));
         lancius_schedule_destroy(s);
         lancius_arena_reset(scratch);
@@ -624,8 +635,8 @@ static void h6_fusion_shape_guard(void) {
     {
         size_t N = 1, Cin = 1, Hin = 4, Win = 4, Cout = 1, Kh = 3, Kw = 3;
         size_t nin = N*Cin*Hin*Win, nw = Cout*Cin*Kh*Kw;
-        double* in = (double*)malloc(nin*sizeof(double));
-        double* w = (double*)malloc(nw*sizeof(double));
+        double* in = (double *)(void *)malloc(nin*sizeof(double));
+        double* w = (double *)(void *)malloc(nw*sizeof(double));
         fill_seq(in, nin, 0.1, 0.1);
         fill_seq(w, nw, 0.3, 0.05);
         lancius_graph* g = lancius_graph_create();
@@ -656,15 +667,15 @@ static void h7_op_table_no_wired_half(void) {
      * (correct values, wrong error) shows up here. */
     {
         size_t B = 3, Hd = 4, N = 1, C = 1, H = 4, W = 4;
-        double* x = (double*)malloc(B*Hd*sizeof(double));
-        double* gm = (double*)malloc(Hd*sizeof(double));
-        double* bt = (double*)malloc(Hd*sizeof(double));
-        double* wi = (double*)malloc(C*Hd*sizeof(double));
-        double* kk = (double*)malloc(B*Hd*sizeof(double));
-        double* gg = (double*)malloc(Hd*sizeof(double));
-        double* up = (double*)malloc(B*Hd*sizeof(double));
-        double* im = (double*)malloc(N*C*H*W*sizeof(double));
-        double* kw = (double*)malloc(C*3*3*sizeof(double));
+        double* x = (double *)(void *)malloc(B*Hd*sizeof(double));
+        double* gm = (double *)(void *)malloc(Hd*sizeof(double));
+        double* bt = (double *)(void *)malloc(Hd*sizeof(double));
+        double* wi = (double *)(void *)malloc(C*Hd*sizeof(double));
+        double* kk = (double *)(void *)malloc(B*Hd*sizeof(double));
+        double* gg = (double *)(void *)malloc(Hd*sizeof(double));
+        double* up = (double *)(void *)malloc(B*Hd*sizeof(double));
+        double* im = (double *)(void *)malloc(N*C*H*W*sizeof(double));
+        double* kw = (double *)(void *)malloc(C*3*3*sizeof(double));
         fill_seq(x, B*Hd, -0.4, 0.15);
         fill_seq(gm, Hd, 0.8, 0.05);
         fill_seq(bt, Hd, -0.1, 0.02);
@@ -775,7 +786,6 @@ static void h8_broadcast_to_shape_contract(void) {
         for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
             lancius_graph* g = lancius_graph_create();
             lancius_node* x;
-            size_t nin = 1; for (uint8_t d = 0; d < cases[i].ind; d++) nin *= cases[i].in[d];
             if (cases[i].ind == 2) x = lancius_input(g, cases[i].in[0], cases[i].in[1]);
             else if (cases[i].ind == 3) x = lancius_input_3d(g, cases[i].in[0], cases[i].in[1], cases[i].in[2]);
             else x = lancius_input_4d(g, cases[i].in[0], cases[i].in[1], cases[i].in[2], cases[i].in[3]);
@@ -844,7 +854,7 @@ static void h8_broadcast_to_shape_contract(void) {
         size_t nin = 2*1*4, nout = 2*3*4;
         lancius_graph* g = lancius_graph_create();
         lancius_node* x = lancius_input_3d(g, 2, 1, 4);
-        double* xd = (double*)malloc(nin*sizeof(double));
+        double* xd = (double *)(void *)malloc(nin*sizeof(double));
         for (size_t i = 0; i < nin; i++) xd[i] = 0.25*(double)i;
         lancius_node_bind_owned_heap(x, xd);
         lancius_node* bc = lancius_broadcast_to_shape(g, x, (size_t[]){2,3,4}, 3);
@@ -855,7 +865,7 @@ static void h8_broadcast_to_shape_contract(void) {
             lancius_clear_error();
             lancius_schedule* s = run(g);
             CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H8 3-D expanding broadcast runs");
-            double* ref = (double*)malloc(nout*sizeof(double));
+            double* ref = (double *)(void *)malloc(nout*sizeof(double));
             memcpy(ref, y->runtime_data, nout*sizeof(double));
             lancius_schedule_destroy(s);
             lancius_arena_reset(scratch);
@@ -912,7 +922,7 @@ static void h9_int8_accumulator_width(void) {
     for (size_t i = 0; i < Cin * K * K; i++) in[i] = 127;
 
     double scale = 1.0;
-    double* out = (double*)calloc(1, sizeof(double));
+    double* out = (double *)(void *)calloc(1, sizeof(double));
     kernel_conv2d_int8_fwd(out, in, w, scale, scale, 1, Cin, K, K, 1, K, K, 1, 0);
     lancius_clear_error();
     CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H9 deep INT8 conv executes clean");

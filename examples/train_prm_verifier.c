@@ -570,7 +570,6 @@ int main(int argc, char** argv) {
             size_t tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
         }
         double epoch_loss = 0.0;
-        size_t nb = 0;
         for (size_t start = 0; start < tr.n; start += BATCH) {
             size_t rows = tr.n - start;
             if (rows > BATCH) rows = BATCH;
@@ -585,7 +584,6 @@ int main(int argc, char** argv) {
             sgd_momentum_step(m.b1, m.vb1, m.gb1, H,           LR, MOMENTUM, 0.0);
             sgd_momentum_step(m.W2, m.mW2, m.gW2, H*NCLASS,     LR, MOMENTUM, WD);
             sgd_momentum_step(m.b2, m.vb2, m.gb2, NCLASS,       LR, MOMENTUM, 0.0);
-            nb += rows;
         }
         /* honest training-set loss: the pure reference on the full train split */
         double* lg = (double*)malloc(tr.n*NCLASS*sizeof(double));

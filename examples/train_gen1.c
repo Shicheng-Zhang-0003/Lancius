@@ -69,7 +69,7 @@ static corpus load(const char* dir, const char* split){
     FILE* f=fopen(p,"rb"); if(!f){ fprintf(stderr,"cannot open %s\n",p); die("X"); }
     fseek(f,0,SEEK_END); long by=ftell(f); fseek(f,0,SEEK_SET);
     c.n = (size_t)by/(FEAT*(long)sizeof(double));
-    c.X = (double*)malloc(c.n*FEAT*sizeof(double));
+    c.X = (double *)(void *)malloc(c.n*FEAT*sizeof(double));
     if (!c.X) die("oom X");
     if (fread(c.X,sizeof(double),c.n*FEAT,f)!=c.n*FEAT) die("short X");
     fclose(f);
@@ -103,26 +103,26 @@ static size_t nparams(void){
 }
 
 static void minit(model* m){
-    m->W1=(double*)xcalloc((size_t)FEAT*H1,sizeof(double),"W1");
-    m->b1=(double*)xcalloc(H1,sizeof(double),"b1");
-    m->W2=(double*)xcalloc(H1*H2,sizeof(double),"W2");
-    m->b2=(double*)xcalloc(H2,sizeof(double),"b2");
-    m->W3=(double*)xcalloc(H2*(size_t)NCLASS,sizeof(double),"W3");
-    m->b3=(double*)xcalloc((size_t)NCLASS,sizeof(double),"b3");
-    m->mW1=(double*)xcalloc((size_t)FEAT*H1,sizeof(double),"mW1");
-    m->v1 =(double*)xcalloc(H1,sizeof(double),"v1");
-    m->mW2=(double*)xcalloc(H1*H2,sizeof(double),"mW2");
-    m->v2 =(double*)xcalloc(H2,sizeof(double),"v2");
-    m->mW3=(double*)xcalloc(H2*(size_t)NCLASS,sizeof(double),"mW3");
-    m->v3 =(double*)xcalloc((size_t)NCLASS,sizeof(double),"v3");
-    m->gW1=(double*)xcalloc((size_t)FEAT*H1,sizeof(double),"gW1");
-    m->gb1=(double*)xcalloc(H1,sizeof(double),"gb1");
-    m->gW2=(double*)xcalloc(H1*H2,sizeof(double),"gW2");
-    m->gb2=(double*)xcalloc(H2,sizeof(double),"gb2");
-    m->gW3=(double*)xcalloc(H2*(size_t)NCLASS,sizeof(double),"gW3");
-    m->gb3=(double*)xcalloc((size_t)NCLASS,sizeof(double),"gb3");
-    m->Xb=(double*)xcalloc(BATCH*FEAT,sizeof(double),"Xb");
-    m->Tb=(double*)xcalloc(BATCH*(size_t)NCLASS,sizeof(double),"Tb");
+    m->W1=(double *)(void *)xcalloc((size_t)FEAT*H1,sizeof(double),"W1");
+    m->b1=(double *)(void *)xcalloc(H1,sizeof(double),"b1");
+    m->W2=(double *)(void *)xcalloc(H1*H2,sizeof(double),"W2");
+    m->b2=(double *)(void *)xcalloc(H2,sizeof(double),"b2");
+    m->W3=(double *)(void *)xcalloc(H2*(size_t)NCLASS,sizeof(double),"W3");
+    m->b3=(double *)(void *)xcalloc((size_t)NCLASS,sizeof(double),"b3");
+    m->mW1=(double *)(void *)xcalloc((size_t)FEAT*H1,sizeof(double),"mW1");
+    m->v1 =(double *)(void *)xcalloc(H1,sizeof(double),"v1");
+    m->mW2=(double *)(void *)xcalloc(H1*H2,sizeof(double),"mW2");
+    m->v2 =(double *)(void *)xcalloc(H2,sizeof(double),"v2");
+    m->mW3=(double *)(void *)xcalloc(H2*(size_t)NCLASS,sizeof(double),"mW3");
+    m->v3 =(double *)(void *)xcalloc((size_t)NCLASS,sizeof(double),"v3");
+    m->gW1=(double *)(void *)xcalloc((size_t)FEAT*H1,sizeof(double),"gW1");
+    m->gb1=(double *)(void *)xcalloc(H1,sizeof(double),"gb1");
+    m->gW2=(double *)(void *)xcalloc(H1*H2,sizeof(double),"gW2");
+    m->gb2=(double *)(void *)xcalloc(H2,sizeof(double),"gb2");
+    m->gW3=(double *)(void *)xcalloc(H2*(size_t)NCLASS,sizeof(double),"gW3");
+    m->gb3=(double *)(void *)xcalloc((size_t)NCLASS,sizeof(double),"gb3");
+    m->Xb=(double *)(void *)xcalloc(BATCH*FEAT,sizeof(double),"Xb");
+    m->Tb=(double *)(void *)xcalloc(BATCH*(size_t)NCLASS,sizeof(double),"Tb");
     double s1=sqrt(2.0/(double)(FEAT+H1));
     double s2=sqrt(2.0/(double)(H1+H2));
     double s3=sqrt(2.0/(double)(H2+NCLASS));
@@ -222,8 +222,8 @@ static void fwd_logits(const model* m,const double* X,size_t n,double* z){
      * math per row keeps serial order -> bit-identical to serial. */
     #pragma omp parallel
     {
-        double* hid1=(double*)malloc(H1*sizeof(double));
-        double* hid2=(double*)malloc(H2*sizeof(double));
+        double* hid1=(double *)(void *)malloc(H1*sizeof(double));
+        double* hid2=(double *)(void *)malloc(H2*sizeof(double));
         if(!hid1||!hid2) die("fwd tmp");
         #pragma omp for schedule(static)
         for(size_t i=0;i<n;i++){
@@ -267,7 +267,7 @@ typedef struct {
 static void mreset(met* m){ memset(m,0,sizeof *m); }
 static void macc(met* m,const model* md,const double* X,const int* L,const int* S,
                  size_t n,int want_step){
-    double* z=(double*)malloc(n*NCLASS*sizeof(double));
+    double* z=(double *)(void *)malloc(n*NCLASS*sizeof(double));
     if(!z) die("macc");
     fwd_logits(md,X,n,z);
     long correct=0, w1=0; double absd=0;
@@ -345,12 +345,12 @@ static int export_lancius(const model* m, const char* path, size_t rows) {
                 lancius_error_string(lancius_get_error()));
         lancius_graph_destroy(g); return -1;
     }
-    lancius_node_bind_external(W1n, (double*)m->W1);
-    lancius_node_bind_external(b1n, (double*)m->b1);
-    lancius_node_bind_external(W2n, (double*)m->W2);
-    lancius_node_bind_external(b2n, (double*)m->b2);
-    lancius_node_bind_external(W3n, (double*)m->W3);
-    lancius_node_bind_external(b3n, (double*)m->b3);
+    lancius_node_bind_external(W1n, (double *)(void *)m->W1);
+    lancius_node_bind_external(b1n, (double *)(void *)m->b1);
+    lancius_node_bind_external(W2n, (double *)(void *)m->W2);
+    lancius_node_bind_external(b2n, (double *)(void *)m->b2);
+    lancius_node_bind_external(W3n, (double *)(void *)m->W3);
+    lancius_node_bind_external(b3n, (double *)(void *)m->b3);
     lancius_node* h1 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, Xn, W1n), b1n));
     lancius_node* h2 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, h1, W2n), b2n));
     lancius_node* z3 = lancius_add(g, lancius_matmul(g, h2, W3n), b3n);
@@ -395,7 +395,7 @@ static int verify_lancius(const char* path, const model* m,
 
     lancius_arena* ar = lancius_arena_create(256u*1024u*1024u);
     if (!ar) { lancius_graph_destroy(g); return -1; }
-    lancius_node_bind_external(Xn, (double*)X);
+    lancius_node_bind_external(Xn, X);
     lancius_schedule* sch = lancius_ir_schedule(g);
     if (!sch) { lancius_arena_destroy(ar); lancius_graph_destroy(g); return -1; }
     lancius_schedule_execute(sch, ar);
@@ -428,7 +428,7 @@ static int verify_lancius(const char* path, const model* m,
 
     double worst = 0.0;
     if (out) {
-        double* ref = (double*)malloc(n*NCLASS*sizeof(double));
+        double* ref = (double *)(void *)malloc(n*NCLASS*sizeof(double));
         fwd_logits(m, X, n, ref);
         for (size_t i = 0; i < n*NCLASS; i++) {
             double d = fabs(ref[i] - out->runtime_data[i]);
@@ -448,14 +448,14 @@ static int verify_lancius(const char* path, const model* m,
 /* ---- self-contained gradient check (graph's own MSE objective) ---- */
 static void gradcheck(void){
     size_t n=BATCH > 8 ? 8 : BATCH;
-    double* W1=(double*)xcalloc((size_t)FEAT*H1,sizeof(double),"gW1");
-    double* b1=(double*)xcalloc(H1,sizeof(double),"gb1");
-    double* W2=(double*)xcalloc(H1*H2,sizeof(double),"gW2");
-    double* b2=(double*)xcalloc(H2,sizeof(double),"gb2");
-    double* W3=(double*)xcalloc(H2*(size_t)NCLASS,sizeof(double),"gW3");
-    double* b3=(double*)xcalloc((size_t)NCLASS,sizeof(double),"gb3");
-    double* X =(double*)xcalloc(n*FEAT,sizeof(double),"gX");
-    double* T =(double*)xcalloc(n*NCLASS,sizeof(double),"gT");
+    double* W1=(double *)(void *)xcalloc((size_t)FEAT*H1,sizeof(double),"gW1");
+    double* b1=(double *)(void *)xcalloc(H1,sizeof(double),"gb1");
+    double* W2=(double *)(void *)xcalloc(H1*H2,sizeof(double),"gW2");
+    double* b2=(double *)(void *)xcalloc(H2,sizeof(double),"gb2");
+    double* W3=(double *)(void *)xcalloc(H2*(size_t)NCLASS,sizeof(double),"gW3");
+    double* b3=(double *)(void *)xcalloc((size_t)NCLASS,sizeof(double),"gb3");
+    double* X =(double *)(void *)xcalloc(n*FEAT,sizeof(double),"gX");
+    double* T =(double *)(void *)xcalloc(n*NCLASS,sizeof(double),"gT");
     int*   L =(int*)xcalloc(n,sizeof(int),"gL");
     rseed(SEED^0x5EEDu);
     for(size_t i=0;i<(size_t)FEAT*H1;i++) W1[i]=gauss_()*sqrt(2.0/(double)(FEAT+H1));
@@ -491,13 +491,13 @@ static void gradcheck(void){
     lancius_arena_reset(ar);
     lancius_schedule_execute(bs,ar);
     lancius_node* gW2=tg->grad_nodes[W2n->id];
-    double* GW=(double*)xcalloc(H1*H2,sizeof(double),"gcGW");
+    double* GW=(double *)(void *)xcalloc(H1*H2,sizeof(double),"gcGW");
     memcpy(GW,gW2->runtime_data,H1*H2*sizeof(double));
     lancius_schedule_destroy(bs); lancius_training_graph_destroy(tg);
     lancius_schedule_destroy(fs); lancius_graph_destroy(g); lancius_arena_destroy(ar);
 
     model rm; memset(&rm,0,sizeof rm); rm.W1=W1; rm.b1=b1; rm.W2=W2; rm.b2=b2; rm.W3=W3; rm.b3=b3;
-    double* Z=(double*)malloc(n*NCLASS*sizeof(double));
+    double* Z=(double *)(void *)malloc(n*NCLASS*sizeof(double));
     double ss=0; for(size_t i=0;i<H1*H2;i++) ss+=GW[i]*GW[i];
     double rms=sqrt(ss/(double)(H1*H2)); if(!(rms>0)) rms=1.0;
     double worst=0; int probes=0; double hh=1e-6;
@@ -546,8 +546,8 @@ int main(int argc,char** argv){
     }
     size_t nval=(size_t)(VALFRAC*(double)tr.n), nfit=tr.n-nval;
 
-    double* mu=(double*)xcalloc(FEAT,sizeof(double),"mu");
-    double* sd=(double*)xcalloc(FEAT,sizeof(double),"sd");
+    double* mu=(double *)(void *)xcalloc(FEAT,sizeof(double),"mu");
+    double* sd=(double *)(void *)xcalloc(FEAT,sizeof(double),"sd");
     for(size_t q=0;q<nfit;q++){ size_t i=idx[q];
         for(int k=0;k<FEAT;k++) mu[k]+=tr.X[i*FEAT+k]; }
     for(int k=0;k<FEAT;k++) mu[k]/=(double)nfit;
@@ -575,15 +575,15 @@ int main(int argc,char** argv){
     rseed(SEED);
 
     double best_val=-1.0;
-    double* bW1=(double*)malloc((size_t)FEAT*H1*sizeof(double));
-    double* bW2=(double*)malloc(H1*H2*sizeof(double));
-    double* bW3=(double*)malloc(H2*(size_t)NCLASS*sizeof(double));
-    double* bb1=(double*)malloc(H1*sizeof(double));
-    double* bb2=(double*)malloc(H2*sizeof(double));
-    double* bb3=(double*)malloc((size_t)NCLASS*sizeof(double));
+    double* bW1=(double *)(void *)malloc((size_t)FEAT*H1*sizeof(double));
+    double* bW2=(double *)(void *)malloc(H1*H2*sizeof(double));
+    double* bW3=(double *)(void *)malloc(H2*(size_t)NCLASS*sizeof(double));
+    double* bb1=(double *)(void *)malloc(H1*sizeof(double));
+    double* bb2=(double *)(void *)malloc(H2*sizeof(double));
+    double* bb3=(double *)(void *)malloc((size_t)NCLASS*sizeof(double));
     int best_ep=-1;
 
-    double* valX=(double*)malloc(nval*FEAT*sizeof(double));
+    double* valX=(double *)(void *)malloc(nval*FEAT*sizeof(double));
     int*    valL=(int*)malloc(nval*sizeof(int));
     int*    valS=(int*)malloc(nval*sizeof(int));
     for(size_t q=0;q<nval;q++){
@@ -609,7 +609,7 @@ int main(int argc,char** argv){
             }
             step_model(&m,rows);
         }
-        double* vz=(double*)malloc(nval*NCLASS*sizeof(double));
+        double* vz=(double *)(void *)malloc(nval*NCLASS*sizeof(double));
         fwd_logits(&m,valX,nval,vz);
         long ok=0, tot=0; double absd=0;
         for(size_t q=0;q<nval;q++){
@@ -680,7 +680,7 @@ int main(int argc,char** argv){
             }
             fclose(mf);
             int nrows[64]={0}, nok[64]={0};
-            double* z=(double*)malloc(te.n*NCLASS*sizeof(double));
+            double* z=(double *)(void *)malloc(te.n*NCLASS*sizeof(double));
             if (z) {
                 fwd_logits(&m,te.X,te.n,z);
                 for(size_t i=0;i<te.n;i++){

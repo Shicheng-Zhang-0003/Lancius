@@ -8,7 +8,7 @@
 // =====================================================================
 // STRESS TEST 1: ARENA HAMMERING (Fragmentation & Alignment)
 // =====================================================================
-int test_arena_hammering() {
+static int test_arena_hammering(void) {
     printf("[STRESS 1] Arena Hammering (100,000 reset cycles)...\n");
     lancius_arena* arena = lancius_arena_create(4096); // Small blocks to force chaining
     int pass = 1;
@@ -48,7 +48,7 @@ int test_arena_hammering() {
 // =====================================================================
 // STRESS TEST 2: AUTODIFF BROADCAST NIGHTMARE
 // =====================================================================
-int test_autodiff_broadcast() {
+static int test_autodiff_broadcast(void) {
     printf("[STRESS 2] Autodiff Broadcast & Reduction Nightmare...\n");
     lancius_graph* g = lancius_graph_create();
 
@@ -107,7 +107,7 @@ int test_autodiff_broadcast() {
 // =====================================================================
 // STRESS TEST 3: DEEP GRAPH SCHEDULING (Stack/Queue limits)
 // =====================================================================
-int test_deep_scheduler() {
+static int test_deep_scheduler(void) {
     printf("[STRESS 3] Deep Graph Scheduling (10,000 node chain)...\n");
     lancius_graph* g = lancius_graph_create();
     lancius_node* prev = lancius_input(g, 10, 10);
@@ -143,7 +143,7 @@ int test_deep_scheduler() {
 // =====================================================================
 // STRESS TEST 4: MALICIOUS DESERIALIZATION
 // =====================================================================
-int test_malicious_load() {
+static int test_malicious_load(void) {
     printf("[STRESS 4] Malicious Deserialization (Garbage & Truncation)...\n");
     int pass = 1;
 
@@ -171,7 +171,7 @@ int test_malicious_load() {
     return pass;
 }
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  LANCIUS ULTIMATE STRESS TEST (DEEP INSPECTION MODE)         \n");
     printf("================================================================\n\n");

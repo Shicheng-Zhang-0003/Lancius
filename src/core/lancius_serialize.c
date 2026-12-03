@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lancius/lancius_ir.h"
+#include "lancius/lancius_serialize_v2.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,10 +9,6 @@
 #define LANCIUS_MAGIC 0x21434E41 // "LANC!"
 /* v11A1 Task 6a: active format is v1. v2 lands in Task 6b. */
 #define LANCIUS_FORMAT_VERSION 1
-
-/* v11A1 Task 6b: v2 format entry points */
-int lancius_graph_save_v2(lancius_graph* g, const char* path);
-lancius_graph* lancius_graph_load_v2(const char* path);
 
 /* Despot truth: every write is checked; any failure unlinks the partial file
  * (was: return values discarded, truncated files reported as success). */

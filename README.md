@@ -1,49 +1,46 @@
 <!-- SECTION:HEADER -->
-# Lancius v12R2
+# Lancius V1.2-Stable
 
 ## Vibe Coded Industries Production 3
 
 > **New here?** [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) is the
 > canonical guide to how a model is defined, processed, executed, trained and
 > proved correct — pipeline stage by stage, the operation set and its
-> conventions, and the verification discipline.
-> **Internal milestone:** `v12R2` (point release `v12R2.4`)
-> **Public release:** `V1.2-RC3.4`
-> **Status:** Development release; RC3.4 publishes the compact I6 verifier family and its reproducibility bundle
+> conventions, and the verification discipline. The full documentation map is
+> [`docs/INDEX.md`](docs/INDEX.md).
+> **Public release:** `V1.2-Stable` (GitHub tag `V1.2-Stable`)
+> **Internal line:** `v12R2` (V1.2 cycle; `LANCIUS_VERSION_STRING` is `v1.2.0`)
+> **Status:** Stable release — v2 model format and stable C ABI unchanged since V1.1-Stable
 
 Lancius is a lightweight C machine-learning compiler and runtime focused on
 bare-metal inference, static graph execution, memory planning, and low-level
 runtime control.
 
-`v11S` is the first stable release of the Lancius 1.1 cycle.
-It represents the completion of the v11A3 hardening gate:
-feature freeze, loader hardening, model-format freeze with CRC32 integrity,
-sanitizer and fuzz validation, and full regression defense.
+`v11S` was the first stable release of the Lancius 1.1 cycle. `V1.2-Stable`
+is the stable release of the 1.2 cycle: it consolidates the `v12R2` work
+(learning, numerical correctness, loader integrity, execution contracts) and
+the `V1.2-RC3.x` model line, and hardens the tree for cross-compiler and
+cross-architecture builds.
 
-`v12R2` builds on the `v12R1` hardening baseline (itself on `v11S`).
-Its themes are **learning** (R2-1..R2-6) on top of inherited **hardening** (loader integrity, execution contracts, stability
-guards) and **mathematical correctness**: a hostile,
-formula-by-formula audit of every numeric path, with each confirmed defect
-fixed and re-proven by independent execution. Hardening batches V4 and V5
-extended this to threadpool, IR, examples, and Python tooling (38 defects
-total).
+Every translation unit in `src/` and `examples/` compiles clean under an
+extended strict-warning set with `-Werror` on GCC 13, 14 and 15, and the
+sources build and run on aarch64. The 1.2 cycle also added the unified trainer,
+the I6 compact verifier family and the I7 wide verifier configuration.
 
-The RC3.x point releases are model and dataset iterations. `V1.2-RC3.4` is
-the current point release. It publishes four compact I6 family verifiers,
-algorithm-held-out metrics, a 150-algorithm crossed stress audit, and the
-training corpus and checkpoints. The earlier RC3.3 sub-millilevel claims
-remain withdrawn: they used argmax labels for MAE and `MAE²` for MSE. RC3.4
-computes continuous MAE and per-row MSE independently. Its 100% stress
-accuracy applies to the generated checker-feature verdict task, not general
-math solving; see `generation_1/I6/README.md` for scope and limits.
+The RC3.3 I6 headline remains withdrawn: it used argmax labels for MAE and
+`MAE²` for MSE. RC3.4 computes continuous MAE and per-row MSE independently.
+Its 100% stress accuracy applies to the generated checker-feature verdict
+task, not general math solving; see `generation_1/I6/README.md` for scope and
+limits. The V1.2-Stable release notes are
+[`docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`](docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md).
 <!-- /SECTION:HEADER -->
 
 <!-- SECTION:RELEASE_IDENTITY -->
 ## Release Identity
 
-| Internal Version | Public Version       | Release Type      |
-|------------------|----------------------|-------------------|
-| `v12R2.4` (base `v12R2`) | `V1.2-RC3.4` | Development Milestone (RC3.x point release) |
+| Internal Version | Public Version | Release Type |
+|------------------|----------------|--------------|
+| `v12R2` (`v1.2.0`) | `V1.2-Stable` | **Stable release** of the 1.2 cycle |
 
 Lancius uses the following internal milestone progression:
 
@@ -61,21 +58,34 @@ Where:
 
 `v12R2` is the second development milestone of the v12 cycle (the R2 phase
 in R-series numbering), built on the `v11S` stable baseline via `v12R1`.
+`V1.2-Stable` closes the cycle: it consolidates `v12R2` and the
+`V1.2-RC3.x` point releases into the stable 1.2 release.
 
-> This is a development milestone.
-> Binary compatibility is guaranteed for v2 models written by v11S+.
+> This is a stable release.
+> The v2 model format and the stable C ABI are unchanged since `V1.1-Stable`;
+> v2 models written by `v11S` and later load unchanged.
 
-**RC3.x model line (starts at `V1.2-RC3.1`; current point `V1.2-RC3.4`).**
-Point releases on this cycle update model, dataset, and training/runtime
-behavior. RC3.4 has no model-format or stable-API break, but corrects training
-losses, clipping, and numerical edge cases in `src/`. The rules and
-per-release asset provenance live in `MANIFEST.md` and
-the release notes under `docs/releases/v12R2/`
-(`GITHUB_RELEASE_V1.2-RC3.4.md` is current).
+**RC3.x model line (starts at `V1.2-RC3.1`; final point `V1.2-RC3.4`).**
+The RC3.x point releases updated model, dataset, and training/runtime
+behavior. RC3.4 corrected training losses, clipping, and numerical edge cases
+in `src/` without a model-format or stable-API break. `V1.2-Stable` includes
+those corrections. Per-release asset provenance lives in `MANIFEST.md` and
+the notes under `docs/releases/v12R2/`; the consolidated history is
+`CHANGELOG.md`.
 <!-- /SECTION:RELEASE_IDENTITY -->
 
 <!-- SECTION:HIGHLIGHTS -->
-## v12R2 Highlights
+## V1.2-Stable Highlights
+
+**Cross-compiler and cross-architecture hardened.** Every translation unit in
+`src/` (20) and `examples/` (47) compiles clean under an extended
+strict-warning set with `-Werror` on GCC 13, 14 and 15, at both `-O1` and the
+production `-O3 -mavx2 -mfma`. Clang 18 is compile-clean against its compatible
+flag subset. The sources also build and run on aarch64 (43 binaries cross-built,
+7 smoke binaries green under qemu-user) and compile clean under ILP32
+(`-m32`). The makefile no longer assumes an x86-64 host. Details and the exact
+matrix are in the
+[stable release notes](docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md).
 
 `v12R2` keeps v12R1 numerical honesty and proves Lancius can learn: every kernel, executor, gradient,
 shape formula, serializer field, and converter mapping was independently
@@ -179,7 +189,7 @@ eval_verifier harness, sandbox caps, CLI eval verb. See `CHANGELOG.md`.
 <!-- /SECTION:HIGHLIGHTS -->
 
 <!-- SECTION:WHATS_CHANGED -->
-## What Changed Since v11S
+## What Changed Since V1.1-Stable
 
 ### Fixed
 
@@ -252,10 +262,11 @@ Lancius is primarily built with GNU Make.
 
 ### Requirements
 
-- C11-compatible compiler, such as GCC or Clang
-- GNU Make
-- OpenMP support
-- Linux x86_64 is the primary supported environment
+- C11-compatible compiler with OpenMP: GCC (13, 14, 15 tested) or Clang
+  (18 compile-clean). OpenMP is a hard build dependency.
+- GNU Make, or CMake 3.15+
+- Linux/POSIX (`pthread.h` and `unistd.h` are used; Windows/MSVC is not a
+  target)
 - Python3 + NumPy for `make check-oracle` (hard requirement: `kernel_oracle.py`/`graph_oracle.py` import NumPy at module scope); PyTorch CPU for the full 276/276 evidence (`pip install --index-url https://download.pytorch.org/whl/cpu torch`; conv/math/trainlib layers have no non-circular NumPy fallback)
 
 On Debian/Ubuntu-like systems:
@@ -264,6 +275,16 @@ On Debian/Ubuntu-like systems:
 sudo apt install build-essential libcurl4-openssl-dev zlib1g-dev python3-numpy
 pip install --index-url https://download.pytorch.org/whl/cpu torch
 ```
+
+Cross-compilation needs the matching cross toolchain and the target's OpenMP
+runtime, for example `gcc-aarch64-linux-gnu` plus
+`libgomp` for the target. CMake cross builds additionally need a toolchain
+file so `CMAKE_SYSTEM_PROCESSOR` reflects the target.
+
+On x86-64 the default build enables `-mavx2 -mfma`; the resulting binary
+requires an AVX2-capable CPU (there is no runtime CPU dispatch). To target
+baseline x86-64, remove those two flags. The makefile derives the SIMD flags
+from `$(CC) -dumpmachine`, so a non-x86 cross compiler does not receive them.
 
 ### Build with Make
 
@@ -305,7 +326,23 @@ cmake --build build
 ```
 
 The Makefile remains the canonical build path for running the full validation
-suite.
+suite. Both build systems were verified under GCC 14 and 15, producing
+`liblancius.a` and `liblancius.so`.
+
+### Cross-compilation
+
+The makefile derives its target from the compiler, so a cross build is the same
+command with `CC` overridden:
+
+```bash
+make CC=aarch64-linux-gnu-gcc -j"$(nproc)"
+```
+
+This was verified end to end: 43 ARM64 binaries cross-built and 7 smoke
+binaries ran clean under qemu-user. The source tree also compiles clean under
+ILP32 (`gcc -m32`). See the
+[stable release notes](docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md) for
+the full matrix.
 
 ### Optional Python Tooling
 
@@ -321,7 +358,10 @@ python3 -m pip install onnx onnxruntime numpy
 <!-- SECTION:VALIDATION -->
 ## Validation
 
-Lancius `v12R2` uses a layered validation suite.
+Lancius `V1.2-Stable` uses a layered validation suite. The stable release was
+gated on GCC 13 and re-run inside official GCC 14 and GCC 15 containers, plus
+real aarch64 and ILP32 (`-m32`) builds. Every gate below passed on GCC 13, 14
+and 15.
 
 The minimum development gate is:
 
@@ -484,12 +524,45 @@ make check-ubstrict   # UBSan alone with -fno-sanitize-recover=all (signed overf
 make check-mutation   # inject real defects and require this gate to go red
 ```
 
-`make check-mutation` is the one that matters most: it tries 19 mutations
-(18 real defects + 1 verified-neutral arena-rounding) and requires the gate to
-catch every real one. The first run caught 8 and **missed 7**;
-each of those 7 became a permanent check in `audit_v7_hardening`. The current
-tally is 18/18 caught, 1 verified behaviourally neutral, 0 holes. Details and the
-per-mutation record are in `docs/DESPOT_TRUTH_V2.md` §16.
+`make check-mutation` is the one that matters most: it makes 20 mutation
+attempts (18 real defects + 1 verified-neutral arena-rounding + 2 targets that
+cannot be located) and requires the gate to catch every real one. The first run
+caught 8 and **missed 7**; each of those 7 became a permanent check in
+`audit_v7_hardening`. The current tally is 17 caught, 1 verified behaviourally
+neutral, 0 holes, and 2 skipped coverage gaps (`clip_global_norm` and the
+`L1→L2` global-norm clip, both recorded in `KNOWN_LIMITATIONS.md`). Details and
+the per-mutation record are in `docs/DESPOT_TRUTH_V2.md` §16.
+
+### Cross-Compiler and Cross-Architecture Validation
+
+Every translation unit (`src/` 20, `examples/` 47 = 67 files) is compiled with
+the extended strict flag set (`-Wall -Wextra -Wpedantic -Werror`
+`-Wcast-align -Wcast-qual -Wwrite-strings -Wformat=2 -Wlogical-op`
+`-Wmissing-declarations -Wmissing-prototypes -Wnested-externs`
+`-Wold-style-definition -Wpacked -Wpointer-arith -Wredundant-decls -Wshadow`
+`-Wstrict-prototypes -Wswitch-default -Wswitch-enum -Wundef -Wunused`
+`-Wvarargs`) at both `-O1` and `-O3 -mavx2 -mfma`:
+
+| Compiler | Version | Result |
+|---|---|---|
+| GCC | 13.3.0 (host) | 67/67 at both `-O1` and `-O3 -mavx2 -mfma` |
+| GCC | 14.4.0 (container) | 67/67 at both, full gate suite green |
+| GCC | 15.3.0 (container) | 67/67 at both, full gate suite green |
+| Clang | 18.1.3 | 67/67 compile-clean against its compatible flag subset¹ |
+| aarch64 | `gcc-aarch64-linux-gnu` 14.2.0 | 67/67 compile-clean; 43 binaries cross-built; 7 smoke binaries green under qemu-user |
+| x86 ILP32 | GCC 14.4.0 `-m32` | 67/67 compile-clean |
+
+¹ Clang does not accept the GCC-only `-Wlogical-op`, `-Wpacked` or
+`-Wredundant-decls`; it was probed with the extracted `libomp` headers.
+Clang runtime/link was not exercised on the validation host (no system
+`libomp`). ASan-instrumented binaries are not run under qemu-user because ASan's
+own initialisation is unsupported there; this is a qemu limitation, not a
+Lancius defect.
+
+The external oracles were produced inside the GCC 14 and GCC 15 containers and
+compared on the host, so the checking side never links Lancius: 46/46 kernels,
+45/45 graph ops, 169/169 train-lib, 11/11 conv2d and 13/13
+reductions+softmax.
 
 ### Primary-source verification
 
@@ -531,7 +604,11 @@ numerics substrate at all.
 <!-- SECTION:FEATURE_STATUS -->
 ## Feature Status
 
-Lancius `v12R2` is a development milestone.
+Lancius `V1.2-Stable` is the stable release of the 1.2 cycle. "Stable" here
+means the v2 model format and stable C ABI are frozen and the gate suite is
+green across the compiler/architecture matrix above; it does not mean every
+subsystem below is production-complete. The status column is the honest
+per-area state.
 
 The following table describes the current status of major subsystems.
 
@@ -565,12 +642,14 @@ expanded stress results described above.
 <!-- SECTION:KNOWN_LIMITATIONS -->
 ## Known Limitations
 
-Lancius `v12R2` is a development milestone.
+Lancius `V1.2-Stable` inherits the v12R2 boundaries; they are intentional and
+unchanged by the stable release.
 
 Its limitations are intentional boundaries. They define what this release is
 not claiming to be.
 
-> `v12R2` is a development milestone. The limitations below define its supported scope.
+> `V1.2-Stable` is a stable release of the runtime, model format and ABI. The
+> limitations below define its supported scope.
 
 The binding contract lives in one place: **`KNOWN_LIMITATIONS.md`**. It is
 restated here only as essence, so the two can never drift apart:
@@ -578,14 +657,17 @@ restated here only as essence, so the two can never drift apart:
 - Edge/bare-metal inference within documented scope; stable C API covers
   the core inference workflow; v2 binary compatibility guaranteed for
   models written by v11S+; internal APIs may change.
-- CPU-only, static graphs, no dynamic shapes; Linux x86_64 primary
-  (Makefile targets AVX2/FMA).
+- CPU-only, static graphs, no dynamic shapes; Linux/POSIX is the target
+  (verified on x86-64, aarch64 and 32-bit x86; Windows/MSVC is not a target).
+  On x86-64 the default build targets AVX2/FMA with no runtime dispatch.
 - Transformers, FP32-beyond-matmul, training, and broad ONNX are
   experimental or deferred — each fails loud outside its scope.
 - v2 integrity required by default (`checksum == 0` rejected unless
   `LANCIUS_ALLOW_LEGACY_UNVERIFIED=1`).
 
-The current milestone (`v12R2`) is scoped in `docs/v12R2_SCOPE.md`.
+The `v12R2` scope that this stable release completes is recorded in
+`docs/v12R2_SCOPE.md` (historical, completed). The binding boundaries are in
+`KNOWN_LIMITATIONS.md`.
 <!-- /SECTION:KNOWN_LIMITATIONS -->
 
 <!-- SECTION:MODEL_FORMAT -->
@@ -667,37 +749,43 @@ python3 tools/audit/audit_pytorch_parity.py
 <!-- SECTION:DOCUMENTATION -->
 ## Documentation
 
-Each document owns one thing; start here, then follow pointers:
+Each document owns one thing; the consolidated map is
+[`docs/INDEX.md`](docs/INDEX.md). Start there, then follow pointers:
 
-- `STATUS.md` — current milestone status (the only live status)
+- `docs/INDEX.md` — **entry point**: every document, its owner, and reading paths
+- `STATUS.md` — current release status and the live gate matrix
 - `CHANGELOG.md` — per-batch fix history (the only fix list)
 - `KNOWN_LIMITATIONS.md` — binding boundaries (the only contract)
 - `MANIFEST.md` — compatibility contract (the only compat statement)
-- `I6_TRAINING_STATUS.md` — I6 training record and completion snapshot
+- `docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md` — **V1.2-Stable
+  release notes** (the canonical stable record)
+- `I6_TRAINING_STATUS.md` — historical I6 training record (RC3.x)
 - `generation_1/I6/README.md` — I6 model card, architecture, corpus,
   training and evaluation instructions
-- `docs/DESPOT_TRUTH_V2.md` — audit proofs incl. V3/V4/V5/V6 addenda
-- `docs/ARCHITECTURE.md` — subsystem contracts and pipeline
-- `docs/v12R2_SCOPE.md` — current-milestone scope (binding for v12R2)
+- `generation_1/I7/README.md` — I7 wide verifier configuration
+- `docs/DESPOT_TRUTH_V2.md` — audit proofs incl. V3/V4/V5/V6/V7 addenda
+- `docs/ARCHITECTURE.md` — subsystem contracts, invariants, portability
+- `docs/HOW_IT_WORKS.md` — honest end-to-end pipeline guide
+- `docs/v12R2_SCOPE.md` — completed R2 scope (delivered as V1.2-Stable)
 - `docs/releases/v12R1/GITHUB_RELEASE_v12R1.md` — v12R1 release notes
-- `docs/releases/v11S/GITHUB_RELEASE_v11S.md` — v11S release notes
+- `docs/releases/v11S/GITHUB_RELEASE_v11S.md` — V1.1-Stable release notes
 - `docs/releases/v10S/RELEASE_NOTES_v10S.md` — historical v10S notes
-- `docs/releases/v12R2/GITHUB_RELEASE_V1.2-RC3.4.md` — current release notes
-  (the RC3.x model line); `GITHUB_RELEASE_V1.2-RC3.3.md`,
+- `docs/releases/v12R2/GITHUB_RELEASE_V1.2-RC3.4.md` — final RC3.x point
+  release notes; `GITHUB_RELEASE_V1.2-RC3.3.md`,
   `GITHUB_RELEASE_V1.2-RC3.2.md` and
   `GITHUB_RELEASE_V1.2-RC3.1.md` are the previous points, and
   `GITHUB_RELEASE_V1.2-RC3.md` is the base. Trained models are distributed
   through the GitHub release pages where attached; `*.lancius` is gitignored,
-  and the RC3.4 I6 experts, checkpoints, training corpus, and full stress
-  manifests are attached to the release; generated outputs remain gitignored
+  and generated corpora/checkpoint trees under `generation_1/I7/` are ignored
+  in-tree
 - `docs/v11A3_SCOPE.md`, `docs/v11A2_SCOPE.md`, `docs/v11A1_SCOPE.md` — frozen history
 - `docs/v11A1_MODEL_FORMAT.md`, `docs/v11A1_OPS.md` — historical direction
-  (bannered as superseded; do not quote for v12R1 behavior)
+  (bannered as superseded; do not quote for current behavior)
 - `SECURITY.md` — security reporting policy
 
-> Historical files (`v11A*`, `v10S`) describe their own milestones, not
-> v12R2. Quoting them for current behavior is a documentation bug —
-> report it.
+> Historical files (`v11A*`, `v10S`, RC3.x notes) describe their own
+> milestones, not V1.2-Stable. Quoting them for current behavior is a
+> documentation bug — report it.
 <!-- /SECTION:DOCUMENTATION -->
 
 <!-- SECTION:ROADMAP -->
@@ -724,40 +812,40 @@ For public GitHub releases, internal milestones are mapped as follows:
 | `v12R2.1`          | `V1.2RC3.1`          | First point release: model/dataset/fabric iterations; I3 + I4 assets |
 | `v12R2.2`          | `V1.2RC3.2`          | Second point release: I6 flagship verifier lands, I5 rules engine |
 | `v12R2.3`          | `V1.2-RC3.3`          | Historical point release: corpus label-noise floor removed; prior I6 metric headline withdrawn after audit |
-| `v12R2.4`          | `V1.2-RC3.4`          | Current point release: compact I6 family experts, corrected trainer numerics, 150-algorithm expanded stress bundle |
+| `v12R2.4`          | `V1.2-RC3.4`          | Final point release: compact I6 family experts, corrected trainer numerics, 150-algorithm expanded stress bundle |
+| `v12R2` (1.2.0)    | `V1.2-Stable`         | **Stable release:** consolidates the V1.2-RC3.x line and hardens cross-compiler / cross-architecture builds |
 
 ### Current Milestone
 
 This release is:
 
 ```text
-v12R2.4  (public V1.2-RC3.4)
+V1.2-Stable  (internal line v12R2, version v1.2.0)
 ```
 
 Its theme is:
 
-> Mute mathematician learns: v12R1 honesty kept, plus corrected training
-> numerics and the compact I6 verifier family. I6 scores generated
+> Mute mathematician learns, and the tree is proven portable. V1.2-Stable
+> consolidates v12R1 honesty, corrected training numerics, the compact I6
+> verifier family and the I7 configuration, and validates the C sources across
+> GCC 13/14/15, Clang 18, aarch64 and 32-bit x86. I6 scores generated
 > checker-derived verdict features; it does not parse or solve free-form math.
-> RC3.4 publishes its models, checkpoints, corpus, and full stress audit.
 
-Previous milestone: v12R1 / V1.2RC1 (hardening plus numerical correctness).
-Stable baseline: v11S / V1.1.
+Stable baseline: V1.1-Stable. Previous development milestone: v12R1.
 
 ### Next Milestone
 
-The next milestone is `v12R3` (the R3 freeze/hardening phase), followed by the v12 freeze,
-hardening, and bug-hunting phase (R3) and the `v12S` stable release
-candidate (public `V1.2`). Scope — not just direction — is fixed in
-`docs/v12R2_SCOPE.md`; candidate work listed anywhere else is stale
-unless that file says so.
+The next development milestone is `v12R3` (the R3 freeze/hardening phase),
+followed by the `v12S` stable release candidate. Scope is fixed in the
+scope document for that milestone; candidate work listed anywhere else is
+stale unless that document says so.
 
 ### Stable Release
 
-`v11S` **is** the stable release.
-
-The next stable release will be `v12S` (public `V1.2`), cut after the v12 development
-cycle completes its hardening gate.
+`V1.2-Stable` **is** the stable release of the 1.2 cycle. It supersedes
+`V1.1-Stable` while keeping the v2 model format and stable C ABI compatible.
+The next stable release will be `v12S`, cut after the v12 cycle completes its
+hardening gate.
 <!-- /SECTION:ROADMAP -->
 
 <!-- SECTION:SECURITY -->

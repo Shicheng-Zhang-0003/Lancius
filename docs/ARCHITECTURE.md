@@ -1,10 +1,11 @@
-# Lancius v12R2 Architecture Overview
+# Lancius V1.2-Stable Architecture Overview
 
-> **For the mechanics, read [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).** This page
-> gives the shape of the system. `HOW_IT_WORKS.md` gives the pipeline stage by
-> stage with the actual API names and files, the operation set and its
-> conventions, the training path, the verification discipline, the procedure
-> for adding an operation, and the honest limits.
+**Architecture of the V1.2-Stable release.** This page gives the shape of the
+system; [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) gives the pipeline stage by stage
+with the actual API names and files. The release is stable: the v2 model
+format and stable C ABI are frozen and compatible with V1.1-Stable, and the
+gate suite is green across GCC 13/14/15, Clang 18 (compile-clean), aarch64
+and 32-bit x86.
 
 ## High Level Pipeline
 
@@ -45,7 +46,7 @@ The architecture separates:
 
 ### Runtime First
 
-Lancius v12R2 prioritizes predictable execution over maximum feature
+Lancius V1.2-Stable prioritizes predictable execution over maximum feature
 count. Every hot path returns errors (`OOM/OVERFLOW/NUMERICAL/SHAPE_MISMATCH`)
 instead of aborting or emitting silent values. The despot truth batch V2
 closed the last silent-drop paths (see `docs/DESPOT_TRUTH_V2.md`).
@@ -69,7 +70,7 @@ on diamond graphs. **V9: any planning error tears down and returns NULL**
 
 ### Numerical Honesty
 
-v12R2 executes N-dimensional trailing-rank broadcast
+V1.2-Stable executes N-dimensional trailing-rank broadcast
 (`out[I]=A[bcast(I)] OP B[bcast(I)]`, `out=max(a,b)`), max-subtracted
 softmax/CE with `NUMERICAL` zero-sum guards (**V9: corrupt CE targets
 NaN/Inf/negative are NUMERICAL, not skipped; INT8-matmul scales validated

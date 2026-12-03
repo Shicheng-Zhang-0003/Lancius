@@ -1,13 +1,20 @@
-# Lancius v12R2 Scope — Development Milestone (R2 phase)
+# Lancius v12R2 Scope — Completed Milestone, Delivered as V1.2-Stable
 
-Internal: `v12R2` · Current public github tag: `V1.2-RC3.4` (RC3.x development
-line; base tag `V1.2-RC3`; internal code stays `vXYRZ`; public tags use the
-`V1.2-RC3.x` form).
+**Status: completed.** v12R2 was the R2 development milestone of the v12 cycle.
+It is closed by the stable release `V1.2-Stable` (tag `V1.2-Stable`,
+version `v1.2.0`, released 2026-12-02). This document is retained for
+provenance and describes the scope that was delivered; it is **not** a
+statement about current or future behaviour. Current scope and boundaries are
+in `KNOWN_LIMITATIONS.md` and `MANIFEST.md`; release notes are
+`docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`.
+
+Internal: `v12R2` · Public release: `V1.2-Stable` (supersedes the RC3.x
+development line `V1.2-RC3` → `V1.2-RC3.4`; internal code stays `vXYRZ`).
 
 Previous milestone: v12R1 / V1.2RC1 (hardening plus numerical correctness,
 all gates green, no false-green).
 
-Status at `V1.2-RC3.4`: R2-1..R2-9 are landed and gated; I6 has four compact
+Status at `V1.2-Stable`: R2-1..R2-9 are landed and gated; I6 has four compact
 family verifiers, an algorithm-held-out corpus, and an expanded stress audit.
 RC3.3's earlier metric claims were withdrawn; RC3.4 reports independent
 continuous MAE/MSE. The v2 model format and stable C ABI remain unchanged,

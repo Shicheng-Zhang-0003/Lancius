@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  LANCIUS v10S: ADVERSARIAL NaN/Inf INJECTION AUDIT           \n");
     printf("================================================================\n\n");

@@ -136,6 +136,12 @@ generation_1/I6/models_clean/*
 generation_1/I6/models_verified/
 generation_1/I6/results_big/*
 generation_1/I6/results_verified/
+# I7 (wide verifier): generated corpus (252M) and verified model exports
+# (3.3G) are reproducible outputs, not repository content. The harnesses and
+# cards that produce them stay tracked.
+generation_1/I7/corpus/*
+generation_1/I7/models_verified/
+# trained models and checkpoints anywhere under generation_1
 generation_1/**/models/*.lancius
 generation_1/**/results_big/
 data_i5_real/

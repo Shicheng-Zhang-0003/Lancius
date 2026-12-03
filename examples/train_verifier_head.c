@@ -61,9 +61,9 @@ int main(void) {
 
     /* Master weights (small uniform: safe for tanh). */
     /* Despot truth: every alloc below is checked (was: OOM derefed). */
-    double* W1 = (double*)malloc(DIN * DHID * sizeof(double));
-    double* b1 = (double*)calloc(DHID, sizeof(double));
-    double* W2 = (double*)malloc(DHID * sizeof(double));
+    double* W1 = (double *)(void *)malloc(DIN * DHID * sizeof(double));
+    double* b1 = (double *)(void *)calloc(DHID, sizeof(double));
+    double* W2 = (double *)(void *)malloc(DHID * sizeof(double));
     if (!W1 || !b1 || !W2) { fprintf(stderr, "FATAL: OOM master weights\n"); return 1; }
     double b2 = 0.0;
     for (int i = 0; i < DIN * DHID; i++) W1[i] = (rand_u() * 2.0 - 1.0) * sqrt(1.0 / DIN);

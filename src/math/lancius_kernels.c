@@ -26,11 +26,15 @@ void kernel_matmul(double* out, const double* a, const double* b, size_t M, size
     /* Multicore: rows are independent (each thread owns whole r rows, k-order
      * serial inside a row), so results are bit-identical to serial. The f32
      * twin below already parallelises; FP64 was the missed hot path. */
+    #if defined(_OPENMP)
     #pragma omp parallel for schedule(static)
+    #endif
     for(size_t r=0; r<M; r++) {
         for(size_t k=0; k<K; k++) {
             double val = a[r*K + k];
+            #if defined(_OPENMP)
             #pragma omp simd
+            #endif
             for(size_t c=0; c<N; c++) {
                 out[r*N + c] += val * b[k*N + c];
             }
@@ -61,7 +65,9 @@ void kernel_conv2d_fwd(double* out, const double* in, const double* w,
     if (C_out != 0 && (C_in * K_h * K_w) > SIZE_MAX / C_out) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
     memset(out, 0, N*C_out*H_out*W_out*sizeof(double));
 
+    #if defined(_OPENMP)
     #pragma omp parallel for collapse(2) schedule(static)
+    #endif
     for(size_t ni=0; ni<N; ni++) {
         for(size_t co=0; co<C_out; co++) {
             for(size_t ho=0; ho<H_out; ho++) {
@@ -107,15 +113,21 @@ void kernel_conv2d_bwd_in(double* out, const double* grad, const double* w,
      * inside OpenMP workers are invisible to the caller. Propagate via
      * a shared flag re-set by the master after the parallel region. */
     int omp_err_bwd_in = LANCIUS_ERROR_OK;
+    #if defined(_OPENMP)
     #pragma omp parallel shared(omp_err_bwd_in)
+    #endif
     {
         double* local_in = (double*)calloc(N*C_in*H_in*W_in, sizeof(double));
         if (!local_in) {
+            #if defined(_OPENMP)
             #pragma omp critical
+            #endif
             { if (omp_err_bwd_in == LANCIUS_ERROR_OK) omp_err_bwd_in = LANCIUS_ERROR_OOM; }
         }
         else {
+            #if defined(_OPENMP)
             #pragma omp for collapse(2) schedule(static)
+            #endif
             for(size_t ni=0; ni<N; ni++) {
                 for(size_t co=0; co<C_out; co++) {
                     for(size_t ho=0; ho<H_out; ho++) {
@@ -139,7 +151,9 @@ void kernel_conv2d_bwd_in(double* out, const double* grad, const double* w,
                     }
                 }
             }
+            #if defined(_OPENMP)
             #pragma omp critical
+            #endif
             {
                 for(size_t i=0; i<N*C_in*H_in*W_in; i++) out[i] += local_in[i];
             }
@@ -168,15 +182,21 @@ void kernel_conv2d_bwd_w(double* out, const double* grad, const double* in,
 
     // TITANIUM THREAD-LOCAL ACCUMULATOR: Prevents OpenMP race conditions on weight gradients
     int omp_err_bwd_w = LANCIUS_ERROR_OK;
+    #if defined(_OPENMP)
     #pragma omp parallel shared(omp_err_bwd_w)
+    #endif
     {
         double* local_w = (double*)calloc(w_elems, sizeof(double));
         if(!local_w) {
+            #if defined(_OPENMP)
             #pragma omp critical
+            #endif
             { if (omp_err_bwd_w == LANCIUS_ERROR_OK) omp_err_bwd_w = LANCIUS_ERROR_OOM; }
         }
         else {
+            #if defined(_OPENMP)
             #pragma omp for collapse(2) schedule(static)
+            #endif
             for(size_t ni=0; ni<N; ni++) {
                 for(size_t co=0; co<C_out; co++) {
                     for(size_t ho=0; ho<H_out; ho++) {
@@ -200,7 +220,9 @@ void kernel_conv2d_bwd_w(double* out, const double* grad, const double* in,
                     }
                 }
             }
+            #if defined(_OPENMP)
             #pragma omp critical
+            #endif
             {
                 for(size_t i=0; i<w_elems; i++) out[i] += local_w[i];
             }
@@ -229,7 +251,9 @@ void kernel_conv2d_relu_fwd(double* out, const double* in, const double* w,
     }
     memset(out, 0, N*C_out*H_out*W_out*sizeof(double));
 
+    #if defined(_OPENMP)
     #pragma omp parallel for collapse(2) schedule(static)
+    #endif
     for(size_t ni=0; ni<N; ni++) {
         for(size_t co=0; co<C_out; co++) {
             for(size_t ho=0; ho<H_out; ho++) {
@@ -277,7 +301,9 @@ void kernel_conv2d_int8_fwd(double* out, const int8_t* in, const int8_t* w, doub
     memset(out, 0, N*C_out*H_out*W_out*sizeof(double));
     double final_scale = scale_in * scale_w;
 
+    #if defined(_OPENMP)
     #pragma omp parallel for collapse(2) schedule(static)
+    #endif
     for(size_t ni=0; ni<N; ni++) {
         for(size_t co=0; co<C_out; co++) {
             for(size_t ho=0; ho<H_out; ho++) {
@@ -314,7 +340,9 @@ void kernel_layernorm(double* out, const double* in, const double* gamma, const 
     if (!out || !in || !gamma || !beta) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
     if (num_instances == 0 || hidden_size == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
     int omp_err_ln = LANCIUS_ERROR_OK;
+    #if defined(_OPENMP)
     #pragma omp parallel for schedule(static) shared(omp_err_ln)
+    #endif
     for(size_t b=0; b<num_instances; b++) {
         const double* x = in + b * hidden_size;
         double* y = out + b * hidden_size;
@@ -328,9 +356,11 @@ void kernel_layernorm(double* out, const double* in, const double* gamma, const 
         var /= hidden_size;
 
         double denom = sqrt(var + eps);
-        if (denom <= 0.0 || denom != denom) {
+        if (denom <= 0.0 || isnan(denom)) {
             /* Despot truth: degenerate norm denominator is NUMERICAL, not silent beta. */
+            #if defined(_OPENMP)
             #pragma omp critical
+            #endif
             { if (omp_err_ln == LANCIUS_ERROR_OK) omp_err_ln = LANCIUS_ERROR_NUMERICAL; }
             for(size_t i=0; i<hidden_size; i++) y[i] = beta[i];
             continue;
@@ -364,10 +394,12 @@ void kernel_layernorm(double* out, const double* in, const double* gamma, const 
 void kernel_gelu(double* out, const double* in, size_t elements) {
     if (!out || !in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
     const double sqrt_2_over_pi = 0.7978845608028654;
+    #if defined(_OPENMP)
     #pragma omp parallel for simd schedule(static)
+    #endif
     for(size_t i=0; i<elements; i++) {
         double x = in[i];
-        if (x != x) { out[i] = x; continue; }
+        if (isnan(x)) { out[i] = x; continue; }
         if (x > 10.0) {
             out[i] = x;
         } else if (x < -10.0) {

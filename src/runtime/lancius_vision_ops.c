@@ -1,5 +1,6 @@
 #include "lancius/lancius_ir.h"
 #include "lancius/lancius_kernels.h"
+#include "lancius/lancius_vision_ops.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,20 +14,16 @@ void lancius_execute_vision_op(lancius_node* n) {
     if (!n->inputs && n->input_count > 0) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
 
     /* v11A1: fail loudly on unhandled vision-range ops */
-    switch (n->op) {
-        case LANCIUS_OP_CONV2D:
-        case LANCIUS_OP_CONV2D_RELU_FUSED:
-        case LANCIUS_OP_MAXPOOL2D:
-        case LANCIUS_OP_FLATTEN:
-        case LANCIUS_OP_RESHAPE:
-        case LANCIUS_OP_CONV2D_BWD:
-        case LANCIUS_OP_CONV2D_BWD_W:
-        case LANCIUS_OP_MAXPOOL2D_BWD:
-            break;
-
-        default:
-            lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
-            return;
+    if (!(n->op == LANCIUS_OP_CONV2D ||
+          n->op == LANCIUS_OP_CONV2D_RELU_FUSED ||
+          n->op == LANCIUS_OP_MAXPOOL2D ||
+          n->op == LANCIUS_OP_FLATTEN ||
+          n->op == LANCIUS_OP_RESHAPE ||
+          n->op == LANCIUS_OP_CONV2D_BWD ||
+          n->op == LANCIUS_OP_CONV2D_BWD_W ||
+          n->op == LANCIUS_OP_MAXPOOL2D_BWD)) {
+        lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
+        return;
     }
 
     // v11A1 Task 9: no hidden execution-time quantization side effects.

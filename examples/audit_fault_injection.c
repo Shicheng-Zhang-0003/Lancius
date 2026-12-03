@@ -1,5 +1,6 @@
 #include <lancius.h>
 #include <lancius/lancius_stable_api.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -161,7 +162,7 @@ int main(void) {
        limit, so this must be NULL (no abort, no corrupt tensor). */
     lancius_tensor_handle t_bad = lancius_add_input(gh, 400000000, 1);
     if (t_bad != 0) {
-        printf("  ❌ FAIL: stable API rejects 400M x 1 oversized input (expected 0, got %lu)\n", t_bad);
+        printf("  ❌ FAIL: stable API rejects 400M x 1 oversized input (expected 0, got %" PRIu64 ")\n", t_bad);
         failures++;
     } else {
         printf("  ✅ PASS: stable API rejects 400M x 1 oversized input\n");

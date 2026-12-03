@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  LANCIUS v10S: MEMORY DETERMINISM AUDIT (LINEAR SCAN)         \n");
     printf("================================================================\n\n");

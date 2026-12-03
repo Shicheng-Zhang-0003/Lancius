@@ -5,7 +5,7 @@
 #include <string.h>
 #include <stdint.h>
 
-int test_malicious_serialization() {
+static int test_malicious_serialization(void) {
     printf("[TORTURE] Testing Malicious Serialization (Huge Node Count)...\n");
     FILE* f = fopen("malicious.lancius", "wb");
     if (!f) { printf("  ❌ FAIL: fopen failed.\n"); return 0; }
@@ -28,7 +28,7 @@ int test_malicious_serialization() {
     }
 }
 
-int test_arena_invariants() {
+static int test_arena_invariants(void) {
     printf("[TORTURE] Testing Arena Invariants (0-byte and SIZE_MAX)...\n");
     lancius_arena* arena = lancius_arena_create(1024);
     if (!arena) { printf("  ❌ FAIL: arena create OOM.\n"); return 0; }
@@ -57,7 +57,7 @@ int test_arena_invariants() {
     return pass;
 }
 
-int test_cyclic_graph() {
+static int test_cyclic_graph(void) {
     printf("[TORTURE] Testing Cyclic Graph Scheduling...\n");
     /* Despot honesty: previously a printf-stub. Now prove scheduler rejects
        a genuinely disconnected/cyclic structure instead of claiming SSA prevents it. */
@@ -83,7 +83,7 @@ int test_cyclic_graph() {
     return 0;
 }
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  LANCIUS TORTURE SUITE (INVARIANT VALIDATION)                 \n");
     printf("================================================================\n\n");

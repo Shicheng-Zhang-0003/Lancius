@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lancius/lancius_ir.h"
+#include "lancius/lancius_serialize_v2.h"
 #include "lancius/lancius_validate.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@
 #include <unistd.h>
 #include <threads.h>
 
-typedef struct __attribute__((packed)) {
+typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t flags;
@@ -24,6 +25,13 @@ typedef struct __attribute__((packed)) {
     uint32_t checksum_crc32;
     uint32_t reserved1;
 } v2_header;
+
+/* On-disk header layout: no implicit padding on any supported target. */
+_Static_assert(sizeof(v2_header) == 48, "unexpected v2_header padding");
+_Static_assert(offsetof(v2_header, weight_block_offset) == 32,
+               "unexpected v2_header layout");
+_Static_assert(offsetof(v2_header, checksum_crc32) == 40,
+               "unexpected v2_header layout");
 
 typedef struct __attribute__((packed)) {
     uint32_t id;

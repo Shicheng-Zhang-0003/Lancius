@@ -15,8 +15,8 @@ Security concerns include:
 
 ## Stable Branch
 
-The v11S branch receives fixes for critical security and correctness
-issues.
+The `main` branch at tag `V1.2-Stable` receives fixes for critical security
+and correctness issues. V1.1-Stable remains the prior stable baseline.
 
 Security fix enumeration lives in `CHANGELOG.md` (single record).
 Essence only below.

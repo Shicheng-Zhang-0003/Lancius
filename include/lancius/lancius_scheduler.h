@@ -11,7 +11,7 @@ typedef struct { lancius_node** nodes; uint32_t node_count; } lancius_wave;
 struct lancius_memory_plan;
 typedef struct { lancius_wave* waves; uint32_t wave_count; struct lancius_memory_plan* plan; void* static_pool; } lancius_schedule;
 
-lancius_schedule* lancius_ir_schedule(lancius_graph* g);
+lancius_schedule* lancius_ir_schedule(const lancius_graph* g);
 void lancius_schedule_execute(lancius_schedule* schedule, lancius_arena* scratch);
 void lancius_schedule_execute_parallel(lancius_schedule* schedule, lancius_arena* scratch, lancius_pool* pool);
 void lancius_schedule_destroy(lancius_schedule* schedule);
@@ -23,7 +23,7 @@ typedef struct {
     size_t tensor_count;
 } lancius_liveness_profile;
 
-lancius_liveness_profile lancius_analyze_liveness(lancius_graph* g);
+lancius_liveness_profile lancius_analyze_liveness(const lancius_graph* g);
 
 void lancius_schedule_execute_static(lancius_schedule* schedule, void* flat_buffer);
 /* v11S H2: bounded variant validates buffer size before writing */

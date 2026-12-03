@@ -1,15 +1,14 @@
 # Lancius Compatibility Manifest
 
-## V1.2-RC3.4 compatibility and assets (2026-11-25)
+## V1.2-Stable compatibility and assets (2026-12-02)
 
-RC3.4 keeps the v2 model-file format and stable C ABI. It corrects training
-and numerical behavior, so retrained weights and loss trajectories may
-change. The new I6 family experts use a separate seven-predicate semantic
-feature contract and their own train-only normalizer; do not use the RC3.3 or
-I1–I3 feature meanings/scalers with these weights. The GitHub release
-attaches all four exports, checkpoints, logs, the exact corpus and normalizer,
-and the expanded scenario/step audit bundle. Per-release provenance is in
-`docs/releases/v12R2/GITHUB_RELEASE_V1.2-RC3.4.md`.
+V1.2-Stable keeps the v2 model-file format and stable C ABI from V1.1-Stable
+and the V1.2-RC3.x line. It consolidates the `v12R2` milestone and the RC3.x
+point releases into the stable 1.2 release, including the trainer numerical
+corrections and the I6/I7 verifier assets. Binary compatibility is guaranteed:
+v2 models written by V1.1-Stable and every V1.2-RC3.x point load unchanged in
+V1.2-Stable. Canonical release notes:
+`docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`.
 
 ## Dataset acquisition
 
@@ -18,14 +17,12 @@ tar, and zip libraries. Downloaded payloads have size caps, and archive
 members are checked before extraction. Dataset tooling is independent of the
 C runtime build; it does not change the model format or C ABI.
 
-## RC3.x model-release line (V1.2-RC3.1 → V1.2-RC3.4, 2026-10-24 → 2026-11-25)
+## V1.2-RC3.x model-release line (V1.2-RC3.1 → V1.2-RC3.4, 2026-10-24 → 2026-11-25, historical)
 
-RC3.x points are development releases. RC3.4 corrects training/runtime
-numerics in `src/` but does not change the v2 serialization format or stable
-C ABI. Its I6 models have a new feature/scaler contract. The current point is
-`V1.2-RC3.4`.
-
-Per-release provenance:
+RC3.x points were development releases superseded by V1.2-Stable. RC3.4
+corrected training/runtime numerics in `src/` but did not change the v2
+serialization format or stable C ABI. Its I6 models have a new feature/scaler
+contract. Per-release provenance:
 
 - `V1.2-RC3.1` — I3 verifier and I4 fire-risk assets attached to the GitHub
   release page; provenance in
@@ -48,16 +45,19 @@ Per-release provenance:
 Assets, when attached, live on the GitHub release page; provenance and
 per-file hashes live in the release notes for that point.
 
-## v12R2 Milestone (development, current) + v12R1 baseline (2026-09-21) + despot truth V2/V3 (2026-09-28) + hardening V4 (2026-09-28) + V5 (2026-09-30) + despot audit V6 (2026-10-01) + despot audit V7 (2026-10-03) + despot audit V9 (2026-10-09) + despot audit V10 (2026-10-11)
+## V1.2-Stable milestone (stable, 2026-12-02) + v12R2 milestone (completed) + v12R1 baseline (2026-09-21) + despot truth V2/V3 (2026-09-28) + hardening V4 (2026-09-28) + V5 (2026-09-30) + despot audit V6 (2026-10-01) + despot audit V7 (2026-10-03) + despot audit V9 (2026-10-09) + despot audit V10 (2026-10-11)
 
-v12R2 is the second development milestone of the v12 cycle, not a stable
-release. Base public github tag: `V1.2-RC3`; the current point release is
-`V1.2-RC3.4` (CMake/pkg-config `1.2.0` remains the same development line).
-RC3 adds the unified trainer (`examples/train_verifier.c`, fused softmax
-cross-entropy behind a persistent training graph, checkpoint/resume, corpus.hdr
-contract, row-agnostic export) and ships its trained models as GitHub release
-assets — the shapes are unchanged from RC2, so every RC2 model still loads.
-It inherits the v11S contract and the v12R1/V1.2RC1 additions below, plus R2-1..R2-6 (train-lib, char-v1, micromodel, eval_verifier, sandbox, CLI eval) and despot audit V7 error-channel + grad-shape + per-channel honesty fixes + V9 math/programming/operational truth (13 defects) + V10 substrate truth (physics gate, FP32 matmul loop order, pool thread budget, softmax-bwd oracle). Enumeration in `CHANGELOG.md`; proofs in `docs/HOW_IT_WORKS.md` (concrete mechanics: pipeline, ops, training, verification) and `docs/DESPOT_TRUTH_V2.md` §12-13, §20:
+v12R2 was the second development milestone of the v12 cycle; it is closed by
+the V1.2-Stable release. Public GitHub tag: `V1.2-Stable` (CMake/pkg-config
+`1.2.0` remains the same development line). V1.2-Stable inherits the v11S
+contract and the v12R1/V1.2RC1 additions below, plus R2-1..R2-6
+(train-lib, char-v1, micromodel, eval_verifier, sandbox, CLI eval) and despot
+audit V7 error-channel + grad-shape + per-channel honesty fixes + V9
+math/programming/operational truth (13 defects) + V10 substrate truth
+(physics gate, FP32 matmul loop order, pool thread budget, softmax-bwd
+oracle). Enumeration in `CHANGELOG.md`; proofs in `docs/HOW_IT_WORKS.md`
+(concrete mechanics: pipeline, ops, training, verification) and
+`docs/DESPOT_TRUTH_V2.md` §12-13, §20:
 
 - v2 model format unchanged: files written by v11S+ load with mandatory
   CRC32 body integrity (`LANCIUS_ALLOW_LEGACY_UNVERIFIED=1` opts into

@@ -380,7 +380,7 @@ features.
 - **`data_vec/` and `temp/`** are generated and gitignored. Trained models in
   `data_vec/` are therefore not in the tree; model lineage artifacts are
   distributed through the GitHub release pages where attached (see
-  `docs/releases/v12R2/`), and the I6 family checkpoints are reproducible
+  `docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`), and the I6 family checkpoints are reproducible
   from `generation_1/I6/corpus_clean/`.
 
 For the PRM800K verifier stack built on this framework, and specifically what

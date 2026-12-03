@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  LANCIUS v10S: DIAMOND GRAPH MEMORY CORRUPTOR (RESNET TEST)\n");
     printf("================================================================\n");
