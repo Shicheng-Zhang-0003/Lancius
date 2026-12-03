@@ -148,3 +148,10 @@ data_i5_real/
 data_synthetic/
 MATH_COMPENDIUM.md
 I6_TRAINING_STATUS.md
+
+# Generation 2 (2M1): cloned Lancius verifiers (5.2G) and the downloaded
+# Qwen2.5-3B teacher weights (5.8G) are reproducible/downloaded artifacts,
+# not repository content. Only README.md, docs/, bridge.py and router.py are
+# tracked under generation_2/2M1/.
+generation_2/2M1/models/*
+generation_2/2M1/teacher/*
