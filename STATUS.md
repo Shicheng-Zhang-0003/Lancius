@@ -21,6 +21,21 @@ The cycle proved Lancius can learn and that the sources are portable across
 compilers and architectures. v12R1 / V1.2RC1 (hardening plus numerical
 correctness) and V1.1-Stable are the inherited baselines, all gates green.
 
+## Next development milestone: v13R1 — Lancius Generation 2 Models
+
+The v13 series is dedicated to **Lancius Generation 2 Models**. v13R1 is the
+first development milestone of that series and opens right after the
+V1.2-Stable release. Its scope is fixed in `docs/v13R1_SCOPE.md`; anything
+listed for v13R1 elsewhere is stale unless that document says so.
+
+Generation 2 Models is a new model line: larger, multi-expert verifier
+architectures trained and evaluated under the same gate discipline as the v12
+cycle (strict compile, sanitizers, oracle, physics, mutation). It does not
+change the v2 model format or stable C ABI contract of V1.2-Stable; Gen 2
+weights are distributed as release assets, never committed to the tree.
+
+Status: not started. No code, no gate, no scope freeze yet.
+
 Historical baseline (v11A3 gate, complete):
 - `make check` green
 - `make check-long` green
