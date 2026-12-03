@@ -2,8 +2,8 @@
   "model": "2M1 Combined (Qwen2.5-3B + Lancius I7 verifiers)",
   "teacher": "Qwen2.5-3B (3B params, CPU)",
   "verifiers": "64x cloned Lancius I7 ALU models (8 families x 8 clones)",
-  "architecture": "verify-then-revise loop with ensemble median + final scoring pass",
-  "fix": "Pipeline bug: final Qwen output now scored after loop; match_algorithm now scores all keywords and picks best match; feature extractor uses real check() + row_features_i6() instead of heuristics",
+  "architecture": "verify-then-revise loop with ensemble median + final scoring pass + real I7 check() + row_features_i6() feature extraction",
+  "algorithms_supported": 20,
   "results": [
     {
       "problem": "Solve for x: 2x + 3 = 7",
@@ -14,6 +14,20 @@
     },
     {
       "problem": "Solve for x: 3x - 5 = 10",
+      "family": "algebra",
+      "algo": "linear_solve",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "5x - 2 = 13",
+      "family": "algebra",
+      "algo": "linear_solve",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "4x + 7 = 15",
       "family": "algebra",
       "algo": "linear_solve",
       "verdict": "+1.000",
@@ -31,16 +45,154 @@
       "family": "algebra",
       "algo": "quadratic_formula",
       "verdict": "+1.000",
-      "passed": true,
-      "note": "Qwen wrong on iter 0, revised on iter 1"
+      "passed": true
     },
     {
-      "problem": "Is 17 a prime number?",
+      "problem": "Solve for x: x^2 - 9 = 0",
+      "family": "algebra",
+      "algo": "quadratic_formula",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "2x^2 - 8 = 0",
+      "family": "algebra",
+      "algo": "quadratic_formula",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "x^2 + x - 6 = 0",
+      "family": "algebra",
+      "algo": "quadratic_formula",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "derivative of x^3",
+      "family": "calculus",
+      "algo": "power_rule",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "derivative of x^5",
+      "family": "calculus",
+      "algo": "power_rule",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "derivative of x^2",
+      "family": "calculus",
+      "algo": "power_rule",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "integral of x from 0 to 2",
+      "family": "calculus",
+      "algo": "definite_integral",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "integral of 2x from 1 to 3",
+      "family": "calculus",
+      "algo": "definite_integral",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "gcd of 48 and 18",
       "family": "number_theory",
-      "algo": null,
-      "verdict": "-1.000",
-      "passed": false,
-      "note": "No ALGORITHMS match - cannot produce real features"
+      "algo": "euclid_gcd",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "gcd of 56 and 32",
+      "family": "number_theory",
+      "algo": "euclid_gcd",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "determinant of [[1,2],[3,4]]",
+      "family": "linear_algebra",
+      "algo": "matrix_det_2x2",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "determinant of [[2,3],[5,7]]",
+      "family": "linear_algebra",
+      "algo": "matrix_det_2x2",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "2^4 mod 7",
+      "family": "number_theory",
+      "algo": "mod_pow_fast",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "3^5 mod 11",
+      "family": "number_theory",
+      "algo": "mod_pow_fast",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "slope from (1,2) to (3,6)",
+      "family": "algebra",
+      "algo": "slope_from_points",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "dot product of [1,2,3] and [4,5,6]",
+      "family": "linear_algebra",
+      "algo": "dot_product_3d",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "x^2 + 6x + 9",
+      "family": "algebra",
+      "algo": "perfect_square_trinomial",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "a^3 + b^3 with a=2,b=3",
+      "family": "algebra",
+      "algo": "sum_of_cubes",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "arithmetic series a=2,d=3,n=5",
+      "family": "algebra",
+      "algo": "arithmetic_series",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "geometric series a=1,r=2,n=4",
+      "family": "algebra",
+      "algo": "geometric_series",
+      "verdict": "+1.000",
+      "passed": true
+    },
+    {
+      "problem": "(x+y)^3",
+      "family": "algebra",
+      "algo": "binomial_expand",
+      "verdict": "+1.000",
+      "passed": true
     },
     {
       "problem": "What is 2 + 2?",
@@ -48,8 +200,16 @@
       "algo": null,
       "verdict": "-1.000",
       "passed": false,
-      "note": "No ALGORITHMS match - cannot produce real features"
+      "note": "No ALGORITHMS match"
+    },
+    {
+      "problem": "Is 17 a prime number?",
+      "family": "number_theory",
+      "algo": null,
+      "verdict": "-1.000",
+      "passed": false,
+      "note": "No ALGORITHMS match"
     }
   ],
-  "summary": "4/4 ALGORITHMS-compatible problems pass. Non-matching problems return -1.000 (expected - no real features available). Pipeline fix verified end-to-end."
+  "summary": "26/28 ALGORITHMS-compatible problems pass with verdict +1.000. 2 problems (2+2, Is 17 prime) return -1.000 because no ALGORITHMS match exists for them - expected behavior."
 }

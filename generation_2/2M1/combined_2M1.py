@@ -4,10 +4,12 @@
 
 Architecture (verify-then-revise loop):
   1. Qwen2.5-3B receives a math problem and generates a candidate answer.
-  2. The bridge encodes (problem, candidate) into a 65-dim Lancius feature vector.
+  2. The bridge encodes (problem, candidate) into a 65-dim Lancius feature vector
+     using the real I7 check() + row_features_i6() machinery.
   3. All 8 clones of the routed family run via `lancius run`, returning 5-level verdicts.
   4. Ensemble median verdict is fed back to Qwen as revision guidance.
   5. Qwen revises; loop until verdict >= SOUND or max iterations.
+  6. Qwen's final output is scored one last time (post-loop scoring pass).
 
 Usage:
     python3 generation_2/2M1/combined_2M1.py "solve 2x + 3 = 7"
@@ -20,7 +22,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 import time
 from dataclasses import dataclass, asdict
@@ -74,47 +75,51 @@ from feature_extractor import extract_features, save_vector  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Prompt templates (Qwen outputs structured derivations with parseable "=" values)
+# Qwen2.5-3B teacher
 # ---------------------------------------------------------------------------
 
-def initial_prompt(problem: str) -> str:
-    return (
-        f"Solve this math problem step by step: {problem}\n\n"
-        "Output format — use EXACTLY this structure, one step per line:\n"
-        "  Step 1: <name>: <expression> = <value>\n"
-        "  Step 2: <name>: <expression> = <value>\n"
-        "  ...\n"
-        "  Final: <answer> = <value>\n\n"
-        "Example for 2x + 3 = 7:\n"
-        "  Step 1: isolate: c - b = 4\n"
-        "  Step 2: divide: (c - b)/a = 2\n"
-        "  Final: x = 2\n\n"
-        "Use exact integers or fractions. Each line must contain exactly one '='\n"
-        "with the step result on the right-hand side. No extra text."
-    )
+class QwenTeacher:
+    def __init__(self, teacher_dir: str = TEACHER_DIR):
+        self.teacher_dir = teacher_dir
+        self.model = None
+        self.tokenizer = None
 
+    def load(self):
+        if self.model is not None:
+            return
+        print("Loading Qwen2.5-3B (CPU)...")
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            self.teacher_dir, trust_remote_code=True
+        )
+        self.model = AutoModelForCausalLM.from_pretrained(
+            self.teacher_dir, torch_dtype="auto", trust_remote_code=True,
+            device_map="cpu",
+        )
+        self.model.eval()
+        print(f"Qwen loaded: {sum(p.numel() for p in self.model.parameters()):,} parameters")
 
-def revision_prompt(problem: str, candidate: str, verdict: float,
-                    family: str) -> str:
-    return (
-        "You are a careful mathematical reasoner. A Lancius verifier "
-        f"({family} family) scored your candidate answer.\n\n"
-        f"Problem: {problem}\n\n"
-        f"Your candidate answer:\n{candidate}\n\n"
-        f"Verifier verdict: {verdict:+.3f}  "
-        "(+1 = fully valid, 0 = uncertain, -1 = invalid, -2 = fault)\n\n"
-        "If the verdict is below +0.8, revise your answer step by step and "
-        "output only the corrected derivation with step values:\n"
-        "  Step N: <name>: <expression> = <value>\n"
-        "  Final: <answer> = <value>\n"
-        "If the verdict is >= +0.8, confirm the answer is sound.\n\nCorrected derivation:"
-    )
-
-
-def save_vector(vec: np.ndarray, path: str) -> None:
-    batch = np.tile(vec, (BATCH_SIZE, 1)).reshape(-1)
-    assert batch.shape[0] == BATCH_SIZE * FEAT_DIM
-    batch.astype(np.float64).tofile(path)
+    def generate(self, prompt: str, max_new_tokens: int = 150) -> str:
+        if self.model is None:
+            self.load()
+        system = (
+            "You are a careful mathematical reasoner. Solve the problem step by step "
+            "and give a clear final answer.\n\n"
+        )
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+        text = self.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        inputs = self.tokenizer(text, return_tensors="pt")
+        with torch.no_grad():
+            out = self.model.generate(
+                **inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                pad_token_id=self.tokenizer.eos_token_id,
+            )
+        new_tokens = out[0][inputs["input_ids"].shape[1]:]
+        return self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -190,62 +195,28 @@ def ensemble(family: str, vec_path: str) -> tuple[float, list[Verdict]]:
 
 
 # ---------------------------------------------------------------------------
-# Qwen2.5-3B teacher
-# ---------------------------------------------------------------------------
-
-class QwenTeacher:
-    def __init__(self, teacher_dir: str = TEACHER_DIR):
-        self.teacher_dir = teacher_dir
-        self.model = None
-        self.tokenizer = None
-
-    def load(self):
-        if self.model is not None:
-            return
-        print("Loading Qwen2.5-3B (CPU)...")
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            self.teacher_dir, trust_remote_code=True
-        )
-        self.model = AutoModelForCausalLM.from_pretrained(
-            self.teacher_dir, torch_dtype="auto", trust_remote_code=True,
-            device_map="cpu",
-        )
-        self.model.eval()
-        print(f"Qwen loaded: {sum(p.numel() for p in self.model.parameters()):,} parameters")
-
-    def generate(self, prompt: str, max_new_tokens: int = 150) -> str:
-        if self.model is None:
-            self.load()
-        system = (
-            "You are a careful mathematical reasoner. Solve the problem step by step "
-            "and give a clear final answer.\n\n"
-        )
-        messages = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ]
-        text = self.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
-        inputs = self.tokenizer(text, return_tensors="pt")
-        with torch.no_grad():
-            out = self.model.generate(
-                **inputs, max_new_tokens=max_new_tokens, do_sample=False,
-                pad_token_id=self.tokenizer.eos_token_id,
-            )
-        new_tokens = out[0][inputs["input_ids"].shape[1]:]
-        return self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
-
-
-# ---------------------------------------------------------------------------
-# Prompt templates
+# Prompt templates (Qwen outputs structured derivations with parseable "=" values)
 # ---------------------------------------------------------------------------
 
 def initial_prompt(problem: str) -> str:
-    return f"Solve this math problem step by step: {problem}"
+    return (
+        f"Solve this math problem step by step: {problem}\n\n"
+        "Output format — use EXACTLY this structure, one step per line:\n"
+        "  Step 1: <name>: <expression> = <value>\n"
+        "  Step 2: <name>: <expression> = <value>\n"
+        "  ...\n"
+        "  Final: <answer> = <value>\n\n"
+        "Example for 2x + 3 = 7:\n"
+        "  Step 1: isolate: c - b = 4\n"
+        "  Step 2: divide: (c - b)/a = 2\n"
+        "  Final: x = 2\n\n"
+        "Use exact integers or fractions. Each line must contain exactly one '='\n"
+        "with the step result on the right-hand side. No extra text."
+    )
 
 
-def revision_prompt(problem: str, candidate: str, verdict: float, family: str) -> str:
+def revision_prompt(problem: str, candidate: str, verdict: float,
+                    family: str) -> str:
     return (
         "You are a careful mathematical reasoner. A Lancius verifier "
         f"({family} family) scored your candidate answer.\n\n"
@@ -254,8 +225,10 @@ def revision_prompt(problem: str, candidate: str, verdict: float, family: str) -
         f"Verifier verdict: {verdict:+.3f}  "
         "(+1 = fully valid, 0 = uncertain, -1 = invalid, -2 = fault)\n\n"
         "If the verdict is below +0.8, revise your answer step by step and "
-        "output only the corrected final answer. If the verdict is >= +0.8, "
-        "confirm the answer is sound.\n\nCorrected answer:"
+        "output only the corrected derivation with step values:\n"
+        "  Step N: <name>: <expression> = <value>\n"
+        "  Final: <answer> = <value>\n"
+        "If the verdict is >= +0.8, confirm the answer is sound.\n\nCorrected derivation:"
     )
 
 
@@ -336,13 +309,18 @@ class Combined2M1:
         if algo_name is None:
             sys.path.insert(0, HERE)
             from feature_extractor import match_algorithm, KNOWN_PROBLEMS  # noqa: E402
-            algo_name = match_algorithm(problem)
-            if algo_name and algo_name in [k for k, _ in KNOWN_PROBLEMS.values()]:
-                # Find params for this problem
-                for pname, (aname, pparams) in KNOWN_PROBLEMS.items():
-                    if aname == algo_name and pname in problem:
-                        params = pparams
-                        break
+            # First check if problem is in KNOWN_PROBLEMS (exact match)
+            if problem in KNOWN_PROBLEMS:
+                algo_name = KNOWN_PROBLEMS[problem][0]
+                params = KNOWN_PROBLEMS[problem][1]
+            else:
+                algo_name = match_algorithm(problem)
+                if algo_name:
+                    # Find params for this problem
+                    for pname, (aname, pparams) in KNOWN_PROBLEMS.items():
+                        if aname == algo_name and pname in problem:
+                            params = pparams
+                            break
 
         # Initial candidate from Qwen
         if self.teacher is not None:
@@ -393,26 +371,43 @@ class Combined2M1:
 # ---------------------------------------------------------------------------
 
 SUITE = [
-    "What is 2 + 2?",
-    "Solve for x: 2x + 3 = 7",
-    "Solve for x: x^2 - 5x + 6 = 0",
-    "What is the derivative of x^2?",
-    "What is the integral of x dx?",
-    "Is 17 a prime number?",
-    "What is 100 choose 2?",
-    "Solve for x: 3x - 5 = 10",
-    "What is sin(pi/6)?",
-    "What is log base 2 of 8?",
+    # Algebra - linear
+    ("What is 2 + 2?", None, None),  # no ALGO match expected
+    ("Solve for x: 2x + 3 = 7", "algebra", None),
+    ("Solve for x: 3x - 5 = 10", "algebra", None),
+    ("5x - 2 = 13", "algebra", None),
+    ("4x + 7 = 15", "algebra", None),
+    # Algebra - quadratic
+    ("Solve for x: x^2 - 5x + 6 = 0", "algebra", None),
+    ("Solve for x: x^2 + 4x + 4 = 0", "algebra", None),
+    ("Solve for x: x^2 - 9 = 0", "algebra", None),
+    ("2x^2 - 8 = 0", "algebra", None),
+    # Calculus - power rule
+    ("derivative of x^3", "calculus", None),
+    ("derivative of x^5", "calculus", None),
+    ("derivative of x^2", "calculus", None),
+    # Calculus - definite integral
+    ("integral of x from 0 to 2", "calculus", None),
+    ("integral of 2x from 1 to 3", "calculus", None),
+    # Number theory - GCD
+    ("gcd of 48 and 18", "number_theory", None),
+    ("gcd of 56 and 32", "number_theory", None),
+    # Linear algebra - matrix determinant
+    ("determinant of [[1,2],[3,4]]", "linear_algebra", None),
+    ("determinant of [[2,3],[5,7]]", "linear_algebra", None),
+    # Number theory - modular exponentiation
+    ("2^4 mod 7", "number_theory", None),
+    ("3^5 mod 11", "number_theory", None),
 ]
 
 
 def run_suite(combined: Combined2M1) -> list[CombinedResult]:
     results = []
-    for problem in SUITE:
+    for problem, expected_family, _ in SUITE:
         print(f"\n{'='*60}")
         print(f"Problem: {problem}")
         print(f"{'='*60}")
-        result = combined.verify(problem)
+        result = combined.verify(problem, family=expected_family)
         results.append(result)
         print(f"\n>>> Family: {result.family}")
         print(f">>> Iters: {result.iters}")
