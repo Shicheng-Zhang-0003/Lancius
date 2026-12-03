@@ -25,19 +25,13 @@ static int read_int_checked(FILE* f, uint32_t* out) {
     return 1;
 }
 
-uint32_t read_int(FILE* f) {
-    uint32_t v = 0;
-    if (!read_int_checked(f, &v)) { fprintf(stderr, "FATAL: truncated MNIST header\n"); exit(1); }
-    return v;
-}
-
 static int run_step(const char* cmd) {
     int rc = system(cmd);
     if (rc != 0) { fprintf(stderr, "FATAL: step failed (%d): %s\n", rc, cmd); return 0; }
     return 1;
 }
 
-void download_mnist() {
+static void download_mnist(void) {
     if (access("datasets/mnist/train-images-idx3-ubyte", F_OK) == 0) return;
     printf("[1/5] Downloading MNIST Dataset...\n");
     if (!run_step("curl -s -o datasets/mnist/train-images-idx3-ubyte.gz https://ossci-datasets.s3.amazonaws.com/mnist/train-images-idx3-ubyte.gz")) exit(1);
@@ -48,7 +42,7 @@ void download_mnist() {
     if (access("datasets/mnist/train-images-idx3-ubyte", F_OK) != 0) { fprintf(stderr, "FATAL: MNIST download incomplete\n"); exit(1); }
 }
 
-uint8_t* load_images(const char* path, int* num) {
+static uint8_t* load_images(const char* path, int* num) {
     FILE* f = fopen(path, "rb");
     uint32_t magic, n, r, c;
     size_t total;
@@ -66,7 +60,7 @@ uint8_t* load_images(const char* path, int* num) {
     return data;
 }
 
-uint8_t* load_labels(const char* path, int* num) {
+static uint8_t* load_labels(const char* path, int* num) {
     FILE* f = fopen(path, "rb");
     uint32_t magic, n;
     uint8_t* data;
@@ -82,7 +76,7 @@ uint8_t* load_labels(const char* path, int* num) {
     return data;
 }
 
-void he_init(double* w, size_t total_elements, size_t fan_in) {
+static void he_init(double* w, size_t total_elements, size_t fan_in) {
     double std_dev = sqrt(2.0 / fan_in);
     for(size_t i=0; i<total_elements; i++) {
         double u1 = ((double)rand() + 1.0) / ((double)RAND_MAX + 2.0);
@@ -92,7 +86,7 @@ void he_init(double* w, size_t total_elements, size_t fan_in) {
     }
 }
 
-void adam_step(double* w, double* g, double* m, double* v, size_t sz, double lr, double b1, double b2, double eps, int t) {
+static void adam_step(double* w, double* g, double* m, double* v, size_t sz, double lr, double b1, double b2, double eps, int t) {
     double bc1 = 1.0 - pow(b1, t); double bc2 = 1.0 - pow(b2, t);
     for(size_t i=0; i<sz; i++) {
         m[i] = b1 * m[i] + (1.0 - b1) * g[i];
@@ -101,7 +95,7 @@ void adam_step(double* w, double* g, double* m, double* v, size_t sz, double lr,
     }
 }
 
-int main() {
+int main(void) {
     srand(42);
     printf("================================================================\n");
     printf("  Lancius: MNIST Notepad (Sequential + Scaled MSE)           \n");
@@ -140,22 +134,22 @@ int main() {
     if (!scratch) { fprintf(stderr, "FATAL: OOM scratch arena\n"); return 1; }
 
 #define MNIST_NEED(ptr, what) do { if (!(ptr)) { fprintf(stderr, "FATAL: OOM %s\n", what); return 1; } } while(0)
-    double* x_batch = (double*)calloc(BATCH_SIZE * 784, sizeof(double)); MNIST_NEED(x_batch, "x_batch");
-    double* y_batch = (double*)calloc(BATCH_SIZE * 10, sizeof(double)); MNIST_NEED(y_batch, "y_batch");
-    double* w1 = (double*)calloc(784 * 128, sizeof(double)); MNIST_NEED(w1, "w1"); he_init(w1, 784*128, 784);
-    double* b1_d = (double*)calloc(1 * 128, sizeof(double)); MNIST_NEED(b1_d, "b1");
-    double* w2 = (double*)calloc(128 * 10, sizeof(double)); MNIST_NEED(w2, "w2"); he_init(w2, 128*10, 128);
-    double* b2_d = (double*)calloc(1 * 10, sizeof(double)); MNIST_NEED(b2_d, "b2");
+    double* x_batch = (double *)(void *)calloc(BATCH_SIZE * 784, sizeof(double)); MNIST_NEED(x_batch, "x_batch");
+    double* y_batch = (double *)(void *)calloc(BATCH_SIZE * 10, sizeof(double)); MNIST_NEED(y_batch, "y_batch");
+    double* w1 = (double *)(void *)calloc(784 * 128, sizeof(double)); MNIST_NEED(w1, "w1"); he_init(w1, 784*128, 784);
+    double* b1_d = (double *)(void *)calloc(1 * 128, sizeof(double)); MNIST_NEED(b1_d, "b1");
+    double* w2 = (double *)(void *)calloc(128 * 10, sizeof(double)); MNIST_NEED(w2, "w2"); he_init(w2, 128*10, 128);
+    double* b2_d = (double *)(void *)calloc(1 * 10, sizeof(double)); MNIST_NEED(b2_d, "b2");
 
-    double* m_w1 = (double*)calloc(784*128, sizeof(double)); MNIST_NEED(m_w1, "m_w1"); double* v_w1 = (double*)calloc(784*128, sizeof(double)); MNIST_NEED(v_w1, "v_w1");
-    double* m_w2 = (double*)calloc(128*10, sizeof(double)); MNIST_NEED(m_w2, "m_w2");  double* v_w2 = (double*)calloc(128*10, sizeof(double)); MNIST_NEED(v_w2, "v_w2");
-    double* m_b1 = (double*)calloc(1*128, sizeof(double)); MNIST_NEED(m_b1, "m_b1"); double* v_b1 = (double*)calloc(1*128, sizeof(double)); MNIST_NEED(v_b1, "v_b1");
-    double* m_b2 = (double*)calloc(1*10, sizeof(double)); MNIST_NEED(m_b2, "m_b2");  double* v_b2 = (double*)calloc(1*10, sizeof(double)); MNIST_NEED(v_b2, "v_b2");
+    double* m_w1 = (double *)(void *)calloc(784*128, sizeof(double)); MNIST_NEED(m_w1, "m_w1"); double* v_w1 = (double *)(void *)calloc(784*128, sizeof(double)); MNIST_NEED(v_w1, "v_w1");
+    double* m_w2 = (double *)(void *)calloc(128*10, sizeof(double)); MNIST_NEED(m_w2, "m_w2");  double* v_w2 = (double *)(void *)calloc(128*10, sizeof(double)); MNIST_NEED(v_w2, "v_w2");
+    double* m_b1 = (double *)(void *)calloc(1*128, sizeof(double)); MNIST_NEED(m_b1, "m_b1"); double* v_b1 = (double *)(void *)calloc(1*128, sizeof(double)); MNIST_NEED(v_b1, "v_b1");
+    double* m_b2 = (double *)(void *)calloc(1*10, sizeof(double)); MNIST_NEED(m_b2, "m_b2");  double* v_b2 = (double *)(void *)calloc(1*10, sizeof(double)); MNIST_NEED(v_b2, "v_b2");
 
-    double* grad_w1 = (double*)calloc(784*128, sizeof(double)); MNIST_NEED(grad_w1, "grad_w1");
-    double* grad_w2 = (double*)calloc(128*10, sizeof(double)); MNIST_NEED(grad_w2, "grad_w2");
-    double* grad_b1 = (double*)calloc(1*128, sizeof(double)); MNIST_NEED(grad_b1, "grad_b1");
-    double* grad_b2 = (double*)calloc(1*10, sizeof(double)); MNIST_NEED(grad_b2, "grad_b2");
+    double* grad_w1 = (double *)(void *)calloc(784*128, sizeof(double)); MNIST_NEED(grad_w1, "grad_w1");
+    double* grad_w2 = (double *)(void *)calloc(128*10, sizeof(double)); MNIST_NEED(grad_w2, "grad_w2");
+    double* grad_b1 = (double *)(void *)calloc(1*128, sizeof(double)); MNIST_NEED(grad_b1, "grad_b1");
+    double* grad_b2 = (double *)(void *)calloc(1*10, sizeof(double)); MNIST_NEED(grad_b2, "grad_b2");
 
     lancius_node *nW1=NULL, *nW2=NULL, *nb1=NULL, *nb2=NULL;
     // Hostile fix: bind by buffer identity (forward copies share runtime_data with originals),
@@ -163,8 +157,8 @@ int main() {
     for(uint32_t i=0; i<tg->graph->node_count; i++) {
         lancius_node* n = tg->graph->nodes[i];
         if(n->op == LANCIUS_OP_INPUT && n->runtime_data) {
-            if(n->runtime_data == (double*)x_batch) continue;
-            else if(n->runtime_data == (double*)y_batch) continue;
+            if(n->runtime_data == (double *)(void *)x_batch) continue;
+            else if(n->runtime_data == (double *)(void *)y_batch) continue;
             else if(n->runtime_data == w1) nW1 = n;
             else if(n->runtime_data == b1_d) nb1 = n;
             else if(n->runtime_data == w2) nW2 = n;
@@ -295,7 +289,7 @@ int main() {
 
     int correct = 0;
     int evaluated = 0;
-    double* out_batch = (double*)malloc(BATCH_SIZE * 10 * sizeof(double));
+    double* out_batch = (double *)(void *)malloc(BATCH_SIZE * 10 * sizeof(double));
     MNIST_NEED(out_batch, "out_batch");
     double* vm_inputs[5] = {x_batch, w1, b1_d, w2, b2_d};
 

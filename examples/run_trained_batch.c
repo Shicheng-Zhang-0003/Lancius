@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-int main() {
+int main(void) {
     lancius_graph* g = lancius_graph_load("datasets/samples/trained_lenet.lancius");
     if(!g) { printf("FATAL: Failed to load datasets/samples/trained_lenet.lancius\n"); return 1; }
 

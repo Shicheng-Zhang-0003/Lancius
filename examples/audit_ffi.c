@@ -1,10 +1,11 @@
 // V1.0 PRODUCTION API AUDIT
 // This file ONLY includes the stable API header. It proves the FFI boundary is secure.
 #include <lancius/lancius_stable_api.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-int main() {
+int main(void) {
     int _failures = 0;
     printf("================================================================\n");
     printf("  LANCIUS v10S: PRODUCTION FFI & API AUDIT                     \n");
@@ -16,7 +17,7 @@ int main() {
         printf("  ❌ Failed to create context: %s\n", lancius_get_error_string(lancius_get_last_error()));
         return 1;
     }
-    printf("  ✅ Context Initialized (Opaque Handle: %lu)\n", ctx);
+    printf("  ✅ Context Initialized (Opaque Handle: %" PRIu64 ")\n", ctx);
 
     printf("[2/4] Building Graph via Stable API...\n");
     lancius_graph_handle g = lancius_graph_create_stable(ctx);

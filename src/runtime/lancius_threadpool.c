@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "lancius/lancius_threadpool.h"
 #include "lancius/lancius_error.h"
 #include <stdlib.h>

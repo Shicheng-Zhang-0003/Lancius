@@ -133,12 +133,22 @@ def build_regime(algo, regime, rng):
     return p, steps, "base"
 
 
+def _find_algo(algos, name):
+    """Find an algorithm by name, returning None if not found (no StopIteration)."""
+    for a in algos:
+        if a.name == name:
+            return a
+    return None
+
+
 def edge_rows(rng):
     """Explicit edge-case rows: boundary magnitudes, degenerate inputs,
     extreme values that stress the verifier's decision boundary."""
     out = []
     # Zero-sequence linear solve (x=0 boundary)
-    algo = next(a for a in ALL if a.name == "linear_solve")
+    algo = _find_algo(ALL, "linear_solve")
+    if algo is None:
+        return out
     for _ in range(6):
         try:
             params, steps = algo.build(rng)
@@ -151,7 +161,9 @@ def edge_rows(rng):
             continue
 
     # Large coefficients (boundary magnitude)
-    algo = next(a for a in ALL if a.name == "quadratic_formula")
+    algo = _find_algo(ALL, "quadratic_formula")
+    if algo is None:
+        return out
     for _ in range(6):
         try:
             params, steps = algo.build(rng)
@@ -164,7 +176,9 @@ def edge_rows(rng):
             continue
 
     # Rational coefficients near zero
-    algo = next(a for a in ALL if a.name == "linear_solve")
+    algo = _find_algo(ALL, "linear_solve")
+    if algo is None:
+        return out
     for _ in range(6):
         try:
             params, steps = algo.build(rng)
@@ -179,7 +193,9 @@ def edge_rows(rng):
             continue
 
     # Single-step derivation (tests +0.5 and 0.0 unrealizability)
-    algo = next(a for a in ALL if a.name == "euler_phi")
+    algo = _find_algo(ALL, "euler_phi")
+    if algo is None:
+        return out
     for _ in range(6):
         try:
             params, steps = algo.build(rng)
@@ -190,7 +206,9 @@ def edge_rows(rng):
             continue
 
     # Power of two (log2 boundary)
-    algo = next(a for a in ALL if a.name == "log2_pow2")
+    algo = _find_algo(ALL, "log2_pow2")
+    if algo is None:
+        return out
     for _ in range(6):
         try:
             params, steps = algo.build(rng)
@@ -202,14 +220,15 @@ def edge_rows(rng):
             continue
 
     # Circle with radius 1 (boundary)
-    algo = next(a for a in ALL if a.name == "circle_circumference")
-    try:
-        params, steps = algo.build(rng)
-        params["r"] = F(1)
-        steps = algo._steps(params)
-        out.append((algo, params, steps, None, None, "unit_circle", 0.0))
-    except Exception:
-        pass
+    algo = _find_algo(ALL, "circle_circumference")
+    if algo is not None:
+        try:
+            params, steps = algo.build(rng)
+            params["r"] = F(1)
+            steps = algo._steps(params)
+            out.append((algo, params, steps, None, None, "unit_circle", 0.0))
+        except Exception:
+            pass
 
     return out
 
@@ -484,17 +503,39 @@ def generate(n_per_level, seed, out_dir, hard_neg=False, alu_pool=None,
             family_stats[fam] = {"n_train": 0, "n_val": 0, "n_test": 0}
             continue
 
-        # Shuffle within family
-        fam_rng = random.Random(seed + hash(fam) % (2**31))
-        fam_rng.shuffle(rows)
+        # Group rows by algorithm within this family
+        algo_rows = {}
+        for i in rows:
+            an = ALL[A[i]].name
+            algo_rows.setdefault(an, []).append(i)
 
-        # Split: 80% train, 15% val, 5% test (by row count, not algorithm)
-        n_f = len(rows)
-        n_f_test = max(1, int(0.05 * n_f))
+        # Algorithm-held-out split within family: 20% of algorithms -> test,
+        # then split remaining algorithms' rows into train/val by row count.
+        fam_algos = sorted(algo_rows.keys())
+        fam_rng = random.Random(seed + hash(fam) % (2**31))
+        fam_rng.shuffle(fam_algos)
+        n_fam_test_algos = max(1, len(fam_algos) // 5)
+        fam_test_algos = set(fam_algos[:n_fam_test_algos])
+        fam_train_algos = set(fam_algos[n_fam_test_algos:])
+
+        f_test_rows = []
+        f_train_val_rows = []
+        for an in fam_algos:
+            if an in fam_test_algos:
+                f_test_rows.extend(algo_rows[an])
+            else:
+                f_train_val_rows.extend(algo_rows[an])
+
+        # Split train_val into train (80%) / val (15%) / extra test (5%)
+        # by row count within the non-held-out algorithms.
+        fam_rng.shuffle(f_train_val_rows)
+        n_f = len(f_train_val_rows)
         n_f_val = max(1, int(0.15 * n_f))
-        f_test = rows[:n_f_test]
-        f_val = rows[n_f_test:n_f_test + n_f_val]
-        f_train = rows[n_f_test + n_f_val:]
+        n_f_test_extra = max(1, int(0.05 * n_f))
+        f_val = f_train_val_rows[:n_f_val]
+        f_test_extra = f_train_val_rows[n_f_val:n_f_val + n_f_test_extra]
+        f_train = f_train_val_rows[n_f_val + n_f_test_extra:]
+        f_test = f_test_rows + f_test_extra
 
         dump_bin(fam_dir, "train", f_train)
         dump_bin(fam_dir, "val", f_val)
@@ -505,7 +546,8 @@ def generate(n_per_level, seed, out_dir, hard_neg=False, alu_pool=None,
             "n_train": len(f_train), "n_val": len(f_val), "n_test": len(f_test),
         }
         print(f"  [gen_data_i7] {fam}: train={len(f_train)} val={len(f_val)} "
-              f"test={len(f_test)}", flush=True)
+              f"test={len(f_test)} (algo-held-out: {n_fam_test_algos}/{len(fam_algos)} "
+              f"algos in test)", flush=True)
 
     with open(os.path.join(out_dir, "algos.txt"), "w") as f:
         for a in ALL:

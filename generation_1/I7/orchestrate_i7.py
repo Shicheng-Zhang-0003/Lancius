@@ -14,8 +14,11 @@ families) with the I7 sparse semantic feature schema.
 Usage:
     python3 generation_1/I7/orchestrate_i7.py [--cores N] [--epochs N] [--lr L]
                                                [--parallel] [--skip-eval]
+                                               [--early-stop-patience N]
+                                               [--early-stop-min-delta D]
                                                
-Defaults: 2 cores each, 80 epochs, lr 0.002, wide 4096x2560 trunk.
+Defaults: 2 cores each, 80 epochs, lr 0.002, wide 4096x2560 trunk,
+early stopping disabled.
 
 The trainer binary is build/bin/train_i6 (shared with I6); I7 selects the wide
 architecture via positional args: train_i6 <dir> 4096 2560 80 256 ...
@@ -78,6 +81,8 @@ def train_family(family, cores):
         "--pos-repeat", "1",
         "--hard-negative-frac", "0",
         "--hard-negative-start", "2",
+        "--early-stop-patience", str(args.early_stop_patience),
+        "--early-stop-min-delta", str(args.early_stop_min_delta),
         "--lancius-rows", "128",
         "--export-lancius", model_out,
         "--verify-lancius",
@@ -123,6 +128,10 @@ def main():
                     help="run all 8 family trainers at once")
     ap.add_argument("--skip-eval", action="store_true",
                     help="train only, skip evaluation")
+    ap.add_argument("--early-stop-patience", type=int, default=0,
+                    help="early stopping patience in epochs (0 = disabled)")
+    ap.add_argument("--early-stop-min-delta", type=float, default=1e-7,
+                    help="minimum improvement to reset early stopping counter")
     args = ap.parse_args()
 
     global ARCH, SEED, LR

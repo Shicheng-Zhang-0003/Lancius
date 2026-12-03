@@ -18,7 +18,6 @@ static int count_consumers(lancius_graph* g, const lancius_node* target) {
 
 void lancius_optimize_fusion(lancius_graph* g) {
     if (!g || !g->nodes) return;
-    int fused_count = 0;
     for (int i = (int)g->node_count - 1; i >= 0; i--) {
         lancius_node* n = g->nodes[i];
         if (!n) continue;
@@ -51,7 +50,6 @@ void lancius_optimize_fusion(lancius_graph* g) {
                 conv->op = LANCIUS_OP_NOP;
                 conv->input_count = 0;
                 conv->inputs = NULL;
-                fused_count++;
             }
         }
     }

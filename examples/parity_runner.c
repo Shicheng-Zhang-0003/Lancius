@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-int main() {
+int main(void) {
     printf("  [C] Loading datasets/samples/pytorch_lenet.lancius...\n");
     lancius_clear_error();
     lancius_graph* g = lancius_graph_load("datasets/samples/pytorch_lenet.lancius");

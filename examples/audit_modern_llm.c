@@ -4,7 +4,7 @@
 #include <math.h>
 #include <string.h>
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  LANCIUS v10S STABLE: MODERN LLM PARITY AUDIT (LLAMA 3 / MISTRAL)\n");
     printf("================================================================\n\n");

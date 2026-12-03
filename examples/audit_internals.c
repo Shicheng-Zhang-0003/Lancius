@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 
 #include <lancius.h>
 #include <stdio.h>
@@ -5,7 +6,7 @@
 #include <math.h>
 #include <time.h>
 
-int main() {
+int main(void) {
     printf("================================================================\n");
     printf("  LANCIUS INTERNAL X-RAY AUDIT                                 \n");
     printf("================================================================\n\n");

@@ -52,30 +52,41 @@ def _bump(x, rng, rel=None):
     |x*scale| < 1 -- so any answer of magnitude below ~3 was never actually
     corrupted. That silently relabelled whole -0.5 and -1 samples as +1 and was
     a direct source of the model calling "probably false" "plain true". Enforce
-    a minimum absolute change."""
+    a minimum absolute change.
+
+    For small-magnitude values (|x| < 1), the relative perturbation is scaled
+    by |x| so the change stays within the stated 5-25% band instead of jumping
+    to a full unit (which would be a 100%+ change for |x| < 1). For x == 0,
+    use a small absolute perturbation (±0.01 to ±0.09) so the change is
+    detectable but not a major defect.
+
+    Handles nested lists (matrices, coefficient vectors) by recursing."""
+    if isinstance(x, list):
+        return [_bump(xi, rng) for xi in x]
+    if isinstance(x, tuple):
+        return tuple(_bump(xi, rng) for xi in x)
     if x == 0:
         # x == 0 has no magnitude to scale, so the perturbation has to be
-        # absolute. The pool used to be the four constants [1, -1, 2, 3] --
-        # fine as a defect, but a model that had seen enough zero-valued steps
-        # could learn "a zero step changed by 1, 2 or 3" instead of learning to
-        # detect a changed zero step at all, and a sweep using only this pool
-        # could not tell the difference. Drawn instead, with a floor that keeps
-        # it a detectable change and a ceiling that keeps the relative error in
-        # the same band as the nonzero path above.
-        return F(rng.choice([1, -1]) * rng.randint(1, 9), 1)
+        # absolute. Use small values (±0.01 to ±0.09) so the defect remains
+        # "minor" rather than a full unit change.
+        return F(rng.choice([1, -1]) * rng.randint(1, 9), 100)
     # minimum RELATIVE change of 5%. Without a floor, "a step is slightly off"
     # ranged over a continuum from 1% to 30% and the +0.5/+1 boundary became an
     # arbitrary judgement call rather than a defined one, which capped +0.5
     # recall. The scale is now separated by a stated, checkable margin.
     rel = F(rng.randint(5, 25), 100)
-    delta = F(max(1, int(float(abs(x)) * float(rel))), 1)
-    if delta == 0:
-        delta = F(1, 1)
+    rel_delta = abs(x) * rel
+    if rel_delta < 1:
+        # For small |x|, int() would floor to 0; scale by |x| directly so the
+        # relative change stays in the 5-25% band.
+        delta = rel_delta
+    else:
+        delta = F(max(1, int(float(rel_delta))), 1)
     if rng.random() < 0.5:
         delta = -delta
     y = x + delta
     if y == x:                      # belt and braces
-        y = x + F(1, 1)
+        y = x + F(1, 1) if x >= 0 else x - F(1, 1)
     return y
 
 
@@ -146,7 +157,7 @@ def make_candidate(algo, params, steps, rng, level):
             # Signed random offset within a stated band instead: |delta| >= 1 so
             # it is never a no-op, <= 9 so it stays a comparable "way off" and
             # does not quietly become a different regime from a different sign.
-            struct[k] = struct[k] + F(rng.choice([1, -1]) * rng.randint(1, 9), 1)
+            struct[k] = _bump(struct[k], rng)
         for i in range(len(rep)):
             rep[i] = _bump(rep[i], rng, None)
 

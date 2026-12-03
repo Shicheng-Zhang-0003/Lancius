@@ -88,7 +88,7 @@ class PyRng:
 
 
 # ---- model ----
-def load_gen1(path):
+def load_gen1(path, h1=None, h2=None):
     import numpy as np
     d = parse_lancius(path)
     nodes = d["nodes"] if isinstance(d, dict) and "nodes" in d else d
@@ -103,11 +103,14 @@ def load_gen1(path):
         if sh not in Ws:
             raise SystemExit(f"missing weights for shape {sh} in {path}")
         return Ws[sh]
-    W1 = need((65, H1G))
-    b1 = need((1, H1G)).reshape(-1)
-    W2 = need((H1G, H2G))
-    b2 = need((1, H2G)).reshape(-1)
-    W3 = need((H2G, 5))
+    # Use explicit h1/h2 if provided, otherwise fall back to module globals.
+    h1 = h1 if h1 is not None else H1G
+    h2 = h2 if h2 is not None else H2G
+    W1 = need((65, h1))
+    b1 = need((1, h1)).reshape(-1)
+    W2 = need((h1, h2))
+    b2 = need((1, h2)).reshape(-1)
+    W3 = need((h2, 5))
     b3 = need((1, 5)).reshape(-1)
     return dict(W1=W1, b1=b1, W2=W2, b2=b2, W3=W3, b3=b3)
 

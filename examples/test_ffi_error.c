@@ -1,7 +1,7 @@
 #include <lancius/lancius_stable_api.h>
 #include <stdio.h>
 
-int main() {
+int main(void) {
     lancius_context ctx = lancius_create_context();
     /* Despot truth: OOM handles misattributed to the matmul check (were unchecked). */
     if (!ctx) { printf("ERROR: context OOM\n"); return 1; }
@@ -28,7 +28,7 @@ int main() {
 
     lancius_graph_destroy_stable(g);
     lancius_destroy_context(ctx);
-    if (C != NULL) {
+    if (C != 0) {
         /* Invalid matmul produced a handle; that is a lie. */
         printf("ERROR: invalid matmul returned non-NULL handle!\n");
         return 1;

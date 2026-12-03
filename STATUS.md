@@ -1,22 +1,25 @@
 # Lancius Current Status
 
-Current internal milestone: **v12R2** (point release **v12R2.4**)
-Previous internal milestone: **v12R1**
-Public equivalent: **V1.2-RC3.4**
-Release line: **12 R2 development — RC3.x model line**
+Current release: **V1.2-Stable** (public tag `V1.2-Stable`, version `v1.2.0`)
+Internal line: **v12R2** (V1.2 cycle, R2 phase — closed by this release)
+Previous stable baseline: **V1.1-Stable**
+Release date: **2026-12-02**
+Canonical notes: `docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`
 
-V1.2-RC3.4 publishes the compact four-family I6 verifier set, its corpus,
-checkpoints, and expanded stress audit. It also corrects training/runtime
-numerics and removes the obsolete dataset-bridge integration. The current
-release metrics and scope limits are recorded in `CHANGELOG.md` and
-`generation_1/I6/README.md`.
+V1.2-Stable consolidates the `V1.2-RC3.x` model line and closes the v12R2
+milestone. It publishes the compact four-family I6 verifier set (RC3.4), the
+I7 wide verifier configuration, its corpora and checkpoints, and the expanded
+stress audit. It also corrects training/runtime numerics and hardens the C
+tree for cross-compiler and cross-architecture builds. The v2 model format and
+stable C ABI are unchanged since V1.1-Stable.
 
 ## Phase
 
-v12R2 is the second development milestone of the v12 cycle
-(progression `S → R1 → R2 → R3 → S`; v12R2 is the R2 phase),
-proving Lancius can learn. Previous v12R1/V1.2RC1 (hardening plus
-numerical correctness) is the baseline, all gates green.
+V1.2-Stable is the **stable** endpoint of the v12 cycle
+(progression `S → R1 → R2 → R3 → S`; v12R2 was the R2 phase).
+The cycle proved Lancius can learn and that the sources are portable across
+compilers and architectures. v12R1 / V1.2RC1 (hardening plus numerical
+correctness) and V1.1-Stable are the inherited baselines, all gates green.
 
 Historical baseline (v11A3 gate, complete):
 - `make check` green
@@ -27,15 +30,16 @@ Historical baseline (v11A3 gate, complete):
 - model format v2 frozen with CRC32 integrity
 - stable C API covers core inference workflow
 
-Live v12R2 gate is Validation batch below (`make check/long/sanitizers`
-+ despot probes + `probe_v6`); historical checklist above is not the
-current gate.
+Live gate for this release is the Validation batch below. The cross-compiler
+and cross-architecture matrix is recorded in
+`docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md` and summarized there.
 
-## RC3.x point releases (V1.2-RC3.1 → V1.2-RC3.4)
+## RC3.x point releases (V1.2-RC3.1 → V1.2-RC3.4, historical)
 
-The RC3.x line carries development point releases. RC3.4 changes training and
-runtime numerical behavior but keeps the v2 model format and stable C ABI;
-it makes no `v12S` scope claim. The current point is `V1.2-RC3.4`.
+The RC3.x line carried development point releases. RC3.4 changed training and
+runtime numerical behavior but kept the v2 model format and stable C ABI.
+`V1.2-Stable` supersedes the line; the four releases below are retained for
+provenance. The final point was `V1.2-RC3.4`.
 
 ### V1.2RC3.1 (2026-10-24): shell fixes + model-release lineage
 
@@ -103,7 +107,7 @@ across two evaluation paths. All miss the `1e-3` target. Corrected MSE for
 those artifacts has not been established. Training settings and export
 history are in `I6_TRAINING_STATUS.md` and `generation_1/I6/README.md`.
 
-## I6 current release status (V1.2-RC3.4)
+## I6 release status (V1.2-RC3.4, shipped in V1.2-Stable)
 
 The current release uses four 65 → 128 → 64 → 5 experts, fresh
 initialization, seven checker-derived semantic coordinates, and
@@ -115,7 +119,7 @@ for overall rows and local-step rows. The 150-algorithm stress sweep matched
 all generated labels exactly across five levels and three tiers; see the I6
 README for condition-level continuous metrics and the I3 baseline comparison.
 
-## v12R2 theme: mute mathematician learns (R2-1..R2-6)
+## v12R2 theme: mute mathematician learns (R2-1..R2-6, completed in V1.2-Stable)
 
 v12R1 honesty kept; R2 proves learning: R2-1 train-lib (SGD/SGDM/AdamW-decoupled/clip/cosine),
 R2-2 char-v1 encoder + manifests, R2-3 micromodel bridge (0.291094->0.000010),
@@ -221,7 +225,7 @@ wrong:
 | `make check-physics` | the physics/numerics substrate -- IEEE 754 constants, libm accuracy, the GELU/attention/RoPE constants, FMA contraction, kernel and scheduler determinism, the pool thread budget and the v2 model CRC -- against an independent reference that never executes Lancius | **56 checks, 0 failures** (ISO decimal arithmetic + zlib + the source papers; python3 stdlib only, no torch, no network) |
 | `make check-sanitizers` | ASan + UBSan + LSan over the **instrumented library** and every audit (the old gate ran 3 binaries against an uninstrumented archive) | 28/28 clean (V9: +diamond +verifier_head; distill standalone) |
 | `make check-ubstrict` | UBSan alone, `-fno-sanitize-recover=all`, so signed overflow / shift / float-cast abort instead of warn | 28/28 clean (V9: +fuzz/path_bg/diamond; the 29 in the V9 tally was 25+3 rounded up, and the sweep list is the source of truth) |
-| `make check-mutation` | real defects injected; the gate must go red | **18/18 caught, 1 verified-neutral, 0 holes, 19 tries** (first run: 8 caught, 7 holes) |
+| `make check-mutation` | real defects injected; the gate must go red | **17 caught, 1 verified-neutral, 0 holes, 2 skipped coverage gaps (20 tries)** (first run: 8 caught, 7 holes) |
 
 Six gates run on every push (`check`, `check-long`, `check-sanitizers`,
 `check-oracle`, `check-physics`, `check-ubstrict`); only `check-mutation` is
@@ -277,9 +281,16 @@ makes local numbers non-comparable to torchvision baselines without adjustment;
 and `.tar.gz` digests cannot be compared across mirrors because gzip is not
 byte-reproducible, so datasets are verified by content rather than digest.
 
-## Validation batch — v12R2
+## Validation batch — V1.2-Stable
 
-Build clean under `-Wall -Wextra -Werror`; `audit_v7_hardening` 346/346
+Build clean under the extended strict flag set with `-Werror` on GCC 13.3.0,
+GCC 14.4.0 and GCC 15.3.0 (67/67 translation units at both `-O1` and
+`-O3 -mavx2 -mfma`); Clang 18.1.3 compile-clean on its compatible flag subset;
+aarch64 cross build (GCC 14.2.0) produces 43 ARM64 binaries and 7 smoke
+binaries pass under qemu-user; x86 ILP32 (`-m32`, GCC 14.4.0) is 67/67
+compile-clean. All gates below are green on GCC 13, 14 and 15.
+
+`audit_v7_hardening` 346/346
 (H1-H9: sticky-error contract, softmax/attention stability at |z|=1e5, arena
 32B alignment sweeping 4KB..1MB across the mmap/heap boundary, alignment cap,
 quantizer exactness and error bound, fusion shape guard, full op table,
@@ -290,7 +301,11 @@ at 204800 taps); `audit_regression_13c` 49/49,
 `audit_sum_axis_nd` 21/21, `audit_train_bwd` 32/32,
 `audit_train_converge` 12/12 green;
 `make check`, `make check-long`, and `make check-sanitizers` green with
-failure-propagating exit codes; broadcast/planner/softmax/CE fixes verified
+failure-propagating exit codes; `make check-ubstrict` 29 clean / 0 findings;
+`make check-physics` 56 checks / 0 failures; `make check-mutation` 17 caught /
+1 neutral / 0 holes / 2 skipped; external oracle 46/46 kernels, 45/45 graph,
+169/169 train-lib, 11/11 conv2d, 13/13 reductions+softmax. broadcast/planner/
+softmax/CE fixes verified
 by the despot probe (`audit_despot_probe`, in the `make check` gate);
 V2 fixes verified by `probe_v2` (SUM-3D, RESHAPE, SUM_AXIS, N-D fail-loud,
 attention NaN→NUMERICAL) + `test_grad_check` (`8.6e-10`, `5.8e-8`);
@@ -307,6 +322,23 @@ V6 fixes verified by the same gates (all green from clean tree) plus
 V9 fixes verified by the same gates (all green from clean tree) plus
 `temp/despot-v9/` reproducers (CE-NaN NUMERICAL, pool NULL_PTR, VM LIMIT +
 trailing-HALT exactness) and oracle 276/276 0 skipped (torch present).
+
+### Cross-compiler / cross-architecture matrix
+
+| Compiler / target | Version | Result |
+|---|---|---|
+| GCC x86-64 (host) | 13.3.0 | Stacked strict flags 67/67; full gate suite green |
+| GCC x86-64 (container) | 14.4.0 | Stacked strict flags 67/67; full gate suite green; CMake static+shared |
+| GCC x86-64 (container) | 15.3.0 | Stacked strict flags 67/67; full gate suite green; CMake static+shared |
+| Clang x86-64 | 18.1.3 | 67/67 compile-clean (compatible flag subset; runtime not linked) |
+| GCC aarch64 cross | 14.2.0 | 67/67 compile-clean; 43 binaries cross-built; 7 smoke binaries pass under qemu-user |
+| GCC x86 ILP32 (`-m32`) | 14.4.0 | 67/67 compile-clean |
+
+Portability fixes in this release are behaviour-neutral on 64-bit:
+`(uintptr_t)` offset casts, `_POSIX_C_SOURCE 200809L` where `clock_gettime` is
+used, an ILP32-safe autodiff capacity guard, `PRIu64` handle printing, removed
+dead locals, pinned `v2_header` layout with `_Static_assert`, and a makefile
+that derives `-mavx2 -mfma` from `$(CC) -dumpmachine` rather than the host.
 
 ## Despot V9 (2026-10-09): the gate audited against physics truth
 
@@ -330,6 +362,8 @@ parity runners, not gate members.
 
 ## Where to start reading
 
-`docs/HOW_IT_WORKS.md` -- the canonical guide to how a model is defined,
-processed, executed, trained, and proved correct. `docs/ARCHITECTURE.md` is the
-shape of the system; that document is the mechanics.
+`docs/INDEX.md` is the consolidated documentation map. `docs/HOW_IT_WORKS.md`
+is the canonical guide to how a model is defined, processed, executed, trained,
+and proved correct. `docs/ARCHITECTURE.md` is the shape of the system; that
+document is the mechanics. The stable release notes are
+`docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`.

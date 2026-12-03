@@ -37,13 +37,13 @@ int main(int argc, char** argv) {
 
     // Find the Input Node (X) and Output Node (Logits)
     lancius_node* input_node = NULL;
-    lancius_node* output_node = NULL;
+    const lancius_node* output_node = NULL;
     for(uint32_t i=0; i<g->node_count; i++) {
         lancius_node* n = g->nodes[i];
         if (!n) continue;
         if (n->op == LANCIUS_OP_INPUT && n->ndim == 4 && n->shape[1] == 3 && n->shape[2] == 32 && n->shape[3] == 32) input_node = n;
         if (n->op == LANCIUS_OP_CROSS_ENTROPY && n->input_count > 0 && n->inputs && n->inputs[0]) {
-                output_node = (lancius_node*)n->inputs[0]; // Native LANCIUS: Logits are input to CE
+                output_node = n->inputs[0]; // Native LANCIUS: Logits are input to CE
             } else if (n->ndim == 2 && n->shape[1] == 10 && n->op != LANCIUS_OP_INPUT) {
                 output_node = n; // V10S ONNX FIX: Final node with 10 classes is the output
             }
@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
         lancius_graph_destroy(g);
         return 1;
     }
-    input_node->runtime_data = (double*)calloc(in_size, sizeof(double));
+    input_node->runtime_data = (double *)(void *)calloc(in_size, sizeof(double));
     if (!input_node->runtime_data) {
         printf("FATAL: OOM input buffer.\n");
         free(flat_buffer);

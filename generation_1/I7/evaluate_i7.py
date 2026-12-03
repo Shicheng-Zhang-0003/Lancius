@@ -203,20 +203,15 @@ def model_banner(model_path):
 def load_alu_pool(alu_dir, max_alus=12):
     import bench_gen1 as B
     models = {}
-    previous_arch = (B.H1G, B.H2G)
-    try:
-        for i in range(max_alus):
-            p = os.path.join(alu_dir, f"alu_{i:02d}.lancius")
-            if not os.path.exists(p):
-                break
-            try:
-                h1, h2, _ = model_banner(p)
-                B.H1G, B.H2G = h1, h2
-                models[f"alu_{i:02d}"] = load_gen1(p)
-            except Exception as e:
-                print(f"  [evaluate_i7] skip {p}: {e}", flush=True)
-    finally:
-        B.H1G, B.H2G = previous_arch
+    for i in range(max_alus):
+        p = os.path.join(alu_dir, f"alu_{i:02d}.lancius")
+        if not os.path.exists(p):
+            break
+        try:
+            h1, h2, _ = model_banner(p)
+            models[f"alu_{i:02d}"] = load_gen1(p, h1=h1, h2=h2)
+        except Exception as e:
+            print(f"  [evaluate_i7] skip {p}: {e}", flush=True)
     return models
 
 
@@ -255,9 +250,7 @@ def main():
         fpath = os.path.join(args.models_dir, fname)
         if os.path.exists(fpath):
             h1, h2, ida = model_banner(fpath)
-            import bench_gen1 as B
-            B.H1G, B.H2G = h1, h2
-            expert_models[fam_name] = load_gen1(fpath)
+            expert_models[fam_name] = load_gen1(fpath, h1=h1, h2=h2)
             print(f"expert {fam_name}: loaded {fname} "
                   f"(65 -> {h1} -> {h2} -> 5)", flush=True)
         else:
@@ -268,18 +261,17 @@ def main():
 
     # Determine architecture from first loaded expert
     first_fam = next(iter(expert_models))
-    import bench_gen1 as B
     # Re-banner to get actual dims
     h1a, h2a, ida = model_banner(os.path.join(args.models_dir,
                                                FAMILY_MODEL_MAP[first_fam]))
-    B.H1G = h1a
-    B.H2G = h2a
     print(f"I7 architecture: 65 -> {h1a} -> {h2a} -> 5", flush=True)
     print(f"models: {ida}", flush=True)
 
     mu, sd = read_musd(args.musd)
     i3_mu, i3_sd = read_musd(args.i3_musd)
-    print(f"mu/sd : {args.musd} (I7 sparse semantic features + clamp)", flush=True)
+    print(f"mu/sd : {args.musd} (I7 sparse semantic features + clamp)"
+          f" mu[0]={mu[0]:.6g} sd[0]={sd[0]:.6g} mu[32]={mu[32]:.6g} sd[32]={sd[32]:.6g}",
+          flush=True)
     print(f"I3 mu/sd: {args.i3_musd} (legacy mean_rel schema)", flush=True)
     print(f"algos : {len(ALL)} (20 base + 12 ext + 68 big + 50 i3 + "
           f"{len(EXT7_ALGOS)} i7), runs/algo: {per_algo}, master={master}",
@@ -317,8 +309,8 @@ def main():
             fam = ALGO_FAMILY.get(algo.name, "algebra")
             m_exp = expert_models.get(fam)
             if m_exp is None:
-                # fallback: use any available expert
-                m_exp = next(iter(expert_models.values()))
+                print(f"  [evaluate_i7] SKIP {algo.name}: no expert model for family '{fam}'", flush=True)
+                continue
             zi = int(np.argmax(fwd_batch(m_exp, xs)[0]))
             flag = "" if level_realized(algo, p, steps, rep, struct, lv) \
                 else "  [NOT EXPRESSIBLE]"
@@ -339,7 +331,9 @@ def main():
         fam = ALGO_FAMILY.get(algo.name, "algebra")
         m_exp = expert_models.get(fam)
         if m_exp is None:
-            m_exp = next(iter(expert_models.values()))
+            print(f"  [evaluate_i7] SKIP all runs for family '{fam}': no expert model", flush=True)
+            build_fail += per_algo
+            continue
         for ri in range(per_algo):
             tier = tiers[ai][ri]
             try:

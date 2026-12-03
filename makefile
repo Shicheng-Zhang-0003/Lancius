@@ -15,7 +15,14 @@
 # output convention.
 
 CC = gcc
-CFLAGS = -Wall -Wextra -g -Werror -O3 -mavx2 -mfma -fopenmp -std=c11 -I./include -fPIC
+# -mavx2/-mfma are x86-only. Derive from the compiler's TARGET (not `uname -m`)
+# so `make CC=aarch64-linux-gnu-gcc` cross-builds cleanly; CMake does the same.
+TARGET_ARCH := $(shell $(CC) -dumpmachine 2>/dev/null | cut -d- -f1)
+SIMD_FLAGS :=
+ifneq (,$(filter x86_64 amd64 i686 i386 i586,$(TARGET_ARCH)))
+SIMD_FLAGS += -mavx2 -mfma
+endif
+CFLAGS = -Wall -Wextra -g -Werror -O3 $(SIMD_FLAGS) -fopenmp -std=c11 -I./include -fPIC
 LDFLAGS = -lm
 
 BUILD  = build
@@ -162,7 +169,7 @@ clean:
 
 # ---- terminal friendliness: know where things are without searching -----
 help:
-	@echo "Lancius v12R2 — outputs all live under build/ ($(BUILD)/bin, $(BUILD)/lib, $(BUILD)/obj)"
+	@echo "Lancius V1.2-Stable — outputs all live under build/ ($(BUILD)/bin, $(BUILD)/lib, $(BUILD)/obj)"
 	@echo
 	@echo "  make               build everything (library + all binaries)"
 	@echo '  make env           print eval-able:  eval $$(make env)'
@@ -269,12 +276,12 @@ check: all
 	$(BIN)/lancius info test_model.lancius
 	$(BIN)/lancius run test_model.lancius --mode static --fill zero
 	$(BIN)/lancius eval test_model.lancius --mode static
-	@echo "v12R2 check complete."
+	@echo "V1.2-Stable check complete."
 
 check-long: check
 	$(BIN)/soak_fuzz
 	$(BIN)/fuzz_lancius 12345
-	@echo "v12R2 long check complete."
+	@echo "V1.2-Stable long check complete."
 
 # --- v11A1 Task 13b/c (known-answer + regression audits) live in the LINK
 # table above; the following is the V7 truth block on sanitizers. ---

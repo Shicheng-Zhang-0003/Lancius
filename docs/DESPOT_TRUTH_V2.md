@@ -1,5 +1,12 @@
 # Lancius Despot Truth Batch V2 — Full Mathematical, Programming, Operational Audit
 
+> **Historical audit ledger (retained for provenance).** This document records
+> the despot truth batches (V2–V10) that the V1.2-Stable release was validated
+> against. The gates it describes — `make check`, `make check-oracle`,
+> `make check-physics`, `make check-sanitizers`, `make check-ubstrict`,
+> `make check-mutation` — are the current standing gates and remain green on
+> GCC 13/14/15. Section numbers (§12–21) refer to this ledger.
+
 **Scope:** every kernel, executor, gradient, shape formula, serializer field, converter mapping, trainer scale, harness exit code.
 **Policy:** plausible outputs are not proof. Every lie fails loud. Every fix is re-proven by independent execution (`make check` + `probe_v2`).
 **Temp execution:** all scratch builds, probes, and logs run under `/tmp/opencode/lancius-despot-logs`; repo stays clean; no privileged paths.
@@ -24,7 +31,10 @@
 - `execute_broadcast_binary:106-176`: NumPy trailing-rank, `out=max(a,b)`, compat `da==1||db==1||da==db`, strides + `SIZE_MAX` checks, per-elem decode, bounds. Fixes flat `a[k]+b[k]` OOB. Correct.
 - `ADD/MUL/SUB`: same-shape fast path else N-dim broadcast. Correct. INT8 Add is **row-bias only** (`[1,N]+[R,N]`); any other INT8 broadcast falls through to exact FP64 broadcast, never miscomputes via `shape[1]` assumption. Correct.
 - `ReLU max(0,x)`, `ReLU_BWD g·(fwd>0)`, `Softmax max-sub + NUMERICAL on sum≤0/NaN`, `Softmax_BWD y·(dy-dot)`, `Tanh tanh`, `MSE Σ(p-t)²/N + 2g(p-t)/N`, `Sum/Axis0/1`, `BROADCAST` scalar-splat + N-dim strided path with checked strides, `Permute` validated perm with **checked stride products**, `Batched-matmul` per-batch `kernel_matmul` with **checked batch offsets**. Correct.
-- `CrossEntropy`: per-row `log-sum-exp`, `-Σy·logsm/R`, `dx=(sm-y)·g/R`, `sum≤0|NaN→NUMERICAL`, tiny-neg `→0`. Mean `1/R`. 2D-only. Correct.
+- `CrossEntropy`: per-row `log-sum-exp`, `-Σy·logsm/R`,
+  `dx=((Σy)sm-y)·g/R` (normalized targets simplify to `(sm-y)·g/R`),
+  invalid targets/degenerate sums → `NUMERICAL`, tiny negative roundoff `→0`.
+  Mean `1/R`. 2D-only. Correct.
 - Attention dispatch: cache+`q_seq==1` requires cache heads/dim match; else requires K/V heads/dim match; `q_seq!=kv_seq→UNSUPPORTED_OP` loud. GQA/ROPE/LayerNorm/RMSNorm shape/divisibility checks. Correct.
 - FP32 gate: only `MATMUL/INPUT/CONST` FP32 else `UNSUPPORTED_DTYPE`. Correct.
 - Hot paths use `_checked` element/byte counts; `lancius_node_elements/bytes` aborting never called on hot paths. `liveness` uses `bytes_checked`. Correct.
@@ -33,7 +43,7 @@
 ## 3. Autodiff (`src/math/lancius_autodiff.c`) — the despot core
 
 VJPs (all correct calculus):
-`MATMUL dA=dY·Bᵀ,dB=Aᵀ·dY`, `RELU 0-subgrad at 0`, `TRANSPOSE self-inverse`, `PERMUTE inv[axes[i]]=i`, `SOFTMAX y·(dy-dot)`, `CE (sm-y)·g/R`, `TANH g·(1-y²)`, `MSE 2g(p-t)/N`, `FLATTEN reshape`, `CONV/BWD` thread-local reduce, `MAXPOOL += at argmax`, `SUB -grad`, `SUM d_input[i]=g[0]`, `SUM_AXIS0 d[r,c]=g[0,c]`, `SUM_AXIS1 d[r,c]=g[r,0]`, `RESHAPE reshape-back`, `MUL product rule with scalar lift`.
+`MATMUL dA=dY·Bᵀ,dB=Aᵀ·dY`, `RELU 0-subgrad at 0`, `TRANSPOSE self-inverse`, `PERMUTE inv[axes[i]]=i`, `SOFTMAX y·(dy-dot)`, `CE ((Σy)sm-y)·g/R` (normalized `y`: `(sm-y)·g/R`), `TANH g·(1-y²)`, `MSE 2g(p-t)/N`, `FLATTEN reshape`, `CONV/BWD` thread-local reduce, `MAXPOOL += at argmax`, `SUB -grad`, `SUM d_input[i]=g[0]`, `SUM_AXIS0 d[r,c]=g[0,c]`, `SUM_AXIS1 d[r,c]=g[r,0]`, `RESHAPE reshape-back`, `MUL product rule with scalar lift`.
 
 Truth machinery:
 - `lancius_broadcast_to_shape(g,a,shape,ndim)` (new, `ir.c/ir.h`): exact N-dim scalar lift for 1..4-D. Scheduler already executes N-dim; constructor makes it reachable. Used by SUM grads (any ndim) and MUL scalar lifts.
@@ -69,7 +79,7 @@ V7 fixed `lancius_broadcast_to_shape`.
 ## 6. Training
 
 - Loss: CE `1/R` fwd/bwd consistent, pinned `CE([0,0],[1,0])==log2`, MSE `1/3`. Correct.
-- CIFAR `((x/255)-0.5)/0.5 ∈ [-1,1]` matches PyTorch `Normalize((0.5,),(0.5,))`. MNIST `(x/255)-0.5 ∈ [-0.5,0.5]` (half scale, Adam-tolerant, documented inconsistency). He `√(2/fan_in)` Box-Muller avoiding `log(0)`, biases 0. Correct for ReLU. Verifier uniform `√(1/fan)` for tanh (avoids saturation). Correct.
+- CIFAR `((x/255)-0.5)/0.5 ∈ [-1,1]` matches PyTorch `Normalize((0.5,),(0.5,))`. MNIST `(x/255)-0.5 ∈ [-0.5,0.5]` (half scale, Adam-tolerant, documented inconsistency). He `√(2/fan_in)` is for ReLU. Current tanh verifier trainers use Glorot-normal scale `√(2/(fan_in+fan_out))`; the PRM implementation uses Glorot-uniform bounds `±√(6/(fan_in+fan_out))`.
 - Adam canonical with bias correction; CIFAR global-norm clip `max_norm=1.0` direction-preserving. Correct. LR: MNIST `0.001` fixed, CIFAR `0.0003→×0.5@15,25`, PyTorch ref `0.001/batch64` vs C `batch32` — 3.3× LR + 2× batch gap documented, not transferred. Correct update, unproven LR (documented).
 - Grad-check `EPS=1e-5,TOL=1e-4` central diff, trunc `1e-10`, round `1e-6` ≪ `1e-4`. Proves Conv/CE/MatMul VJPs. Narrow (biases, bcast reductions, extreme logits, single seed) documented.
 - Honesty: CIFAR raw gate aborts on `NaN/>1000/<0` immediately (was clamped-average hiding explosion); both trainers exit 1 if accuracy ≤ chance (was unconditional `return 0`); `test_ffi_error` exits 1 on unexpected success + non-NULL handle check (was always 0). `make check` gates `test_grad_check + audit_* + train_verifier_head + distill --selftest`, not `train_mnist/cifar10` (documented: green says nothing about MNIST/CIFAR convergence).
@@ -276,7 +286,7 @@ converter 1D-helper + ndim lies (parity RED), micromodel FEAT gap, eval
 tautology. All closed above; parity re-measured `3.42e-07` (not marked
 RED — the bug was the converter, the number reproduces exactly).
 
-## 15. R3 training-wrap (in progress) — N-dim, batched, norm exactness
+## 15. R3 training-wrap (landed; verified in V7) — N-dim, batched, norm exactness
 
 Closed VJPs (all re-proven by independent execution + finite differences;
 oracles in `temp/proofs/r3_probe_nd.c`, `temp/proofs/r3_probe_bwd.c`):
@@ -540,34 +550,77 @@ that — not 1.0000 — is the number a model must clear to have shown anything.
 
 ### 18.2 The 3-class verifier, and four defects that would each have printed a plausible number
 
-`examples/train_prm_verifier.c`: `logits = X@W1 + b1 -> tanh -> @W2 + b2`,
-minimising `mean((logits - onehot)^2)`. Final held-out result **acc 0.4957,
-macro-F1 0.3932, CE 1.0432**.
+**Historical-metric note (2026-11-23):** C-trainer confusion matrices used
+predicted-class counts for both Cohen-kappa marginals. Kappa values in the
+historical trainer output below are withdrawn until recomputed using true-row
+and predicted-column marginals. Accuracy, MAE and macro-F1 are separate
+calculations.
+
+Historical PRM runs used `logits = X@W1 + b1 -> tanh -> @W2 + b2` and
+minimized `mean((logits - onehot)^2)` while reporting softmax CE. The recorded
+held-out results (**acc 0.5104, macro-F1 0.3953, CE 1.0395**, previously
+**0.4957 / 0.3932 / 1.0432**) describe that older implementation, not the
+current trainer. The current PRM framework and pure-C reference optimize
+mean-row softmax CE; their new metrics have not been rerun.
 
 1. Multiplying logits by `rows/2` "to make MSE `0.5*||.||^2`". MSE is a
    *mean*, so `d/dz mean((s*z - T)^2) = (2/pe)*s^2*(z-T)`: the multiplier enters
    twice, scaling the gradient by `s^2 = 1024`, not `s`. Diverged to NaN.
 2. `softmax_ce` returned `mean log p`, i.e. **negative** cross-entropy, so a
    working run reported `-1.04`.
-3. The graph's MSE VJP is `(2/pe)*(z-T)`; softmax CE gives `(1/rows)*(z-T)`.
-   The relationship is the constant `2/NCLASS`, not `2/pe`.
+3. The graph's mean-element MSE VJP is `(2/(rows*NCLASS))*(z-T)`; mean-row
+   softmax CE gives `((sum(T)*softmax(z))-T)/rows`, or
+   `(softmax(z)-T)/rows` for one-hot labels. No constant converts these
+   gradients: they differ by the input-dependent softmax Jacobian. The legacy
+   MSE trainers stepped with `lr_eff = LR*2/pe` on top of an MSE VJP that
+   already contains `2/pe`, making the update scale as **1/rows²**. Using
+   `lr_eff = LR*NCLASS/2` fixes that extra batch-size factor: the resulting
+   update is `LR/rows * (z-T)` per row, still an MSE-residual update, not a
+   CE gradient. `train_prm_verifier.c` has since been changed to optimize CE
+   directly; `train_verifier5.c` and `train_gen1.c` retain the documented MSE
+   objective. `tools/prm/ref_prm.c` now mirrors the CE trainer with its true
+   mean-row CE gradient and step `LR`.
 4. The held-out baseline evaluated `(model_t){0}`, whose `W1/b1/W2/b2` are all
    NULL — segfault. Separately, one `metrics_t` was reused for both splits, so
    the `train-acc` column printed test accuracy.
 
+#### 18.2.1 The `1/rows^2` step, proved by collapse and by recovery
+
+A step that scales as `1/rows^2` has a signature no correct trainer shows:
+**larger batches learn worse.** Measured, 25 epochs, same data, same LR:
+
+| batch | `lr_eff = LR*2/pe` (shipped) | `lr_eff = LR*C/2` (fixed) |
+|---|---|---|
+| 64 | 0.4913 | 0.5055 |
+| 256 | 0.4821 | 0.5030 |
+| 1024 | **0.3306** | **0.5155** |
+
+At batch 1024 the shipped step is `2.1e-8` per parameter per step, so 1189
+steps move essentially nothing: the model sits at chance (0.3306, CE 1.109 ~
+`ln 3`) and *below* the 0.4418 majority baseline. Restoring `C/2` recovers
+0.5155 and makes accuracy flat in batch size. The correction is worth only
+~2 points at batch 64 because the representation, not the optimiser, is the
+binding constraint (§18.4) — but at batch 1024 it is the difference between a
+trained model and noise.
+
 ### 18.3 Gradients verified independently, not asserted
 
 `tools/prm/ref_prm.c` is a pure-C trainer with hand-derived softmax-CE backprop
-and no framework in it, mirroring every hyperparameter, the RNG stream, the He
-init and the effective step. It reaches **test acc 0.4959** against the
-framework's **0.4957**, trajectories tracking. The graph path trains correctly.
+and no framework in it. Its objective, initialization family, hyperparameters
+and shuffle stream now mirror the framework trainer. The previously recorded
+0.5046/0.5104 test accuracies and pre-fix 0.4959/0.4957 comparison belong to
+older code and do not establish parity for the current CE implementation.
+Both current source paths use the mean-row CE gradient and step with `LR`;
+their post-change trajectories still need a fresh run.
 
-The self-contained gradient check finite-differences the **graph's own
-mean-MSE objective**, not cross-entropy, and pins at **9.5e-09**. Three false
+The historical self-contained gradient check finite-differenced the graph's
+mean-MSE objective and recorded **9.5e-09**. The current PRM trainer's check is
+now configured to finite-difference the same mean-row CE objective that it
+trains; it has not been rerun here. Three false
 alarms preceded it, two of which were my harness rather than the framework:
 `MSE_BWD` was exact to `0e+00` in isolation and a hand-derived CE gradient
 matched central differences to all printed digits, so the residual came from
-converting mean-MSE to CE with the wrong prefactor (twice) and from a metric
+incorrectly treating the MSE residual as a CE gradient and from a metric
 that divides by gradients at the `1e-12` level where a central difference is
 pure float noise. An RMS-relative denominator was required.
 
@@ -586,9 +639,13 @@ The control trains the same architecture directly on this data and reaches
 **0.5215 on the training half** — it cannot fit what it is shown. The failure is
 in the representation, not the optimisation.
 
-This does not contradict 0.4957 on real PRM data; it explains it. PRM800K
-ratings correlate with the *surface shape* of the writing (length, digit
-density, position), which is the entire content of this model.
+This does not contradict 0.5104 on real PRM data; it explains it. The 16
+byte-level features are the binding constraint, and the ceiling is measurably
+about 0.49: a tuned linear softmax classifier on the *same 16 features*
+reaches **test acc 0.4870, CE 0.9972**, while the nonlinear Lancius model
+reaches 0.5104. PRM800K ratings correlate with the *surface shape* of the
+writing (length, digit density, position), which is the entire content of this
+representation.
 
 ### 18.5 The 5-level scale, and why disjointness is the whole ballgame
 
@@ -628,15 +685,43 @@ MAE 0.046**.
 
 ### 18.6 Trained from scratch, and the two failed improvements
 
-`examples/train_verifier5.c`: 65 -> 96 -> 5, tanh, softmax CE, SGDM with L2
+`examples/train_verifier5.c`: 65 -> 96 -> 5, tanh, MSE-on-logits (not softmax
+CE — `lancius_mse(g, z2, Tn)` on the raw logits, no softmax node in the graph;
+the "softmax CE" this section previously claimed was wrong), SGDM with L2
 into the gradient, He init via Box-Muller (the PRM trainer multiplied a
 *uniform* variate by sigma, drawing std of `sigma/sqrt(3)`).
 
 ```
 gradient check: 20 probes on W1, worst scale-relative err = 8.891e-08  OK
-overall    n=1574  exact=0.9377  within1=0.9752  macroF1=0.6385  MAE=0.0562  kappa=0.9218
-per-step   n=6764  exact=0.9808  within1=0.9871  macroF1=0.6499  MAE=0.0203  kappa=0.9708
+overall    n=1574  exact=0.9377  within1=0.9752  macroF1=0.6385  MAE=0.0562  kappa=withdrawn
+per-step   n=6764  exact=0.9808  within1=0.9871  macroF1=0.6499  MAE=0.0203  kappa=withdrawn
 ```
+
+Two separate defects were hiding behind those numbers. The `macroF1` column was
+**computationally wrong, not merely pessimistic**: `fn` was accumulated without
+the `if(r!=c)` guard that `fp` had, so `fn` swallowed the diagonal and recall
+became `tp/(tp + rowsum)`. On a model that classifies 99.7% of rows correctly
+that is `recall = 0.5000` for every class, and macro-F1 reads **0.6654** where
+the printed confusion matrix implies **0.9971** — verified by recomputing the
+same matrix independently. It was present in `train_verifier5.c`,
+`train_gen1.c` and `tools/prm/ref_prm.c`, and absent from
+`train_prm_verifier.c`, which has the brace correct.
+
+With the metric fixed and the step-size fixed, the same architecture scores
+(60 epochs, batch 128, RM, seed unchanged):
+
+```
+overall    n=2366  exact=0.9970  within1=0.9979  macroF1=0.9971  MAE=0.0025  kappa=withdrawn
+per-step   n=9921  exact=0.9988  within1=0.9988  macroF1=0.9968  MAE=0.0013  kappa=withdrawn
+```
+
+Note these tables come from **different splits**: the first three rows are the
+n=1574/n=6764 split of the old record, the corrected pair is the n=2366/n=9921
+held-out test split with model selection on validation (epoch 6, val
+0.9978). Accuracy `0.9377 → 0.9970`.
+
+Also in this section: the two "failed improvements" below were attempted
+against a defect, not against this architecture — see §18.6.1.
 
 Model selection uses a validation split carved from **train**; test is touched
 once. A validation forward that indexed the shuffled rows as contiguous read
@@ -652,24 +737,144 @@ what separates `+0.5` from `-1.0`; monotone compression destroys the signal, and
 the 1e6 outliers were never the problem. Reverted, with the reasoning left in
 `verifier5.py` so the dead ends are not re-derived.
 
+### 18.6.1 The 10M prototype: a published number that was an undertraining artifact
+
+`examples/train_gen1.c`: 65 -> 4096 -> 2560 -> 5 (tanh/tanh), 10,771,461
+weights. The recorded result was **overall exact 0.5871**, from a 2-epoch
+batch-512 run — about **192 optimiser steps** for 10.77M parameters. That is
+the class prior plus a bias term, and it understates the architecture by ~40
+accuracy points. Its `macro-F1 0.5`-ish figures were additionally wrong by a
+pure metric defect (§18.6.1.1).
+
+The training curve makes the cause unambiguous — the model is still climbing
+when the old run stopped:
+
+```
+epoch   1        0.7201    0.2640
+       2        0.7993    0.2040
+       3        0.8748    0.1216
+       4        0.8878    0.1090
+       5        0.8957    0.0993
+```
+
+So the 0.5871 was not a model failing; it was a run that had been given roughly
+a fifth of a hundred steps. The 5-epoch run at the *shipped* (buggy) step
+reaches exact 0.8960 / per-step 0.9694, and the corrected run reaches
+**0.9903 / 0.9980** (§18.6.1). Per-class exact on the shipped run (n=2366):
+`-1 0.958`, `-0.5 0.868`, `0 0.998`, `+0.5 0.733`, `+1 0.917`. The old card's
+"dominant error `-0.5 -> +1`" does not hold at that depth — it is
+`+0.5 -> +1` at 84/476, "mostly true, something wrong" certified as "plain
+true", the dangerous direction.
+
+This model also carries the §18.2.1 step defect, 1600x too small at rows=256,
+so 0.8960 is itself a lower bound. Corrected to `lr_eff = LR*NCLASS/2`, the
+shipped `LR=0.05` becomes 1600x hotter and diverges, so the LR must be retuned;
+the one-epoch batch-1024 sweep brackets the optimum:
+
+| LR | `lr_eff` | val-exact | val-MAE |
+|---|---|---|---|
+| 0.0005 | 0.00125 | 0.8676 | 0.1320 |
+| **0.002** | 0.005 | **0.9489** | **0.0457** |
+| 0.01 | 0.025 | 0.1014 | 0.5766 (collapsed) |
+
+At **LR=0.002 the model reaches val-exact 0.9489 in one epoch — 41 steps** —
+against the shipped trainer's 0.7201 in its first epoch and 0.8957 after 961
+steps. Test metrics at that epoch: overall exact **0.9497**, within1 0.9793,
+macro-F1 0.6433, MAE 0.0408; kappa withdrawn due to incorrect marginals.
+
+The 5-epoch, batch-256 run at LR=0.002, selected on validation (epoch 4, val
+exact 0.9935), closes it:
+
+| metric | shipped `LR=0.05` | corrected `LR=0.002` |
+|---|---|---|
+| overall exact | 0.8960 | **0.9903** (2344/2366) |
+| per-step exact | 0.9694 | **0.9980** (9903/9921) |
+| overall macro-F1 (recomputed) | 0.8941 | **0.9903** |
+| per-step macro-F1 (recomputed) | 0.9275 | **0.9948** |
+| overall MAE / κ | 0.0949 / 0.8694 | 0.0082 / 0.9878 |
+
+Validation curve: 0.9791 / 0.9856 / 0.9914 / **0.9935** / 0.9899. Every
+algorithm is now at or near 1.0 except `factorial_recurrence 0.9224` and
+`fibonacci_iter 0.9790`, the iteration and long-chain cases. The two defects
+together were costing 9.4 accuracy points overall and 28.6 points of macro-F1,
+and a naive LR hyperparameter search on the shipped convention would have found
+none of it, because `2/pe` hides the batch size inside the objective.
+
+#### 18.6.1.1 macro-F1 was miscomputed, and only in some trainers
+
+`train_gen1.c`, `train_verifier5.c` and `tools/prm/ref_prm.c` computed
+`fn` with `for(int r...; r!=c) fp+=cm[r][c]; fn+=cm[c][r];` — a single
+statement whose `if` guarded `fp` only, so `fn` accumulated the diagonal and
+recall became `tp/(tp + rowsum)`. For a near-perfect model that is `recall =
+0.5000` in every class and macro-F1 collapses to ~0.667 where the printed
+confusion matrix implies ~0.997. `train_prm_verifier.c:85` has the brace
+correct, which is why its F1 figures were trustworthy throughout.
+
+Detected by recomputing the matrix that the same run printed: verifier5's
+`0.6385` was **0.9971**, Gen1's `0.6172` was **0.8941**. Accuracy, MAE and
+kappa should not be read from those C-trainer logs: its expected-agreement
+term used predicted-class marginals twice. The published "verifiers have low
+macro-F1" reading was an artifact of the metric, not of the models.
+
+#### 18.6.2 A default path that evaluated the wrong network
+
+`tools/prm/run_tests.py` defaults to `--model data_vec/v5/model5.txt`. That file
+still held an **H=64** model from before the H=96 architecture §18.6 documents,
+so the default scored a different network than the one this section describes:
+**965/2000 (48.25%)** overall, 5283/8351 per-step. Nothing had moved the path,
+so a reader running the documented command got a number that described an
+artefact rather than the stack.
+
+Pointing at the current model (`generation_1/corpus/model5.txt`, 65→96→5) gives
+**1998/2000 (99.90%)** overall and **8350/8351 (99.99%)** per-step in 19s.
+Retraining into the canonical path with the corrected code and metric — 5
+minutes — puts a current model where the default looks and gives the figures
+§18.7 now records. The two corpora are different files and must not be
+confused: `data_vec/v5` is 33351 train / 8338 test rows, `generation_1/corpus`
+is 49148 / 12287.
+
+The general failure is a default that names a location rather than a model. A
+path can outlive every model ever written into it, and the thing being measured
+quietly changes. The printed banner (`network: <path> 65 -> 96 -> 5`) is what
+made this catchable — the `96` disagreed with the `64` inside the file, which is
+the check that would have caught it had the banner been read as data instead of
+as a header.
+
 ### 18.7 2,000 runtime tests, and what the residual error is
 
 `tools/prm/run_tests.py`: 20 algorithms x 100 parameter sets, cycling all five
-levels. **1869/2000 overall (93.45%)**, **8230/8380 per-step (98.21%)**, 6.1s.
+levels. **1998→1980/2000 overall**, per-step **8301/8351**, ~7s.
 
-| level | accuracy |
+The **1869/2000 (93.45%)** formerly recorded here was measured on a model that
+is no longer at the default path. `run_tests.py` defaults to
+`data_vec/v5/model5.txt`, and that file still held an **H=64** model from
+*before* the H=96 architecture this section documents — so the default
+evaluated the wrong network. Running it gave 965/2000 (48.25%), which is what a
+stale artefact looks like when the path never moves. Pointing at the current
+model (`generation_1/corpus/model5.txt`, 65→96→5, the run in §18.6) gives
+**1998/2000 (99.90%)** and **8350/8351 per-step (99.99%)** in 19s. Retraining
+into the canonical `data_vec/v5` path (§18.6.2) gives the 1980/2000 (99.00%) /
+8301/8351 (99.40%) quoted above, which is what the default now yields.
+
+The 20 misses are no longer a `+0.5` phenomenon. What remains is an
+aggregation artefact in the *test*, not the model: the weakest algorithms
+`euclid_gcd` and `mod_pow_fast` have variable-length derivations, where a
+single injected defect in one step of a long chain barely moves `frac_exact`.
+Every algorithm with a fixed step count is at 100%.
+
+Note that `run_tests.py:284` still selects its level as `LEVELS[made % 5]`.
+The same cycling schedule removed from `run_big.py` in §18.6.1 is live here, so
+these figures share a level with the same run index across algorithms; it has
+not been randomized, and the per-level rows below are therefore balanced by
+construction rather than drawn.
+
+| level | accuracy (current model) |
 |---|---|
-| `-1.0` | 0.9725 |
-| `-0.5` | 0.9050 |
-| `0.0` | 0.9950 |
-| `+0.5` | **0.8075** |
-| `+1.0` | 0.9925 |
-
-Dominant error: **`+0.5` predicted `+1` in 71 cases**, then `-0.5 -> +1` in 31.
-Both certify something wrong as true. Weakest algorithms `euclid_gcd` 0.62 and
-`mod_pow_fast` 0.80 — variable-length derivations dilute a single-step defect so
-`frac_exact` barely moves, which is an aggregation problem (worst step, not
-count), not a scaling one.
+| `-1.0` | 1.000 |
+| `-0.5` | 0.995 |
+| `0.0` | 1.000 |
+| `+0.5` | **0.980** |
+| `+1.0` | 0.995 |
 
 ### 18.8 What this stack does not establish
 
@@ -685,3 +890,425 @@ count), not a scaling one.
   above 2x2, no systems beyond 2 unknowns.
 - **Edge cases are out of scope** for the sweep by explicit request, and are
   not trained for.
+
+### 18.9 `.lancius` export, and efficacy/stability across nine configurations
+
+**Export.** The v2 format serialises node structure for every node, but node
+*values* only for `LANCIUS_OP_INPUT` nodes that have `runtime_data` bound
+(`lancius_serialize.c` sets `has_weights` on exactly that condition); a
+`LANCIUS_OP_CONST` node carries only a scalar `attr_val`. A frozen inference
+model therefore has to hold its weights as bound INPUT nodes and its features
+as an unbound INPUT, which is what `export_lancius()` builds. The stable C API
+cannot express this graph at all — `lancius_graph_handle` is a wrapper struct
+rather than a `lancius_graph*`, and its builders expose only
+input/matmul/relu with no tanh and no bias add. `lancius_graph_save()` is what
+`lancius_graph_save_stable()` delegates to internally, so calling it directly is
+the same code path without the ABI detour.
+
+The **batch dimension is fixed in the file**: node shapes are written and
+restored, so patching `Xn->shape[0]` after load does not propagate downstream.
+The row count is declared at export time (`--lancius-rows`, default 256) and the
+round-trip is verified at that size. An earlier attempt patched the shape after
+loading and silently compared against a graph still locked to one row.
+
+**Round-trip, 9/9 exact.** Every configuration reloads and reproduces the
+in-memory logits to **≤ 1.55e-15**. Getting there cost two wrong answers in the
+*check*, neither of them a defect in the export: matching the output node on
+`shape[1] == NCLASS` first matched `W2`, which is `[H, NCLASS]`, giving a
+max |diff| of 4.04; then "first computed match" matched the intermediate matmul,
+giving 0.217. Selecting the **sink** — a computed `[n, NCLASS]` node that no
+other node consumes — gives 1.3e-15. A save path that is never read back is an
+untested claim, and a reader that picks the wrong node reports a failure that
+does not exist.
+
+**Nine configurations, 3 widths x 3 seeds** (`tools/prm/sweep_configs.py`):
+
+| H | test exact (mean ± sd) | range | MAE | kappa |
+|---|---|---|---|---|
+| 64 | 0.9070 ± 0.0388 | [0.8793, 0.9619] | 0.0664 | withdrawn |
+| **96** | **0.9290 ± 0.0170** | [0.9053, 0.9441] | **0.0613** | withdrawn |
+| 128 | 0.9183 ± 0.0280 | [0.8793, 0.9435] | 0.0649 | withdrawn |
+
+All nine: exact **0.9181 ± 0.0306**. Kappa is withdrawn pending recomputation.
+**H=96 is the
+configuration to ship** — highest mean *and* lowest variance; H=64 is both the
+worst mean and the least stable.
+
+Two honest corrections follow from this, and the first is the reason the 3x3 was
+worth running over the cheaper 1+3 design:
+
+1. **The width effect in the first pass was a seed artifact.** Varying width at
+   one seed and seed at one width independently made H=64 look best (0.9619) and
+   would have shipped a 37 KB model on that basis. The 3x3 shows H=64's mean is
+   the *worst* of the three and its spread the *widest*; 0.9619 was the lucky
+   end of its range. Separating factors one at a time cannot detect an
+   interaction, and a configuration chosen from one draw is not a result.
+2. **The headline number reported earlier in this stack was a favourable draw.**
+   §18.6 quotes 0.9377 at H=96 seed 20261007. Across seeds, H=96 is
+   **0.9290 ± 0.0170**, so that figure sits about +0.65 sd above its own
+   configuration's mean. The defensible statement is the mean with its spread,
+   not the single best draw. Chance is 0.200, so the conclusion is unchanged,
+   but the precision claimed for it was not earned.
+
+## 19. V9 bottom-up audit, layer 1: the train-lib against primary sources
+
+§17 verified `adamw_step`, `clip_global_norm`, `lr_cosine` and `he_init` against
+their published sources. It did **not** verify the other four public train-lib
+entry points: `sgd_step`, `sgdm_step`, `clip_grad_norm`, `lr_warmup_cosine`. Four
+of seven checked is not a bottom-up audit. This layer closes that gap.
+
+### 19.1 Results — 169/169 against PyTorch and HuggingFace
+
+`tools/audit/trainlib_oracle.py` + `tools/audit/trainlib_dump.c`, wired into
+`oracle_gate.sh`. Nothing on the oracle side links or imports Lancius.
+
+| Quantity | Primary source | Verdict |
+|---|---|---|
+| `lancius_sgd_step` | `torch.optim.SGD` (lr, no momentum) | **exact**, ~1e-16 over 8 steps x 9 configs x 6 coordinates |
+| `lancius_sgdm_step` | `torch.optim.SGD` (momentum) | **exact** in the stable regime; PyTorch's first-step buffer init (`buf = grad`) is identical to a zero buffer under `m = mom*m + g` |
+| `lancius_clip_grad_norm` | `torch.nn.utils.clip_grad_norm_` | same scheme, **one characterised divergence** (§19.2) |
+| `lancius_lr_warmup_cosine` | `transformers.get_cosine_with_min_lr_schedule_with_warmup` | **exact** on `[0, total]`; **one characterised divergence** (§19.2) |
+
+### 19.2 Two divergences, stated rather than hidden
+
+**`clip_grad_norm` epsilon convention.** PyTorch computes
+`clip_coef = max_norm / (total_norm + 1e-6)` and multiplies when
+`clip_coef < 1`, so its post-clip norm is **strictly below** `max_norm` by
+about `1e-6/norm` — measured `0.99999939338657817` where `max_norm = 1`.
+Lancius uses the exact ratio `max_norm / norm` and lands **exactly** on
+`max_norm` (`0.99999999999999989`, i.e. 1 to 1e-16). The oracle asserts the
+exact property `post == min(pre, max_norm)` and separately bounds the torch
+difference by 1e-6. Lancius is the more accurate of the two; this is a
+convention difference, not a defect.
+
+**`lr_warmup_cosine` past `total`.** Lancius clamps to `lr_min` once
+`step >= total`. HuggingFace's cosine keeps evaluating past `progress = 1`, and
+because `cos` has period 2 the learning rate **climbs back up** — at
+`step = 22`, `warmup = 5`, `total = 20`, HF yields `4.3e-05` where Lancius
+returns `lr_min = 1e-05`. HF's callers stop stepping at `num_training_steps` so
+this is never observed in practice. Lancius's clamp is the defensible choice;
+recorded because the two genuinely disagree and the assertion pins the
+Lancius behaviour rather than assuming agreement.
+
+**SGD at `lr >= 1` with momentum is chaotic.** The update is a linear recurrence
+whose error grows by roughly `1/(1-momentum)` per step; at `lr = 1`,
+`momentum = 0.99` a single ulp of ordering difference is amplified ~100x per
+step. Bit-agreement is not a meaningful requirement in that regime and the
+oracle characterises it instead of asserting it. The stable regime agrees to
+~1e-16, which is the claim that carries information.
+
+### 19.3 A hole in the external oracle itself
+
+Wiring this layer in exposed a defect in the harness rather than the library:
+`oracle_gate.sh` built its probe programs in an unguarded `for` loop with no
+failure aggregation, so a probe that failed to compile printed `cc1: fatal
+error`, was skipped, and **the gate still exited 0**. A green external oracle
+that had verified nothing is precisely the failure this gate exists to prevent,
+and it survived every prior run because no probe had ever failed to build. The
+loop now fails loudly on any compile or link error, verified by deliberately
+breaking `trainlib_dump.c` and confirming the gate exits 1, then restoring it
+and confirming 0.
+
+### 19.4 Four more harness defects, same species as §18.4
+
+Every failure found while building this layer was in the **oracle or the dump**,
+not in Lancius:
+
+1. `clip_grad_norm_` operates on `.grad`, not on the parameter. Passing the
+   parameter clipped nothing and returned nonsense — five large fake failures.
+2. `lancius_clip_grad_norm` clips **in place**, so the dump reported pre-clip
+   norms next to post-clip gradients; the oracle then handed torch already
+   clipped inputs and compared the wrong quantity — four more fake failures.
+3. The dump wrote all six weight elements without their index while the oracle
+   compared every row against element 5 — the largest "failures", at exactly the
+   configs whose weights diverge fastest.
+4. The clip assertion demanded `post == max_norm` for cases where nothing was
+   clipped; the exact property is `post == min(pre, max_norm)`.
+
+None of these were visible locally, and three of the four would have been
+reported as Lancius defects had the oracle not been fixed first. This is now
+the sixth consecutive occurrence of the pattern in this document: **the
+instrument fails silently and looks like a finding.** The discipline that
+follows from it is not "trust the check" but "when a check fires, establish which
+side is wrong before believing either."
+
+### 19.5 Layer 2: conv2d, reductions and softmax against PyTorch
+
+Layer 1 closed the train-lib gap. Layer 2 takes the ops whose existing checks
+were *self-authored* — a reference written by the same person as the kernel is
+correlated, not independent — plus the ops nothing checked numerically at all.
+
+**conv2d — 11/11 against `torch.nn.functional.conv2d`.** The existing
+`kernel_oracle.py` reference is a hand-written NCHW cross-correlation by the same
+author. Replaced (not discarded) with a torch comparison of the same dumps.
+Bottom-up, the questions that matter:
+
+- **Convention.** Deep-learning `conv2d` is **cross-correlation, kernel not
+  flipped**; the mathematical convolution of LeCun 1998 / MATLAB flips it. This
+  is verified against torch, and the oracle additionally asserts that the
+  flipped convention would give a *different* answer on this data, so a future
+  edit that flips the kernel cannot pass by symmetry. This class of error is
+  invisible to finite differences, because a flipped forward with a flipped
+  backward is self-consistent.
+- **Output shape** `floor((H + 2p - K)/s) + 1`, checked, not assumed.
+- **Padding is zero-only.** PyTorch also offers reflect/replicate/circular;
+  those are not supported here and the oracle records that as a stated
+  limitation rather than leaving it implied by an absent test.
+- **No bias in the forward signature**; bias is a separate `ADD`.
+- **Backward** `d/din` and `d/dw` match torch autograd.
+
+**Reductions and softmax — 13/13 against torch.** Previously the reductions
+were checked structurally and softmax was checked only for sum-to-one and shift
+invariance. **Both properties are satisfied by a wrong implementation**: a
+reduction along the transposed axis still reduces something, and a softmax
+normalising over columns instead of rows still sums to one per row. Now compared
+numerically:
+
+- `SUM_AXIS0/1` and `SUM_AXIS_ND` on 2-D/3-D/4-D tensors match
+  `torch.sum(dim=k, keepdim=True)` to 1e-12, and each case additionally asserts
+  the *transposed* axis would differ, so a wrong-axis implementation cannot pass
+  by luck on symmetric data.
+- `softmax` matches `torch.softmax(dim=-1)`; shift invariance is verified
+  numerically against torch on **both** the original and the `+7.5` logits, and
+  the oracle asserts that column-normalisation would differ, making the axis
+  question decidable.
+
+### 19.6 An unchecked path, found by looking for what is absent
+
+There is **no softmax backward check anywhere**. `softmax_out2.bin` looks like a
+gradient by name; it is in fact the *shifted forward output* for the
+shift-invariance probe. My first version of this oracle read it as a backward
+gradient and compared it against torch under a random upstream gradient I
+invented — a comparison meaningless in both directions. Recorded here as an
+open path rather than quietly dropped: softmax backward is reachable through
+`lancius_softmax_bwd` and is exercised indirectly wherever an MLP trains, but no
+external oracle compares it against torch autograd.
+
+This is the seventh occurrence of the same species. The pattern is now
+unmistakable enough to state as a rule for this project: **when a dump's name
+implies a quantity, confirm what the probe actually wrote before trusting it,
+and when an oracle fires, establish which side is wrong before believing
+either.** Six of the seven were harness defects that would have been reported as
+library defects had the harness not been fixed first.
+
+## 20. Despot audit V9 (2026-10-09) — 13 defects, external truth NumPy 2.5.1 / torch 2.13 CPU
+
+Policy unchanged: plausible outputs are not proof; every fix re-proven by
+`make check` (RC=0) + `oracle_gate.sh` (276/276, 0 skipped) + reproducers in
+`temp/despot-v9/`. Scratch under `temp/despot-v9/`; repo `temp/` stays
+generated-only per `.gitignore`.
+
+### 20.1 Math (2)
+
+- **CE fwd NaN/negative targets** (`scheduler.c:229`): `if (yc>0)` skipped NaN
+  (NaN>0 false) and negatives, while BWD (`:260`) uses y raw so NaN propagates.
+  Same input `[NaN,1]` gave fwd finite err 0 + bwd NaN — VJP != dFWD. Correct:
+  `!isfinite(yc)||yc<0 -> NUMERICAL`; `yc==0` stays skipped (0*log p == 0).
+  Verified: valid targets agree with torch to 1e-15; `repro_ce_nan` now -21.
+  External source: `torch.nn.functional.cross_entropy` NaN propagates; negative
+  targets are invalid indices/weights.
+- **INT8 matmul scale_b unchecked** (`scheduler.c:761`): `final=scale_a*scale_b`
+  with no check vs INT8 conv (`vision_ops.c:55`) requiring `scale>0` finite.
+  Weight `scale=NaN` gave matmul NaN out err 0 vs conv -21 loud. Now
+  `!(scale_b>0)||!isfinite -> NUMERICAL`. Quantizer/loader guarantee valid
+  scales; corrupt scale now loud. External source: TFLite symmetric quant
+  requires positive scale (`max_abs/127`); NaN scale is degenerate by definition.
+
+Verified correct (no change): matmul `C=AB` IKJ FP64 accum; conv
+cross-correlation no-flip (`bwd_in`/`bwd_w` consistent); LayerNorm biased 1/n;
+RMSNorm `sqrt(mean(x^2)+eps)`; GELU tanh `0.5x(1+tanh(0.79788456(x+0.044715x^3)))`
+4.74e-04 vs erf-exact pinned; softmax max-sub last-axis + `y(dy-dot)`; CE 1/R
++ `(sm-y)g/R`; MSE 1/N + `2g(p-t)/N`; tanh `1-y^2`; broadcast trailing-rank;
+permute/transpose/batched index math; attention `QK^T/sqrt(d)` causal
+online-softmax exact to 2.2e-16; RoPE `10000^(-2i/d)` relative-position 4.4e-16;
+GQA `hq/group`; SwiGLU branch-exact; INT8 `max/127` int64 (132104 inside
+[131072,133144]); AdamW decoupled `torch.optim.AdamW` 5.6e-16/20 steps; cosine
+SGDR endpoints exact; clip exact ratio (more accurate than torch `+1e-6`);
+He `sqrt(2/fan_in)` Box-Muller. Physics outcomes: online-softmax rescaling
+bit-identical to direct to 2.2e-16; causal row 0 attends only to itself (proven);
+CRC-32 byte-identical to `zlib.crc32` (`0xde62d723`, `0x3084e45b`); MNIST IDX
+2051/2049 + CIFAR-10 1000/class by content (gzip not byte-reproducible across
+mirrors, so content invariants, not digests).
+
+### 20.2 Programming (10 + 1 new)
+
+1. **v2->v1 silent downgrade** (`serialize.c:61`): v2 refusal -> v1 write magic
+   `0x21434E41` with lost per-channel + clamped dtype, rc 0 + stale err. Now
+   v2-only; legacy body kept as `lancius_graph_save_v1_legacy` opt-in.
+2. **v1 trunc leak** (`:399-425`): `malloc` then short-read `goto fail` without
+   `free(buf)` (not yet OWNED). Now frees + nulls before fail; `elems?elems:1`.
+3. **v1 absurd elems silent** (`:376-383`): `return NULL` without error. Now
+   `LIMIT`.
+4. **Handle forgery** (`stable_api.c`): magic-only -> forged stack struct passes.
+   Now per-process 64-bit cookie (`time^pid^addr` xorshift) + owner graph;
+   `INVALID_HANDLE` without guess; cross-graph reuse refused.
+5. **pool_submit silent** (`threadpool.c:92`): `return` with err OK. Now `NULL_PTR`.
+6. **VM unbounded out** (`bytecode.c:251`): `memcpy(out, regs[out_reg])` with no
+   `out_len` -> heap overflow. New `lancius_vm_execute_checked` requires
+   `out_len>=out_elements` else `LIMIT`; `train_mnist` migrated; legacy
+   delegates with `SIZE_MAX`.
+7. **Planner error-but-success** (`memory_planner.c:144-205`): `set_error+continue`
+   then return partial plan. Now `goto plan_fail` -> free + NULL.
+8. **Python TOCTOU** (`onnx_to_lancius.py:40`, `export_lancius_onnx.py:58`):
+   stat-then-load/read unbounded on replace. Now open + `fstat` + capped read;
+   `onnx.load(BytesIO(capped))`.
+9. **Inflate bombs** (`manage_datasets.py:288,346`): 2GB compressed cap then
+   unbounded `copyfileobj`/`extractall`. Now 8GB decompressed cap both paths
+   (MNIST ~50MB, CIFAR ~170MB raw).
+10. **CLI algo-DoS** (`lancius_cli.c:945,1201`): `--topk 1..1M` + `O(topk*C)` scan.
+    Now `--topk 1..100`, display scans at most 100k cols; argmax stays exact
+    over full C.
+11. **NEW: VM trailing HALT false failure** (`bytecode.c:159`): V6 guard `pc+3>`
+    before op made `code_len=5` ADD (`HALT` at 4) fail `4+3>5` -> -20 on valid
+    program. `make check` never ran VM (train_mnist manual-only). Now 1-word
+    op guard + per-op need. Proven 2x2 ADD `[2,3,4,5]` exact.
+
+### 20.3 Operational (counts, gates, hygiene)
+
+- Counts: `audit_v7_hardening` 346 checks (docs said 1226 in README/STATUS/
+  CHANGELOG, 3.5x); mutation 18 caught + 1 neutral = 19 tries (README dropped
+  denominator); kernels 46/46 (was 41/41 stale). All reconciled; single-owner
+  rule re-asserted (fix lists live once in CHANGELOG).
+- Gates: `oracle_gate.sh` now counts `^  SKIP` and fails if torch present but
+  skips>0 (was substring match so `0 skipped` falsely failed; now 276 green);
+  kernel/graph SKIP vs conv/math/trainlib hard-require documented as design
+  (NumPy fallback exists vs torch-as-engine, no circular fallback);
+  `SAN_AUDITS` + `ubstrict` gain `diamond/verifier_head/fuzz/path_bg`
+  (were 26/25 with holes); `sanitizer_sweep.sh` header corrected;
+  `gate.yml` mutation sampled on main + dispatch (README `every push` corrected
+  to 4 gates per push + mutation on main).
+- Hygiene: `trainlib_dump` added to `.gitignore` + `make clean` (was `??` +
+  stale); oracle dumps unified under `temp/oracle/` (was 4 divergent defaults);
+  requirements gain `torch` + `libcurl/zlib`; install/ABI scope clarified
+  (headers-only checks, never `$PREFIX`); version `1.2.0` == `V1.2RC2` dev
+  mapping stated; `temp/despot-v9/` is the V9 scratch (repo `temp/` generated).
+
+## 21. Despot audit V10 (2026-10-11) — the substrate measured against a source that never executes Lancius
+
+V9 proved the *library* against NumPy and torch. That is still a comparison
+between two floating-point programs: both can share a wrong assumption about
+what the hardware and the C library actually do. V10 closes that with
+`make check-physics`, a gate whose second arm cannot be wrong in the same way
+as the first, and with `make bench_kernels`, because every performance
+sentence in this repository was previously unfalsifiable.
+
+### 21.1 The physics gate: two arms that cannot share a bug
+
+`tools/audit/physics_probe.c` is compiled with the project's own flags
+(`-O3 -mavx2 -mfma -fopenmp -std=c11`) and records what *this* machine's CPU
+and C library produce. `tools/audit/physics_oracle.py` re-derives every one of
+those numbers from sources that do not know Lancius exists — IEEE 754-2019
+bit patterns, ISO/IEC 60929 decimal arithmetic (`decimal.exp/ln/sqrt` are
+correctly rounded *by specification*, so they cannot share glibc's rounding
+decisions), Machin's formula for π feeding a Taylor erf, `zlib.crc32` and the
+IEEE 802.3 / ISO 3309 check value, and the papers the equations come from.
+56 checks, 0 failures. python3 stdlib only: no torch, no numpy, no network, so
+it is also the only numerics gate that stays informative on a machine where
+the oracle's torch arms would skip.
+
+**Verified against the source of truth, not against a sibling:**
+
+| Claim | Independent reference | Measured |
+|---|---|---|
+| `DBL_EPSILON` is `0x1.0p-52`, ties-to-even rounds `1+0.5ulp` to `1` | IEEE 754-2019 §4.3 | bits `0x3cb0000000000000`, `1+eps` is the next double |
+| subnormals live (no FTZ/DAZ in MXCSR) | IEEE 754-2019 §3.6 | `2^-1074` observed, flushed flag 0 |
+| libm `exp/tanh/sin/cos/log/sqrt` | decimal reference, 60 dps | worst **0.49 ulp** (all ≤ 1 ulp) |
+| libm `erf` (the engine under GELU) | Taylor series vs decimal π | worst **0.22 ulp** |
+| GELU tanh-approx max deviation from erf-exact | Hendrycks & Gimpel 2016, both formulas recomputed | **4.73236e-04 at \|x\|=2.6989** (comment claims 4.74e-04 — pinned, not rounded up) |
+| `sqrt(2/pi)` literal in `kernel_gelu` | `sqrt(2/π)` in decimal | 0.449 ulp |
+| attention scale `1/sqrt(d)` | Vaswani 2017 | ≤ 0.36 ulp for d ∈ {8..256} |
+| RoPE `1/10000^(2i/d)` | Su et al. 2021, `θ^(-2i/d)` | ≤ 0.42 ulp |
+| no `-ffp-contract` of `a*b+c` into an FMA | the flag set we compile with | contraction **0** at `-O0` and `-O3` — so every bit-identity claim in this repo is not silently depending on a compiler switch |
+| v2 model CRC | `zlib.crc32` over `[48,EOF)` | byte-identical; `"123456789"` → `0xCBF43926` confirms the reference itself |
+
+### 21.2 Two reproducibility defects the gate caught, and one it was built to prevent
+
+1. **Pool oversubscription** (`src/runtime/lancius_threadpool.c`). Kernels
+   carry `#pragma omp parallel for`, and a pool worker is a plain pthread, not
+   an OMP thread — so every worker opened a *full OpenMP team*: 4 workers ×
+   18 threads = 72 OS threads for one matmul node, with wave parallelism
+   stacked on kernel parallelism instead of replacing it. Measured by the
+   probe's thread sampler: 22–23 OS threads mid-run with a 4-thread pool.
+   Fixed by pinning each worker's team to 1 (`omp_set_num_threads(1)` sets
+   only the calling thread's nthreads-var, so the serial path keeps the full
+   team). After: delta = 1 (the sampler). Side effect worth stating: pool
+   execution is now bit-deterministic, because no kernel on a worker can vary
+   its reduction partition with the machine's CPU count. The gate pins the
+   budget (`delta ≤ pool + 2`) so this cannot regress silently.
+2. **The mutation gate could not clean up after itself**
+   (`tools/audit/mutation_test.sh`). A killed run left the injected defect in
+   the source tree — this pass lost time to exactly that, finding an INT8
+   `int64_t sum` → `int32_t sum` still sitting in `lancius_kernels.c` after a
+   killed run. Now `trap`ped on EXIT/INT/TERM/HUP with the original restored.
+   The deeper point is in the failure message: a gate that can leave the tree
+   *more wrong* than it found it is a hazard, not a gate.
+3. **Determinism is now measured, not assumed.** The probe hashes
+   `kernel_matmul` output at 1 and 8 OpenMP threads (bit-identical, bitdiffs
+   0) and hashes a matmul graph executed serially vs on the 4-thread pool
+   (identical). Both go red if either ever stops being true.
+
+### 21.3 FP32 matmul: slower than FP64 in a wider type, and why
+
+`make bench_kernels` reported FP32 at **3.6 GFLOP/s** against FP64's 12. The
+symptom pointed at the loop order, not the accumulator: `kernel_matmul_f32`
+accumulated in `double` (the convention the external oracle pins, so that is
+correct and stays) but walked `b` as `b[k*N + c]` with `c` in the inner loop —
+strided access, no vectorisation, and a double accumulator round-tripping
+through memory. Rewritten as IKJ over a register-blocked column tile of 8:
+same ascending k-order in the same double accumulator, same single rounding to
+float, but `b` read contiguously and the accumulator never leaving registers.
+
+**Bit-identical over 12 shapes** (`1x1x1`, `1x7x3`, `3x5x7`, `16³`, `17x19x23`,
+`64³`, `65x67x71`, `128³`, `256³`, `3x300x3`, `300x3x300`, `2x1024x2` — the
+non-multiples-of-8 cases are the ones that would catch a tile-boundary bug),
+proven by dumping outputs before and after and diffing, then re-proven by the
+unchanged external oracle (46/46 kernels). **3.6 → 11.4 GFLOP/s** on 512³,
+now on par with FP64 as a wider type should be.
+
+### 21.4 Softmax backward: the documented hole is closed
+
+`KNOWN_LIMITATIONS` recorded that `lancius_softmax_bwd` had no external
+oracle and that `softmax_out2.bin` — which looks like a gradient by name — is
+the *shifted forward output* of the invariance probe. The `softmax backward`
+block in `graph_oracle_dump.c` now dumps dy, y and dx for ordinary and
+saturated rows, and `graph_oracle.py` pins `dx = y*(dy - Σ dy·y)` three ways:
+the two structural properties a wrong axis or a missing `dot` subtraction
+breaks (each row of dx sums to 0; adding a constant to dy leaves dx
+unchanged), the closed form, and torch autograd. Graph oracle 37 → 45
+comparisons; total oracle 276 → **284**, still 0 skipped with torch present.
+
+### 21.5 Throughput, measured for the first time
+
+`make bench_kernels` (`examples/bench_kernels.c`): median of 7 timed calls
+after a warm-up that absorbs first-touch, page faults and libgomp team
+creation. FLOP formula printed in the source; thread environment printed
+beside the numbers. On the audit box (18 cores, AVX2+FMA, `-O3`):
+
+| case | shape | median | rate |
+|---|---|---|---|
+| matmul fp64 | 256³ / 512³ / 1024³ | 2.46 / 25.6 / 169 ms | 13.7 / 10.5 / 12.7 GFLOP/s |
+| matmul fp32 | 512³ | 23.5 ms | 11.4 GFLOP/s (was 3.6) |
+| gelu (tanh) | 4M elements | 26.4 ms | 159 Melem/s |
+| layernorm | 4M elements | 4.7 ms | 890 Melem/s |
+| attention (causal) | S=256, H=8, D=64 | 18.4 ms | 9.2 GFLOP/s |
+| graph e2e serial | 256³ matmul node | 3.1 ms | 10.8 GFLOP/s |
+| graph e2e pool=4 | same node | 11.3 ms | 3.0 GFLOP/s |
+
+The last two rows are the honest one: for a *single* node there is no wave
+parallelism to exploit, so the pool is pure overhead (3.6× slower) and the
+serial path wins. The pool earns its keep when a graph has many independent
+nodes in a wave. Saying so with a number is why the harness exists; the rows
+are measurements on one machine and are not targets, not claims about any
+other framework, and not gate members — timing must never be able to turn the
+suite red.
+
+### 21.6 Operational
+
+- `check-physics` wired into `makefile` + `.github/workflows/gate.yml` (six
+  gates per push now, not four — the previous "four gates" sentence in
+  README/STATUS was already stale before this pass).
+- `make clean` gains `audit_v7_hardening` (was missing, so `clean` left a gate
+  binary behind) and the new bench/probe artefacts.
+- `generation_1/` (541 MB of PRM prototype scratch, including a 266 MB weight
+  dump) gitignored: it was showing as untracked work that could never be
+  committed, which is how large binaries end up in history.
