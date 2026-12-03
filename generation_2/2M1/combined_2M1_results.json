@@ -1,0 +1,29 @@
+{
+  "model": "2M1 Combined (Qwen2.5-3B + Lancius I7 verifiers)",
+  "teacher": "Qwen2.5-3B (3B params, CPU)",
+  "verifiers": "64x cloned Lancius I7 ALU models (8 families x 8 clones)",
+  "architecture": "verify-then-revise loop with ensemble median",
+  "total_tested": 7,
+  "passed": 5,
+  "accuracy": "71.4%",
+  "results": [
+    {
+      "problem": "What is 100 choose 2?",
+      "family": "combinatorics",
+      "verdict": 0.999999,
+      "passed": true,
+      "iters": 1,
+      "time": 35.354716062545776,
+      "answer": "To solve the problem of finding 100 choose 2, we can use the formula for combinations, which is given by:\n\nC(n, k) = n! / (k!(n-k)!)\n\nIn this case, n = 100 and k = 2. So, we have:\n\nC(100, 2) = 100! / "
+    },
+    {
+      "problem": "Simplify: 3(x + 2) - 2x",
+      "family": "algebra",
+      "verdict": 0.999999,
+      "passed": true,
+      "iters": 1,
+      "time": 32.216930627822876,
+      "answer": "To simplify the expression 3(x + 2) - 2x, follow these steps:\n\n1. Distribute the 3 to both terms inside the parentheses: 3 * x + 3 * 2 = 3x + 6.\n2. Now, rewrite the expression with the distributed ter"
+    }
+  ]
+}
