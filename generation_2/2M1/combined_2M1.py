@@ -35,7 +35,6 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 TEACHER_DIR = os.path.join(HERE, "teacher")
 MODELS_DIR = os.path.join(HERE, "models")
 LANCIUS_CLI = os.path.join(REPO, "build", "bin", "lancius")
-MUSD_PATH = os.path.join(REPO, "generation_1", "I7", "corpus", "mu_sd.txt")
 RESULTS_PATH = os.path.join(HERE, "combined_2M1_results.json")
 
 FAMILIES = [
@@ -44,7 +43,6 @@ FAMILIES = [
 ]
 FAM_ID = {f: i for i, f in enumerate(FAMILIES)}
 
-SEMANTIC_COORDS = (50, 53, 55, 57, 58, 59, 60, 61)
 FEAT_DIM = 65
 BATCH_SIZE = 128
 LEVELS = np.array([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=np.float64)
@@ -70,85 +68,47 @@ DOMAIN_TO_FAMILY = {
     "probability": "probability",
 }
 
-
-# ---------------------------------------------------------------------------
-# I7 mu/sd normalization
-# ---------------------------------------------------------------------------
-
-def load_musd(path: str = MUSD_PATH) -> tuple[np.ndarray, np.ndarray]:
-    mu, sd = [], []
-    with open(path) as fh:
-        for line in fh:
-            line = line.strip()
-            if line.startswith("MU "):
-                mu.append(float(line[3:]))
-            elif line.startswith("SD "):
-                sd.append(float(line[3:]))
-    mu = np.asarray(mu[:FEAT_DIM], dtype=np.float64)
-    sd = np.asarray(sd[:FEAT_DIM], dtype=np.float64)
-    sd[~(sd > 1e-12)] = 1.0
-    return mu, sd
-
-
-MU, SD = load_musd()
-
-
-def normalize(vec: np.ndarray) -> np.ndarray:
-    return np.clip((vec - MU) / SD, -8.0, 8.0)
+# Import the real feature extractor (check() + row_features_i6)
+sys.path.insert(0, HERE)
+from feature_extractor import extract_features, save_vector  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Feature encoding: text problem + candidate -> 65-dim Lancius vector
+# Prompt templates (Qwen outputs structured derivations with parseable "=" values)
 # ---------------------------------------------------------------------------
 
-def encode_answer_features(
-    problem: str,
-    candidate: str,
-    family: str,
-) -> np.ndarray:
-    """
-    Encode a (problem, candidate) pair into the 65-dim I7 sparse feature vector.
+def initial_prompt(problem: str) -> str:
+    return (
+        f"Solve this math problem step by step: {problem}\n\n"
+        "Output format — use EXACTLY this structure, one step per line:\n"
+        "  Step 1: <name>: <expression> = <value>\n"
+        "  Step 2: <name>: <expression> = <value>\n"
+        "  ...\n"
+        "  Final: <answer> = <value>\n\n"
+        "Example for 2x + 3 = 7:\n"
+        "  Step 1: isolate: c - b = 4\n"
+        "  Step 2: divide: (c - b)/a = 2\n"
+        "  Final: x = 2\n\n"
+        "Use exact integers or fractions. Each line must contain exactly one '='\n"
+        "with the step result on the right-hand side. No extra text."
+    )
 
-    Heuristic feature extraction (phase 1):
-      - coord 50 structural_validity: does the candidate contain a number / expression?
-      - coord 53 final_step_validity: does the candidate end with a clear answer?
-      - coord 55 undecidability: does the candidate express uncertainty?
-      - coord 57 any_wrong_step: does the candidate mention "wrong", "error", "mistake"?
-      - coord 59 overall_row: 1.0 (we are evaluating an overall row)
-      - coord 60 final_step_row: 1.0 if candidate looks like a final answer
-      - coord 61 local_step_validity: does the candidate show step-by-step work?
-      - coord 58 family_id: routed family
-    All other coords are 0.
-    """
-    vec = np.zeros(FEAT_DIM, dtype=np.float64)
-    text = (problem + " " + candidate).lower()
-    cand = candidate.lower()
 
-    # 50 structural validity: contains digits or math symbols
-    vec[50] = 1.0 if re.search(r"\d|x|y|z|\+|-|\*|/|=|\^", cand) else 0.0
-
-    # 53 final step validity: candidate ends with a number or "answer"/"is"
-    vec[53] = 1.0 if re.search(r"(answer|is|=\s*\d|\d\s*$)", cand) else 0.0
-
-    # 55 undecidability: expresses uncertainty
-    vec[55] = 1.0 if re.search(r"(uncertain|not sure|cannot|unclear|maybe|possibly)", cand) else 0.0
-
-    # 57 any wrong step: mentions error/mistake/wrong
-    vec[57] = 1.0 if re.search(r"(wrong|error|mistake|incorrect|false)", cand) else 0.0
-
-    # 59 overall row
-    vec[59] = 1.0
-
-    # 60 final-step row: looks like a final answer
-    vec[60] = 1.0 if re.search(r"(final|answer|result|therefore|so,? )", cand) else 0.0
-
-    # 61 local step validity: shows step-by-step work
-    vec[61] = 1.0 if re.search(r"(step|first|then|next|finally|1\.|2\.)", cand) else 0.0
-
-    # 58 family ID
-    vec[58] = float(FAM_ID.get(family, 0))
-
-    return normalize(vec)
+def revision_prompt(problem: str, candidate: str, verdict: float,
+                    family: str) -> str:
+    return (
+        "You are a careful mathematical reasoner. A Lancius verifier "
+        f"({family} family) scored your candidate answer.\n\n"
+        f"Problem: {problem}\n\n"
+        f"Your candidate answer:\n{candidate}\n\n"
+        f"Verifier verdict: {verdict:+.3f}  "
+        "(+1 = fully valid, 0 = uncertain, -1 = invalid, -2 = fault)\n\n"
+        "If the verdict is below +0.8, revise your answer step by step and "
+        "output only the corrected derivation with step values:\n"
+        "  Step N: <name>: <expression> = <value>\n"
+        "  Final: <answer> = <value>\n"
+        "If the verdict is >= +0.8, confirm the answer is sound.\n\nCorrected derivation:"
+    )
 
 
 def save_vector(vec: np.ndarray, path: str) -> None:
@@ -345,12 +305,44 @@ class Combined2M1:
         self.dry_run = dry_run
         self.teacher = None if dry_run else QwenTeacher()
 
+    def _score(self, problem: str, candidate: str, family: str,
+               algo_name: Optional[str], params: Optional[dict],
+               iter_num: int) -> TraceEntry:
+        """Score a single candidate: extract features → run ensemble → record."""
+        vec = extract_features(problem, candidate, family,
+                               algo_name=algo_name, params=params,
+                               step_idx=-1)
+        vec_path = os.path.join(HERE, ".2m1_combined_vec.bin")
+        save_vector(vec, vec_path)
+
+        median_verdict, per_clone = ensemble(family, vec_path)
+
+        return TraceEntry(
+            iter=iter_num, family=family, candidate=candidate,
+            median_verdict=median_verdict,
+            per_clone=[[v.family, v.clone, v.value] for v in per_clone],
+        )
+
     def verify(self, problem: str, family: Optional[str] = None,
-               max_iters: int = MAX_ITERS) -> CombinedResult:
+               max_iters: int = MAX_ITERS,
+               algo_name: Optional[str] = None,
+               params: Optional[dict] = None) -> CombinedResult:
         if family is None:
             family = route_family(problem)
         t0 = time.time()
         trace = []
+
+        # Match problem → algorithm for real feature extraction
+        if algo_name is None:
+            sys.path.insert(0, HERE)
+            from feature_extractor import match_algorithm, KNOWN_PROBLEMS  # noqa: E402
+            algo_name = match_algorithm(problem)
+            if algo_name and algo_name in [k for k, _ in KNOWN_PROBLEMS.values()]:
+                # Find params for this problem
+                for pname, (aname, pparams) in KNOWN_PROBLEMS.items():
+                    if aname == algo_name and pname in problem:
+                        params = pparams
+                        break
 
         # Initial candidate from Qwen
         if self.teacher is not None:
@@ -360,32 +352,29 @@ class Combined2M1:
         initial_candidate = candidate
 
         for it in range(max_iters):
-            vec = encode_answer_features(problem, candidate, family)
-            vec_path = os.path.join(HERE, ".2m1_combined_vec.bin")
-            save_vector(vec, vec_path)
+            trace.append(self._score(problem, candidate, family,
+                                     algo_name, params, it))
 
-            median_verdict, per_clone = ensemble(family, vec_path)
-
-            trace.append(TraceEntry(
-                iter=it, family=family, candidate=candidate,
-                median_verdict=median_verdict,
-                per_clone=[[v.family, v.clone, v.value] for v in per_clone],
-            ))
-
-            if median_verdict >= SOUND:
+            if trace[-1].median_verdict >= SOUND:
                 break
 
             # Feed verdict back to Qwen for revision
             if self.teacher is not None:
                 candidate = self.teacher.generate(
-                    revision_prompt(problem, candidate, median_verdict, family),
+                    revision_prompt(problem, candidate, trace[-1].median_verdict,
+                                    family),
                     max_new_tokens=150,
                 )
             else:
                 candidate = (
-                    f"[DRY-RUN] Iteration {it+1}: verdict {median_verdict:+.3f} "
-                    f"from {family}. Revise."
+                    f"[DRY-RUN] Iteration {it+1}: verdict "
+                    f"{trace[-1].median_verdict:+.3f} from {family}. Revise."
                 )
+
+        # Score Qwen's FINAL output after the loop (the bug fix)
+        final_trace = self._score(problem, candidate, family,
+                                  algo_name, params, len(trace))
+        trace.append(final_trace)
 
         dt = time.time() - t0
         passed = trace[-1].median_verdict >= SOUND if trace else False
