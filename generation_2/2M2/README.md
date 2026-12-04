@@ -36,7 +36,7 @@ bridge, because Qwen itself is loaded through `transformers`.
 
 ### Why Qwen is a planner, not a per-instruction decoder
 
-A 3B model on CPU needs ~13 s per invocation (mostly weight loading), while
+A 3B model on CPU needs ~5 s of compute per plan even when resident, while
 the C CPU executes an instruction in microseconds. Calling Qwen before every
 instruction would make the CPU thousands of times slower than the ALUs.
 Instead the CU works like a microprogrammed control store:
@@ -45,6 +45,10 @@ Instead the CU works like a microprogrammed control store:
 2. It chooses up to three ALU families, best first, and emits an ISA program.
 3. The C FDE loop executes that program at full speed, including conditional
    fallback to the next family when the verdict is not positive.
+
+The planner runs one-shot by default. For repeated problems, start
+`qwen_cu.py --serve` once and pass `--qwen-socket`: the model stays resident,
+so each additional plan costs ~5 s instead of ~10 s.
 
 The experimental `--qwen-decide` flag keeps the old per-instruction popen path
 for comparison, but the default Qwen mode is the planner.
@@ -119,6 +123,13 @@ generation_2/2M2/bin/cpu --load-qwen \
     --problem "Solve for x: 2x + 3 = 7" --candidate "x = 2" \
     --feature-file /path/to/vector.bin
 
+# Resident planner: load Qwen once, serve many plans over a Unix socket
+python3 generation_2/2M2/scripts/qwen_cu.py --serve \
+    --socket /tmp/2m2_qwen.sock &
+generation_2/2M2/bin/cpu --load-qwen \
+    --problem "Solve for x: 2x + 3 = 7" --candidate "x = 2" \
+    --qwen-socket /tmp/2m2_qwen.sock --feature-file /path/to/vector.bin
+
 # Ensemble: all 8 clones per family (median verdict; 8 model loads on first use)
 generation_2/2M2/bin/cpu --load-qwen --ensemble \
     --problem "Solve for x: 2x + 3 = 7" --feature-file /path/to/vector.bin
@@ -176,8 +187,10 @@ Measured on the current machine:
 | One ALU `VERIFY` via `lancius run` subprocess (`--alu-cli`) | ~350 ms |
 | `VERIFYALL` (8 clones, warm) | ~48 ms |
 | `VERIFYALL` end-to-end (includes 8 model loads) | ~1.6 s |
-| Qwen planner (3B, CPU, one JSON decision) | ~13 s |
-| End-to-end Qwen plan + algebra verify | ~13.4 s |
+| Qwen planner, one-shot (float32, includes load) | ~10 s |
+| Qwen planner, resident server (per plan) | ~5.3 s |
+| End-to-end Qwen plan + algebra verify (resident) | ~5.5 s |
+| End-to-end Qwen plan + 8-clone ensemble (resident) | ~7 s |
 
 The default path loads each verifier once through `liblancius.a` and executes
 it in-process. Because all 128 rows of a verifier's feature batch are
@@ -186,6 +199,11 @@ single row before scheduling (`--full-batch` disables this). That cuts warm
 ALU inference ~26× versus the native batch and ~59× versus subprocess
 execution. Model load, not inference, now dominates the first call;
 `--alu-cli` keeps the old `lancius run` path as a fallback.
+
+The planner defaults to float32 because the teacher checkpoint is bf16 and
+this CPU has no native BF16 kernels; `--dtype auto` keeps the smaller bf16
+weights but is ~2× slower in generation. A resident server holds ~12 GB of
+model memory, so use `--dtype auto` on memory-constrained machines.
 
 ## Tests
 
@@ -199,6 +217,7 @@ execution. Model load, not inference, now dominates the first call;
 - single-row vs full-batch verdict equivalence
 - `--alu-cli` subprocess fallback
 - Qwen planner output (dry-run, no model load)
+- resident planner Unix-socket protocol (dry-run server)
 - planner `--ensemble` mode
 
 ```bash
@@ -232,7 +251,7 @@ generation_2/2M2/
 │   ├── multi_family_chain.asm
 │   └── ensemble.asm
 ├── scripts/
-│   └── qwen_cu.py         # Qwen CU planner (emits 2M2 assembly)
+│   └── qwen_cu.py         # Qwen CU planner (one-shot + resident server)
 ├── tests/
 │   └── run_tests.sh
 ├── Makefile
@@ -243,8 +262,9 @@ generation_2/2M2/
 
 - `generation_2/2M1/models/` with the 64 cloned I7 models (gitignored)
 - `generation_2/2M1/teacher/` with Qwen2.5-3B weights (gitignored, only for `--load-qwen`)
-- Lancius built at `build/bin/lancius`
+- Lancius built at `build/bin/lancius` (only needed with `--alu-cli`)
 - gcc, Python 3 + transformers/torch for the Qwen planner
+- ~12 GB free RAM if the planner runs in the default float32 dtype
 
 ## Relation to 2M1 and 2M3
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-2M2 Qwen Control Unit — one-shot planner.
+2M2 Qwen Control Unit — planner and resident planner server.
 
 Qwen2.5-3B acts as the CPU's Control Unit: given a math problem (and an
 optional candidate answer), it chooses which Lancius ALU families to try,
@@ -11,7 +11,10 @@ micro-coded fetch/decode/execute loop drives the 64 Lancius ALUs. This keeps
 Qwen out of the per-instruction path, where a 3B CPU model would be far too
 slow, while still letting Qwen make the control decisions.
 
-Output (stdout): assembly text, one instruction per line.
+`--serve` keeps the model resident and answers newline-delimited JSON
+requests over a Unix socket, so repeated runs skip the model load.
+
+Output (stdout): assembly text, one instruction per line (one-shot mode).
 Diagnostics go to stderr so the C side can capture only the program.
 """
 
@@ -21,7 +24,9 @@ import argparse
 import json
 import os
 import re
+import socket
 import sys
+import time
 from typing import Optional
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -96,48 +101,21 @@ def parse_families(text: str) -> list[str]:
     return [fam for _, fam in found][:3]
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="2M2 Qwen CU planner")
-    ap.add_argument("--problem", required=True, help="math problem text")
-    ap.add_argument("--candidate", default=None, help="candidate answer text")
-    ap.add_argument("--family", default=None, help="hint: preferred family")
-    ap.add_argument("--teacher-dir", default=TEACHER_DIR, help="Qwen weights directory")
-    ap.add_argument("--max-new-tokens", type=int, default=64)
-    ap.add_argument("--ensemble", action="store_true",
-                    help="use all 8 clones per family (VERIFYALL)")
-    ap.add_argument("--dry-run", action="store_true",
-                    help="skip Qwen; emit a heuristic plan (for testing)")
-    args = ap.parse_args()
-
-    if args.dry_run:
-        fams = [args.family] if args.family in FAMILIES else []
+def generate_plan(model, tokenizer, problem: str, candidate: Optional[str],
+                  family: Optional[str], ensemble: bool, max_new_tokens: int,
+                  dry_run: bool = False) -> str:
+    """Return a 2M2 assembly plan for one problem."""
+    if dry_run:
+        fams = [family] if family in FAMILIES else []
         if not fams:
             fams = ["algebra", "calculus", "number_theory"]
-        print(build_plan(fams, ensemble=args.ensemble))
-        return 0
+        return build_plan(fams, ensemble=ensemble)
 
-    try:
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-    except ImportError as exc:
-        print(f"ERROR: transformers not available: {exc}", file=sys.stderr)
-        return 2
-
-    if not os.path.isdir(args.teacher_dir):
-        print(f"ERROR: teacher directory not found: {args.teacher_dir}", file=sys.stderr)
-        return 2
-
-    print(f"Loading Qwen CU from {args.teacher_dir} ...", file=sys.stderr)
-    tokenizer = AutoTokenizer.from_pretrained(args.teacher_dir, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.teacher_dir, torch_dtype="auto", trust_remote_code=True,
-    )
-    model.eval()
-
-    user_parts = [f"Problem: {args.problem}"]
-    if args.candidate:
-        user_parts.append(f"Candidate answer: {args.candidate}")
-    if args.family in FAMILIES:
-        user_parts.append(f"The problem is probably {args.family}.")
+    user_parts = [f"Problem: {problem}"]
+    if candidate:
+        user_parts.append(f"Candidate answer: {candidate}")
+    if family in FAMILIES:
+        user_parts.append(f"The problem is probably {family}.")
     user_msg = "\n".join(user_parts)
 
     messages = [
@@ -148,25 +126,151 @@ def main() -> int:
         messages, tokenize=False, add_generation_prompt=True,
     )
     inputs = tokenizer([prompt], return_tensors="pt")
-    out = model.generate(
-        **inputs,
-        max_new_tokens=args.max_new_tokens,
-        do_sample=False,
-        pad_token_id=tokenizer.eos_token_id,
-    )
+    import torch  # local: dry-run must work without torch installed
+    t0 = time.time()
+    with torch.inference_mode():
+        out = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=tokenizer.eos_token_id,
+        )
+    gen_s = time.time() - t0
     generated = tokenizer.decode(
         out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True,
     )
-    print(f"Qwen raw: {generated.strip()!r}", file=sys.stderr)
+    print(f"Qwen raw ({gen_s:.2f}s): {generated.strip()!r}", file=sys.stderr)
 
     fams = parse_families(generated)
     if not fams:
-        fams = [args.family] if args.family in FAMILIES else ["algebra"]
+        fams = [family] if family in FAMILIES else ["algebra"]
         print(f"Falling back to families={fams}", file=sys.stderr)
 
-    print(build_plan(fams, ensemble=args.ensemble))
+    return build_plan(fams, ensemble=ensemble)
+
+
+def serve(sock_path: str, model, tokenizer, max_new_tokens: int,
+          dry_run: bool) -> int:
+    """Serve plans over a Unix socket, keeping the model resident."""
+    if os.path.exists(sock_path):
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.connect(sock_path)
+        except OSError:
+            try:
+                os.unlink(sock_path)  # stale socket
+            except OSError:
+                pass
+        else:
+            print(f"ERROR: planner already listening on {sock_path}",
+                  file=sys.stderr)
+            return 1
+        finally:
+            probe.close()
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(sock_path)
+        os.chmod(sock_path, 0o600)
+        srv.listen(4)
+        print(f"Qwen CU server listening on {sock_path}", file=sys.stderr,
+              flush=True)
+
+        while True:
+            conn, _ = srv.accept()
+            with conn:
+                reader = conn.makefile("r", encoding="utf-8")
+                line = reader.readline()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                    problem = str(req.get("problem", ""))
+                    if not problem:
+                        raise ValueError("missing problem")
+                    candidate = req.get("candidate") or None
+                    family = req.get("family") or None
+                    ensemble = bool(req.get("ensemble", False))
+                    plan = generate_plan(
+                        model, tokenizer, problem, candidate, family,
+                        ensemble, max_new_tokens, dry_run,
+                    )
+                    lines = plan.splitlines()
+                    payload = f"OK {len(lines)}\n" + "".join(
+                        f"{plan_line}\n" for plan_line in lines
+                    )
+                    conn.sendall(payload.encode("utf-8"))
+                except Exception as exc:  # keep serving after a bad request
+                    conn.sendall(f"ERR {exc}\n".encode("utf-8"))
+                    print(f"request failed: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.close()
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="2M2 Qwen CU planner")
+    ap.add_argument("--problem", default=None, help="math problem text")
+    ap.add_argument("--candidate", default=None, help="candidate answer text")
+    ap.add_argument("--family", default=None, help="hint: preferred family")
+    ap.add_argument("--teacher-dir", default=TEACHER_DIR, help="Qwen weights directory")
+    ap.add_argument("--max-new-tokens", type=int, default=64)
+    ap.add_argument("--dtype", default="float32",
+                    choices=["auto", "float32", "bfloat16", "float16"],
+                    help="model dtype (float32 is faster on CPUs without BF16)")
+    ap.add_argument("--ensemble", action="store_true",
+                    help="use all 8 clones per family (VERIFYALL)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="skip Qwen; emit a heuristic plan (for testing)")
+    ap.add_argument("--serve", action="store_true",
+                    help="keep the model resident and serve plans on --socket")
+    ap.add_argument("--socket", default="/tmp/2m2_qwen.sock",
+                    help="Unix socket path for --serve")
+    args = ap.parse_args()
+
+    if not args.serve and not args.problem:
+        ap.error("--problem is required unless --serve is used")
+
+    model = tokenizer = None
+    if not args.dry_run:
+        try:
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+        except ImportError as exc:
+            print(f"ERROR: transformers not available: {exc}", file=sys.stderr)
+            return 2
+
+        if not os.path.isdir(args.teacher_dir):
+            print(f"ERROR: teacher directory not found: {args.teacher_dir}",
+                  file=sys.stderr)
+            return 2
+
+        print(f"Loading Qwen CU from {args.teacher_dir} ...", file=sys.stderr,
+              flush=True)
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.teacher_dir, trust_remote_code=True,
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            args.teacher_dir, dtype=args.dtype, trust_remote_code=True,
+        )
+        model.eval()
+
+    if args.serve:
+        return serve(args.socket, model, tokenizer, args.max_new_tokens,
+                     args.dry_run)
+
+    plan = generate_plan(model, tokenizer, args.problem, args.candidate,
+                         args.family, args.ensemble, args.max_new_tokens,
+                         args.dry_run)
+    print(plan)
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

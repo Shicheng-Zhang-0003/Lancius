@@ -8,6 +8,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #define MODELS_DIR      "generation_2/2M1/models"
 #define LANCIUS_CLI     "build/bin/lancius"
@@ -245,6 +248,151 @@ static int capture_plan_lines(const char *cmd, char lines[][256], int *count) {
     return 0;
 }
 
+/* ---- Persistent Qwen planner client (Unix socket) ---- */
+
+/* Escape a string for embedding in a JSON string literal. */
+static int json_escape(const char *in, char *out, size_t out_size) {
+    size_t o = 0;
+    for (const char *p = in; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        char esc[8];
+        const char *rep = NULL;
+        switch (c) {
+            case '"':  rep = "\\\""; break;
+            case '\\': rep = "\\\\"; break;
+            case '\n': rep = "\\n"; break;
+            case '\r': rep = "\\r"; break;
+            case '\t': rep = "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                    rep = esc;
+                }
+                break;
+        }
+        size_t len = rep ? strlen(rep) : 1;
+        if (o + len + 1 > out_size) return -1;
+        if (rep) memcpy(out + o, rep, len);
+        else out[o] = (char)c;
+        o += len;
+    }
+    out[o] = '\0';
+    return 0;
+}
+
+static int write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+/* Ask a resident qwen_cu.py --serve process for a plan. The protocol is one
+ * JSON request line followed by "OK <n>" and n assembly lines. */
+static int qwen_socket_plan(const char *socket_path, const char *problem,
+                            const char *candidate, const char *family,
+                            int ensemble, char lines[][256], int *count) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(socket_path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "ERROR: socket path too long: %s\n", socket_path);
+        return -1;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("ERROR: socket");
+        return -1;
+    }
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "ERROR: cannot connect to Qwen planner at %s: %s\n",
+                socket_path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+
+    char eproblem[16384], ecandidate[8192], efamily[128];
+    if (json_escape(problem, eproblem, sizeof(eproblem)) != 0 ||
+        json_escape(candidate ? candidate : "", ecandidate,
+                    sizeof(ecandidate)) != 0 ||
+        json_escape(family ? family : "", efamily, sizeof(efamily)) != 0) {
+        fprintf(stderr, "ERROR: planner request too large\n");
+        close(fd);
+        return -1;
+    }
+
+    char request[32768];
+    int req_len = snprintf(
+        request, sizeof(request),
+        "{\"problem\":\"%s\",\"candidate\":\"%s\",\"family\":\"%s\","
+        "\"ensemble\":%s}\n",
+        eproblem, ecandidate, efamily, ensemble ? "true" : "false");
+    if (req_len < 0 || (size_t)req_len >= sizeof(request)) {
+        fprintf(stderr, "ERROR: planner request too large\n");
+        close(fd);
+        return -1;
+    }
+    if (write_all(fd, request, (size_t)req_len) != 0) {
+        fprintf(stderr, "ERROR: failed to send request to Qwen planner\n");
+        close(fd);
+        return -1;
+    }
+
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        perror("ERROR: fdopen");
+        close(fd);
+        return -1;
+    }
+
+    char header[256];
+    if (!fgets(header, sizeof(header), fp)) {
+        fprintf(stderr, "ERROR: Qwen planner closed the connection\n");
+        fclose(fp);
+        return -1;
+    }
+    int n = 0;
+    if (sscanf(header, "OK %d", &n) != 1) {
+        header[strcspn(header, "\n")] = '\0';
+        fprintf(stderr, "ERROR: Qwen planner: %s\n", header);
+        fclose(fp);
+        return -1;
+    }
+    if (n < 0 || n > MAX_PROGRAM_LINES) {
+        fprintf(stderr, "ERROR: Qwen planner returned %d lines (max %d)\n",
+                n, MAX_PROGRAM_LINES);
+        fclose(fp);
+        return -1;
+    }
+
+    int got = 0;
+    char line[256];
+    while (got < n && fgets(line, sizeof(line), fp)) {
+        line[strcspn(line, "\n")] = '\0';
+        snprintf(lines[got], 256, "%s", line);
+        got++;
+    }
+    fclose(fp);
+
+    if (got != n) {
+        fprintf(stderr, "ERROR: Qwen planner sent %d of %d plan lines\n",
+                got, n);
+        return -1;
+    }
+
+    *count = n;
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     const char *models_dir = MODELS_DIR;
     const char *lancius_cli = LANCIUS_CLI;
@@ -259,6 +407,7 @@ int main(int argc, char *argv[]) {
     const char *problem = NULL;
     const char *candidate = NULL;
     const char *plan_file = NULL;
+    const char *qwen_socket = NULL;  /* resident planner socket */
     int qwen_decide = 0;   /* experimental: ask Qwen per instruction */
     int ensemble = 0;      /* ask the planner for 8-clone VERIFYALL */
     int alu_cli = 0;       /* force `lancius run` subprocess ALU path */
@@ -274,6 +423,7 @@ int main(int argc, char *argv[]) {
         else if (strcmp(argv[i], "--problem") == 0 && i + 1 < argc) problem = argv[++i];
         else if (strcmp(argv[i], "--candidate") == 0 && i + 1 < argc) candidate = argv[++i];
         else if (strcmp(argv[i], "--plan-file") == 0 && i + 1 < argc) plan_file = argv[++i];
+        else if (strcmp(argv[i], "--qwen-socket") == 0 && i + 1 < argc) qwen_socket = argv[++i];
         else if (strcmp(argv[i], "--ensemble") == 0) ensemble = 1;
         else if (strcmp(argv[i], "--alu-cli") == 0) alu_cli = 1;
         else if (strcmp(argv[i], "--full-batch") == 0) full_batch = 1;
@@ -291,6 +441,7 @@ int main(int argc, char *argv[]) {
             printf("  --problem TEXT     Math problem for the Qwen CU planner\n");
             printf("  --candidate TEXT   Candidate answer for the Qwen CU planner\n");
             printf("  --plan-file FILE   Reuse a previously generated Qwen plan\n");
+            printf("  --qwen-socket PATH Ask a resident qwen_cu.py --serve planner\n");
             printf("  --qwen-cmd CMD     Qwen planner command (default: python3 %s)\n", QWEN_CU_DEFAULT);
             printf("  --qwen-decide      Experimental: ask Qwen before every instruction\n");
             printf("  --ensemble         Ask the Qwen planner for 8-clone VERIFYALL\n");
@@ -360,33 +511,43 @@ int main(int argc, char *argv[]) {
             }
             loaded = 1;
         } else if (problem) {
-            char qproblem[4096], qcandidate[4096];
-            shell_quote(problem, qproblem, sizeof(qproblem));
-            snprintf(qcandidate, sizeof(qcandidate), "%s", "");
-            if (candidate) shell_quote(candidate, qcandidate, sizeof(qcandidate));
-
-            char cmd[16384];
-            int off = snprintf(cmd, sizeof(cmd), "%s --problem %s",
-                               qwen_cmd ? qwen_cmd : qwen_cu_default, qproblem);
-            if (off > 0 && off < (int)sizeof(cmd) && candidate) {
-                off += snprintf(cmd + off, sizeof(cmd) - (size_t)off,
-                                " --candidate %s", qcandidate);
-            }
-            if (off > 0 && off < (int)sizeof(cmd) && verify_family) {
-                char qfamily[64];
-                shell_quote(verify_family, qfamily, sizeof(qfamily));
-                off += snprintf(cmd + off, sizeof(cmd) - (size_t)off,
-                                " --family %s", qfamily);
-            }
-            if (off > 0 && off < (int)sizeof(cmd) && ensemble) {
-                off += snprintf(cmd + off, sizeof(cmd) - (size_t)off, " --ensemble");
-            }
-
             char plan_lines[MAX_PROGRAM_LINES][256];
             int plan_n = 0;
+            int plan_rc = -1;
             printf("Consulting Qwen CU planner...\n");
             fflush(stdout);
-            if (capture_plan_lines(cmd, plan_lines, &plan_n) == 0 && plan_n > 0) {
+
+            if (qwen_socket) {
+                plan_rc = qwen_socket_plan(qwen_socket, problem, candidate,
+                                           verify_family, ensemble,
+                                           plan_lines, &plan_n);
+            } else {
+                char qproblem[4096], qcandidate[4096];
+                shell_quote(problem, qproblem, sizeof(qproblem));
+                snprintf(qcandidate, sizeof(qcandidate), "%s", "");
+                if (candidate) shell_quote(candidate, qcandidate, sizeof(qcandidate));
+
+                char cmd[16384];
+                int off = snprintf(cmd, sizeof(cmd), "%s --problem %s",
+                                   qwen_cmd ? qwen_cmd : qwen_cu_default, qproblem);
+                if (off > 0 && off < (int)sizeof(cmd) && candidate) {
+                    off += snprintf(cmd + off, sizeof(cmd) - (size_t)off,
+                                    " --candidate %s", qcandidate);
+                }
+                if (off > 0 && off < (int)sizeof(cmd) && verify_family) {
+                    char qfamily[64];
+                    shell_quote(verify_family, qfamily, sizeof(qfamily));
+                    off += snprintf(cmd + off, sizeof(cmd) - (size_t)off,
+                                    " --family %s", qfamily);
+                }
+                if (off > 0 && off < (int)sizeof(cmd) && ensemble) {
+                    off += snprintf(cmd + off, sizeof(cmd) - (size_t)off, " --ensemble");
+                }
+
+                plan_rc = capture_plan_lines(cmd, plan_lines, &plan_n);
+            }
+
+            if (plan_rc == 0 && plan_n > 0) {
                 printf("Qwen CU plan (%d lines):\n", plan_n);
                 for (int i = 0; i < plan_n; i++) printf("  | %s\n", plan_lines[i]);
                 if (assemble_lines((const char (*)[256])plan_lines, plan_n,
