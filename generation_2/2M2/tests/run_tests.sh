@@ -57,6 +57,16 @@ out="$("$CPU" --asm-file "$PROGS/ensemble.asm" --max-cycles 10 2>&1)"
 check "VERIFYALL runs all 8 clones" contains "$out" "algebra: calls=8"
 check "VERIFYALL counts 8 ALU executions" contains "$out" "ALU executions:       8"
 
+out="$("$CPU" --program 0 --max-cycles 50 2>&1)"
+sr_verdict="$(grep -o 'verdict=[^ ]*' <<<"$out" | head -1)"
+out="$("$CPU" --program 0 --max-cycles 50 --full-batch 2>&1)"
+fb_verdict="$(grep -o 'verdict=[^ ]*' <<<"$out" | head -1)"
+check "single-row matches full-batch verdict" test -n "$sr_verdict" -a "$sr_verdict" = "$fb_verdict"
+
+out="$("$CPU" --program 0 --max-cycles 50 --alu-cli 2>&1)"
+check "alu-cli subprocess path halts" contains "$out" "Halted=1"
+check "alu-cli subprocess path executes an ALU" contains "$out" "ALU executions:       1"
+
 out="$("$CPU" --load-qwen --problem "Solve for x: 2x + 3 = 7" \
         --qwen-cmd "python3 $M2/scripts/qwen_cu.py --dry-run" \
         --max-cycles 20 2>&1)"
