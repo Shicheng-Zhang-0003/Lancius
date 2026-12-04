@@ -149,6 +149,68 @@ python3 generation_2/2M2/scripts/qwen_cu.py --dry-run \
     --problem "Solve for x: 2x + 3 = 7"
 ```
 
+## Solve mode: Qwen solves + revises, Lancius verifies
+
+`solve.py` is the end-to-end bridge that turns the C CPU + Lancius ALUs into a
+self-checking problem solver. Qwen (the CU) generates an answer, picks the
+verifier families, and revises on negative verdicts — everything except Qwen's
+text generation and I7 feature extraction runs in C:
+
+```bash
+# Built-in calibrated demo set (linear solve, quadratic, calculus,
+# number theory, linear algebra, modular arithmetic)
+python3 generation_2/2M2/solve.py
+
+# A single natural-language question (auto-mapped to KNOWN_PROBLEMS)
+python3 generation_2/2M2/solve.py \
+    --problem "Solve for x: 2x + 3 = 7" \
+    --max-iters 3 --max-new-tokens 128 --dtype float32
+
+# Force a specific calibrated KNOWN_PROBLEMS key
+python3 generation_2/2M2/solve.py \
+    --problem "Solve x^2 + 5x + 6 = 0" --canonical "x^2 - 5x + 6 = 0"
+```
+
+Solve-mode flow (per problem):
+
+1. **Qwen solves** the problem (`Final answer: ...`).
+2. **CU plans**: Qwen picks up to 3 verifier families, best first. A calibrated
+   problem's home family (from `ALGO_FAMILY`) is always appended as a fallback.
+3. **Feature extraction** (`generation_2/2M1/feature_extractor.py`) turns the
+   (problem, candidate) into a real 65-dim I7 feature vector using `check()` /
+   `row_features_i6()`, pinned z-score + clamp at 8.
+4. **The C CPU** runs `VERIFYALL R0, <family>` → the 8-clone ensemble median
+   verdict, returned in microseconds.
+5. **Revise**: if the median verdict is below `+0.8`, the verdict is fed back
+   to Qwen as correction feedback and Qwen re-solves. Up to `MAX_ITERS` rounds.
+6. **Accept** when any family returns `>= +0.8`; otherwise report the best
+   verdict.
+
+Uncalibrated questions (no `KNOWN_PROBLEMS` match) emit a warning: feature
+params fall back to seeded-random values, so verdicts are unreliable but the
+loop still runs end-to-end.
+
+### Measured solve-mode results (float32, resident prefix cache)
+
+| Problem | Qwen answer | Plan | Verdict | Accepted | Time |
+|---|---|---|---|---|---|
+| `2x + 3 = 7` | `x = 2` | algebra | `+1.000` | yes | ~7 s |
+| `x^2 - 5x + 6 = 0` | `x = 2, 3` | algebra | `+1.000` | yes | ~8 s |
+| derivative of `x^3` | `3x^2` | calculus | `+1.000` | yes | ~8 s |
+| `gcd(48, 18)` | `gcd(48, 18) = 6` | number_theory | `+1.000` | yes | ~9 s |
+| `det([[1,2],[3,4]])` | `-2` | linear_algebra | `+1.000` | yes | ~23 s |
+| `2^4 mod 7` | `2` | number_theory | `+1.000` | yes | ~20 s |
+
+A revision case (wrong answer fed back to Qwen):
+
+- Qwen answers `x = 5` to `2x + 3 = 7` → algebra verdict `-0.000`.
+- Feedback `("The answer is probably wrong...")` → Qwen revises to `x = 2` → verdict `+1.000`.
+
+Per-iteration cost is dominated by Qwen generation (~3 s per answer) plus one
+`VERIFYALL` (~48 ms warm, ~200 ms on first family load). Uncalibrated
+problems skip calibration and fall back to `match_algorithm()` routing plus
+seeded-random params.
+
 ### Feature vectors
 
 `generation_2/2M1/feature_extractor.py` writes either 65 f64 values or a
@@ -254,7 +316,8 @@ generation_2/2M2/
 │   ├── multi_family_chain.asm
 │   └── ensemble.asm
 ├── scripts/
-│   └── qwen_cu.py         # Qwen CU planner (one-shot + resident server)
+│   ├── qwen_cu.py         # Qwen CU planner (one-shot + resident server)
+│   └── solve.py           # Qwen solve + revise bridge (C CPU verifies)
 ├── tests/
 │   └── run_tests.sh
 ├── Makefile
