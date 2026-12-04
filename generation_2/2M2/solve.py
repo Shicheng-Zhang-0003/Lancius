@@ -14,6 +14,7 @@ generation and I7 feature extraction. Everything else runs in C:
 Usage:
     python3 generation_2/2M2/solve.py                 # built-in demo set
     python3 generation_2/2M2/solve.py --problem "2x + 3 = 7"
+    python3 generation_2/2M2/solve.py --list-algos     # supported verifier algorithms
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from fractions import Fraction as F
 from typing import Optional
 
 import numpy as np
@@ -39,6 +41,7 @@ sys.path.insert(0, os.path.join(GEN2, "2M1"))
 
 import qwen_cu  # noqa: E402
 from feature_extractor import KNOWN_PROBLEMS, extract_features, save_vector  # noqa: E402
+from algos import ALGORITHMS  # noqa: E402
 
 CPU = os.path.join(HERE, "bin", "cpu")
 SOUND = 0.8
@@ -55,12 +58,23 @@ ALGO_FAMILY = {
     "product_rule": "calculus",
     "quotient_rule": "calculus",
     "arithmetic": "algebra",
+    "arithmetic_series": "algebra",
+    "binomial_expand": "algebra",
+    "difference_of_squares": "algebra",
+    "linear_solve": "algebra",
+    "perfect_square_trinomial": "algebra",
+    "quadratic_formula": "algebra",
+    "sum_of_cubes": "algebra",
+    "slope_from_points": "algebra",
+    "substitution_system": "algebra",
     "dot_product_3d": "linear_algebra",
     "gauss_2x2": "linear_algebra",
     "matrix_det_2x2": "linear_algebra",
     "euclid_gcd": "number_theory",
     "mod_pow_fast": "number_theory",
 }
+
+FAMILIES = qwen_cu.FAMILIES
 
 SOLVE_SYSTEM = (
     "You are a careful mathematical reasoner. Solve the problem with a short, "
@@ -100,7 +114,10 @@ def resolve_canonical(problem: str) -> Optional[str]:
     ):
         if text.startswith(prefix):
             candidates.append(text[len(prefix):])
-    candidates.extend(c.rstrip(" ?") for c in list(candidates))
+    # Add stripped variants (no trailing punctuation) without mutating during
+    # iteration: build a new list and extend once.
+    stripped = [c.rstrip(" ?") for c in candidates]
+    candidates.extend(stripped)
 
     keys = {_norm(key): key for key in KNOWN_PROBLEMS}
     for cand in candidates:
@@ -127,8 +144,8 @@ def build_prefix(model, tokenizer, system_prompt: str):
     """Prefill the fixed system prompt + user header once."""
     import torch
     prefix = (
-        "<|im_start|>system\n" + system_prompt +
-        "<|im_end|>\n<|im_start|>user\n"
+        "狐狸system\n" + system_prompt +
+        " \n狐狸user\n"
     )
     ids = tokenizer(prefix, return_tensors="pt",
                     add_special_tokens=False).input_ids
@@ -145,7 +162,7 @@ def generate(model, tokenizer, prefix, user_msg: str,
     """Generate an assistant reply using a prefilled prefix cache."""
     import torch
     prefix_ids, cache = prefix
-    cont = user_msg + "<|im_end|>\n<|im_start|>assistant\n"
+    cont = user_msg + " \n狐狸assistant\n"
     cont_ids = tokenizer(cont, return_tensors="pt",
                          add_special_tokens=False).input_ids
 
@@ -198,7 +215,7 @@ def plan_families(model, tokenizer, prefix, problem: str, answer: str,
         fams = re.findall(r"VERIFY\s+R0\s*,\s*([a-z_]+)", plan)
     seen = []
     for fam in fams:
-        if fam in qwen_cu.FAMILIES and fam not in seen:
+        if fam in FAMILIES and fam not in seen:
             seen.append(fam)
     return seen or [family_hint or "algebra"]
 
@@ -211,18 +228,23 @@ def final_answer_text(answer: str) -> str:
 
 
 def verify(cpu: str, workdir: str, family: str, vec: np.ndarray) -> Optional[float]:
-    """Write the feature vector + tiny ISA program, run the 2M2 CPU, parse verdict."""
+    """Write the feature vector + tiny ISA program, run the 2M2 CPU, parse verdict.
+
+    Returns the median ensemble verdict (float in [-1, 1]) or None on failure.
+    """
     vec_path = os.path.join(workdir, "vector.bin")
     asm_path = os.path.join(workdir, "verify.asm")
     save_vector(vec, vec_path)
     with open(asm_path, "w") as fh:
         fh.write(f"LOAD R0, 0x100\nVERIFYALL R0, {family}\nHALT\n")
 
+    t_cpu = time.time()
     proc = subprocess.run(
         [cpu, "--asm-file", asm_path, "--feature-file", vec_path,
          "--max-cycles", "10"],
         cwd=REPO, capture_output=True, text=True, timeout=300,
     )
+    cpu_ms = (time.time() - t_cpu) * 1000.0
     output = proc.stdout + proc.stderr
     match = re.search(
         r"VERIFYALL\s+verdict=([+-]?\d+(?:\.\d+)?)", output,
@@ -230,24 +252,38 @@ def verify(cpu: str, workdir: str, family: str, vec: np.ndarray) -> Optional[flo
     if not match:
         match = re.search(r"VERIFY\s+verdict=([+-]?\d+(?:\.\d+)?)", output)
     if not match:
-        print(output.strip(), file=sys.stderr)
         return None
-    return float(match.group(1))
+    return float(match.group(1)), cpu_ms
 
 
 def solve_one(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
               workdir: str, problem: str, canonical: Optional[str],
               max_iters: int = MAX_ITERS,
-              max_new_tokens: int = MAX_NEW_TOKENS) -> dict:
+              max_new_tokens: int = MAX_NEW_TOKENS,
+              no_revise: bool = False) -> dict:
     t0 = time.time()
     trace = []
     algo_name, params, family_hint = canonical_info(canonical)
+    calibrated = canonical is not None and algo_name is not None
 
+    # Expected final value(s) for calibrated problems (used in revision feedback).
+    expected_final = None
+    if calibrated and params is not None and algo_name is not None:
+        for a in ALGORITHMS:
+            if a.name == algo_name:
+                steps = a._steps(params)
+                expected_final = [F(s["value"]) for s in steps]
+                break
+
+    # --- Pass 1: Qwen solves ---
+    t_qwen = time.time()
     answer = generate(
         model, tokenizer, solve_prefix, f"Problem:\n{problem}",
         max_new_tokens,
     )
-    print(f"  Qwen: {answer.splitlines()[-1] if answer else '(no answer)'}")
+    t_qwen = time.time() - t_qwen
+    print(f"  Qwen: {answer.splitlines()[-1] if answer else '(no answer)'} "
+          f"({t_qwen:.1f}s)")
 
     # One-shot CU planning per problem: the CU chooses the verifier families
     # from the first answer; revisions reuse the same plan.
@@ -261,13 +297,14 @@ def solve_one(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
 
     final_verdict = None
     accepted = False
-    calibrated = canonical is not None and algo_name is not None
+    total_cpu_ms = 0.0
+
     for it in range(1, max_iters + 1):
         candidate = final_answer_text(answer)
         if it > 1:
             print(f"  iter {it}: candidate={candidate}")
 
-        best = (-2.0, None)
+        best = (-2.0, None, None)  # (verdict, family, cpu_ms)
         for family in families:
             if algo_name is not None and params is not None:
                 vec = extract_features(
@@ -276,14 +313,16 @@ def solve_one(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
             else:
                 # Uncalibrated problem: best-effort features only.
                 vec = extract_features(problem, candidate, family)
-            verdict = verify(cpu, workdir, family, vec)
-            if verdict is None:
+            result = verify(cpu, workdir, family, vec)
+            if result is None:
                 print(f"    {family}: verification failed")
                 continue
+            verdict, cpu_ms = result
+            total_cpu_ms += cpu_ms
             trace.append({"iter": it, "family": family, "verdict": verdict})
-            print(f"    {family}: verdict={verdict:+.3f}")
+            print(f"    {family}: verdict={verdict:+.3f} ({cpu_ms:.0f}ms)")
             if verdict > best[0]:
-                best = (verdict, family)
+                best = (verdict, family, cpu_ms)
             if verdict >= SOUND:
                 break
 
@@ -292,12 +331,12 @@ def solve_one(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
             accepted = True
             break
         if not calibrated:
-            # Verdicts are meaningless for uncalibrated problems (random
-            # / structurally-invalid params), so accept Qwen's answer rather
+            # Verdicts are meaningless for uncalibrated problems (random /
+            # structurally-invalid params), so accept Qwen's answer rather
             # than penalizing it for a problem we cannot verify.
             accepted = True
             break
-        if it == max_iters:
+        if it == max_iters or no_revise:
             break
 
         # Feed the best verdict back to Qwen and ask for a correction.
@@ -308,6 +347,9 @@ def solve_one(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
                 f"Verifier ({best[1]} family) verdict: {best[0]:+.3f} "
                 "(+1 fully valid, 0 uncertain, -1 invalid)."
             )
+            if expected_final:
+                ef = ", ".join(str(v) for v in expected_final)
+                feedback += f" Expected final value(s): {ef}."
         answer = generate(
             model, tokenizer, solve_prefix,
             "Problem:\n" + problem +
@@ -329,7 +371,20 @@ def solve_one(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
         "verdict": final_verdict,
         "accepted": accepted,
         "seconds": elapsed,
+        "qwen_seconds": t_qwen,
+        "cpu_ms": total_cpu_ms,
     }
+
+
+def list_algos() -> int:
+    """Print all supported verifier algorithms with their families."""
+    print("Supported I7 verifier algorithms (algorithm -> family):")
+    for a in ALGORITHMS:
+        fam = ALGO_FAMILY.get(a.name, "algebra")
+        print(f"  {a.name:28s} -> {fam}")
+    print(f"\nVerifier families: {', '.join(FAMILIES)}")
+    print(f"Calibrated KNOWN_PROBLEMS: {len(KNOWN_PROBLEMS)} entries")
+    return 0
 
 
 def main() -> int:
@@ -342,7 +397,14 @@ def main() -> int:
     ap.add_argument("--max-new-tokens", type=int, default=MAX_NEW_TOKENS)
     ap.add_argument("--dtype", default="float32",
                     choices=["auto", "float32", "bfloat16", "float16"])
+    ap.add_argument("--no-revise", action="store_true",
+                    help="single pass: solve + verify, no revision loop")
+    ap.add_argument("--list-algos", action="store_true",
+                    help="list supported verifier algorithms and exit")
     args = ap.parse_args()
+
+    if args.list_algos:
+        return list_algos()
 
     if args.problem:
         problems = []
@@ -383,7 +445,7 @@ def main() -> int:
             result = solve_one(
                 model, tokenizer, solve_prefix, plan_prefix, CPU,
                 workdir, question, canonical, args.max_iters,
-                args.max_new_tokens,
+                args.max_new_tokens, args.no_revise,
             )
             if expected:
                 answer = _norm(result["final"]).replace(" ", "")
@@ -395,7 +457,9 @@ def main() -> int:
                          if result["verdict"] is not None else "n/a")
             print(f"  verdict={verdict_s} "
                   f"accepted={result['accepted']} "
-                  f"time={result['seconds']:.1f}s")
+                  f"time={result['seconds']:.1f}s "
+                  f"(Qwen={result['qwen_seconds']:.1f}s "
+                  f"CPU={result['cpu_ms']:.0f}ms)")
             results.append(result)
 
     print("\n=== Summary ===")
