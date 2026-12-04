@@ -1,37 +1,58 @@
 #!/usr/bin/env python3
 """
-2M3 solve loop: Asymmetric FDE Cycle — Preliminary Qwen + ALU Gate.
+2M3 solve loop: Asymmetric FDE Cycle — Ollama-native chatbot.
 
-Architecture:
+Architecture (AFDE cycle):
 
-    1. FETCH: Qwen preliminary solve → answer + self-reported confidence (0-1)
-    2. EXECUTE: ALUs run one small verification pass (1 family × 8 clones)
-    3. DECODE: Decision gate
-       - Qwen conf ≥ θ AND ALU verdict ≥ +0.8 → ACCEPT (fast path)
-       - Qwen conf < θ   → TRIGGER full 2M2 FDE cycle (plan + verify + revise)
-       - Qwen conf ≥ θ AND ALU verdict < +0.8 → TRIGGER full 2M2 FDE cycle
-    4. WRITEBACK: Return accepted or revised answer
+    1. FETCH:  Ollama preliminary solve → answer + self-reported confidence (0-1)
+    2. EXECUTE: one small ALU pass (1 family × 8 clones, median verdict)
+    3. DECODE:  asymmetric decision gate
+       - Qwen conf ≥ θ  AND  ALU verdict ≥ +0.8   → ACCEPT (fast path)
+       - Qwen conf < θ                              → full 2M2 FDE cycle
+       - Qwen conf ≥ θ  AND  ALU verdict < +0.8   → full 2M2 FDE cycle
+    4. WRITEBACK: accepted or revised answer
 
 ALUs run exactly once per problem (one small pass), never per instruction.
-The expensive 2M2 FDE cycle only fires when Qwen is uncertain or ALU disagrees.
+The expensive 2M2 FDE cycle only fires when Qwen is uncertain or ALU
+disagrees with Qwen's answer.
+
+Backends:
+  - ollama (default): talks to a local Ollama instance via HTTP API
+  - transformers: loads Qwen2.5-3B directly (original 2M2/2M3 backend)
 
 Usage:
-    python3 generation_2/2M3/solve.py                    # built-in demo set
+    # Chatbot mode via Ollama (interactive REPL)
+    python3 generation_2/2M3/solve.py --chat
+
+    # Single problem via Ollama
     python3 generation_2/2M3/solve.py --problem "2x + 3 = 7"
+
+    # Specify Ollama model and host
+    python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" \
+        --ollama-model qwen2.5:3b --ollama-host localhost:11434
+
+    # Use transformers backend instead
+    python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" --backend transformers
+
+    # Adjust confidence threshold
+    python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" --threshold 0.8
+
+    # List supported verifier algorithms
     python3 generation_2/2M3/solve.py --list-algos
-    python3 generation_2/2M3/solve.py --threshold 0.8
 """
 
 from __future__ import annotations
 
 import argparse
-import copy
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from fractions import Fraction as F
 from typing import Optional
 
@@ -41,24 +62,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 GEN2 = os.path.dirname(HERE)
 
-sys.path.insert(0, os.path.join(HERE, "scripts"))
-sys.path.insert(0, os.path.join(GEN2, "2M2", "scripts"))
 sys.path.insert(0, os.path.join(GEN2, "2M1"))
+sys.path.insert(0, os.path.join(GEN2, "2M2", "scripts"))
 
-import qwen_cu  # noqa: E402
 from feature_extractor import KNOWN_PROBLEMS, extract_features, save_vector  # noqa: E402
 from algos import ALGORITHMS  # noqa: E402
-import importlib.util  # noqa: E402
-
-# Load 2M2's solve module explicitly (avoid self-import).
-_2m2_solve_path = os.path.join(GEN2, "2M2", "solve.py")
-_2m2_solve_spec = importlib.util.spec_from_file_location("solve2m2", _2m2_solve_path)
-solve2m2 = importlib.util.module_from_spec(_2m2_solve_spec)
-_2m2_solve_spec.loader.exec_module(solve2m2)  # noqa: E402
 
 CPU = os.path.join(GEN2, "2M2", "bin", "cpu")
 SOUND = 0.8
 DEFAULT_THETA = 0.7
+DEFAULT_OLLAMA_HOST = "localhost"
+DEFAULT_OLLAMA_PORT = 11434
+DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
 MAX_NEW_TOKENS = 128
 PLAN_TOKENS = 16
 
@@ -86,7 +101,10 @@ ALGO_FAMILY = {
     "mod_pow_fast": "number_theory",
 }
 
-FAMILIES = qwen_cu.FAMILIES
+FAMILIES = sorted(set(ALGO_FAMILY.values()) | {
+    "algebra", "calculus", "combinatorics", "geometry",
+    "linear_algebra", "logic", "number_theory", "probability",
+})
 
 SOLVE_SYSTEM = (
     "You are a careful mathematical reasoner. Solve the problem with a short, "
@@ -95,7 +113,7 @@ SOLVE_SYSTEM = (
     "is a number from 0.0 (completely unsure) to 1.0 (completely sure)."
 )
 
-# (question asked of Qwen, canonical KNOWN_PROBLEMS key, expected answer keywords)
+# (question asked of LLM, canonical KNOWN_PROBLEMS key, expected answer keywords)
 DEMO_PROBLEMS = [
     ("Solve for x: 2x + 3 = 7", "2x + 3 = 7", ["2", "x = 2"]),
     ("Solve x^2 - 5x + 6 = 0", "x^2 - 5x + 6 = 0", ["2", "3"]),
@@ -106,6 +124,71 @@ DEMO_PROBLEMS = [
     ("What is 2^4 mod 7?", "2^4 mod 7", ["2"]),
 ]
 
+
+# ---------------------------------------------------------------------------
+# Ollama HTTP client
+# ---------------------------------------------------------------------------
+
+class OllamaClient:
+    """Minimal HTTP client for a local Ollama instance."""
+
+    def __init__(self, host: str = DEFAULT_OLLAMA_HOST,
+                 port: int = DEFAULT_OLLAMA_PORT,
+                 model: str = DEFAULT_OLLAMA_MODEL):
+        self.host = host
+        self.port = port
+        self.model = model
+        self.base = f"http://{host}:{port}"
+
+    def available(self) -> tuple[bool, list[str]]:
+        """Return (model_available, list_of_all_models)."""
+        try:
+            req = urllib.request.Request(f"{self.base}/api/tags")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read())
+            models = [m.get("name", "") for m in data.get("models", [])]
+            return self.model in models, models
+        except Exception:
+            return False, []
+
+    def generate(self, messages: list[dict],
+                 max_tokens: int = MAX_NEW_TOKENS,
+                 temperature: float = 0.0) -> str:
+        """Generate via Ollama /api/chat. Returns the assistant text."""
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "options": {
+                "num_predict": max_tokens,
+                "temperature": temperature,
+            },
+        }
+        data = json.dumps(payload).encode()
+        req = urllib.request.Request(
+            f"{self.base}/api/chat",
+            data=data,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                result = json.loads(resp.read())
+        except urllib.error.URLError as exc:
+            raise RuntimeError(
+                f"Cannot connect to Ollama at {self.base}. "
+                f"Is Ollama running? Try: ollama serve\n"
+                f"Underlying error: {exc}"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"Ollama request failed: {exc}"
+            ) from exc
+        return result.get("message", {}).get("content", "") or ""
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
@@ -143,68 +226,7 @@ def canonical_info(canonical: Optional[str]):
     return algo_name, params, family
 
 
-def build_prefix(model, tokenizer, system_prompt: str):
-    import torch
-    prefix = (
-        "狐狸system\n" + system_prompt +
-        " \n狐狸user\n"
-    )
-    ids = tokenizer(prefix, return_tensors="pt",
-                    add_special_tokens=False).input_ids
-    with torch.inference_mode():
-        out = model(ids, use_cache=True)
-    cache = getattr(out, "cache", None)
-    if cache is None:
-        cache = getattr(out, "past_key_values", None)
-    return ids, cache
-
-
-def generate(model, tokenizer, prefix, user_msg: str,
-             max_new_tokens: int) -> str:
-    import torch
-    prefix_ids, cache = prefix
-    cont = user_msg + " \n狐狸assistant\n"
-    cont_ids = tokenizer(cont, return_tensors="pt",
-                         add_special_tokens=False).input_ids
-
-    if cache is None:
-        messages = [
-            {"role": "system", "content": SOLVE_SYSTEM},
-            {"role": "user", "content": user_msg},
-        ]
-        prompt = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True,
-        )
-        inputs = tokenizer([prompt], return_tensors="pt")
-        with torch.inference_mode():
-            out = model.generate(
-                **inputs, max_new_tokens=max_new_tokens, do_sample=False,
-                pad_token_id=tokenizer.eos_token_id,
-            )
-        return tokenizer.decode(
-            out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True,
-        ).strip()
-
-    attention_mask = torch.ones(
-        1, prefix_ids.shape[1] + cont_ids.shape[1], dtype=torch.long,
-    )
-    kwargs = {
-        "input_ids": cont_ids,
-        "attention_mask": attention_mask,
-        "max_new_tokens": max_new_tokens,
-        "do_sample": False,
-        "pad_token_id": tokenizer.eos_token_id,
-        qwen_cu._cache_kwarg(): copy.deepcopy(cache),
-    }
-    with torch.inference_mode():
-        out = model.generate(**kwargs)
-    return tokenizer.decode(
-        out[0][cont_ids.shape[1]:], skip_special_tokens=True,
-    ).strip()
-
-
 def parse_confidence(text: str) -> Optional[float]:
-    """Extract Qwen's self-reported confidence score (0.0-1.0)."""
     m = re.search(r"Confidence:\s*([0-9]*\.?[0-9]+)", text, re.IGNORECASE)
     if not m:
         return None
@@ -220,8 +242,25 @@ def parse_confidence(text: str) -> Optional[float]:
 def final_answer_text(answer: str) -> str:
     match = re.search(r"Final answer:\s*(.+)", answer, re.IGNORECASE | re.DOTALL)
     if match:
-        return match.group(1).strip().splitlines()[0]
+        extracted = match.group(1).strip()
+        lines = extracted.splitlines()
+        return lines[0] if lines else ""
+    # Fallback: use the last number-like token in the text.
+    nums = re.findall(r"[-+]?\d+(?:\.\d+)?(?:/\d+)?", answer)
+    if nums:
+        return nums[-1]
     return answer.strip()
+
+
+def parse_families(plan_text: str, family_hint: Optional[str] = None) -> list[str]:
+    fams = re.findall(r"VERIFYALL\s+R0\s*,\s*([a-z_]+)", plan_text)
+    if not fams:
+        fams = re.findall(r"VERIFY\s+R0\s*,\s*([a-z_]+)", plan_text)
+    seen = []
+    for fam in fams:
+        if fam in FAMILIES and fam not in seen:
+            seen.append(fam)
+    return seen or [family_hint or "algebra"]
 
 
 def verify_once(cpu: str, workdir: str, family: str, vec: np.ndarray):
@@ -253,65 +292,202 @@ def verify_once(cpu: str, workdir: str, family: str, vec: np.ndarray):
     return float(m.group(1)), cpu_ms
 
 
-def plan_families(model, tokenizer, prefix, problem: str, answer: str,
-                  family_hint: Optional[str] = None):
-    plan = qwen_cu.generate_plan(
-        model, tokenizer, problem, answer, family_hint, True,
-        PLAN_TOKENS, False, prefix,
-    )
-    fams = re.findall(r"VERIFYALL\s+R0\s*,\s*([a-z_]+)", plan)
-    if not fams:
-        fams = re.findall(r"VERIFY\s+R0\s*,\s*([a-z_]+)", plan)
-    seen = []
-    for fam in fams:
-        if fam in FAMILIES and fam not in seen:
-            seen.append(fam)
-    return seen or [family_hint or "algebra"]
+# ---------------------------------------------------------------------------
+# Unified LLM interface (Ollama or transformers)
+# ---------------------------------------------------------------------------
+
+class LLM:
+    """Unified interface for the CU (Qwen) across Ollama and transformers."""
+
+    def __init__(self, backend: str, **kwargs):
+        self.backend = backend
+        self.max_new_tokens = kwargs.get("max_new_tokens", MAX_NEW_TOKENS)
+
+        if backend == "ollama":
+            host = kwargs.get("ollama_host", DEFAULT_OLLAMA_HOST)
+            port = kwargs.get("ollama_port", DEFAULT_OLLAMA_PORT)
+            model = kwargs.get("ollama_model", DEFAULT_OLLAMA_MODEL)
+            self.client = OllamaClient(host=host, port=port, model=model)
+            ok, models = self.client.available()
+            if not ok:
+                raise RuntimeError(
+                    f"Ollama model '{model}' not available at "
+                    f"{self.client.base}.\n"
+                    f"Available models: {', '.join(models) if models else '(none)'}\n"
+                    f"Try: ollama pull {model}  (and: ollama serve)"
+                )
+            self.system_prompt = kwargs.get("system_prompt", SOLVE_SYSTEM)
+            self.model = None
+            self.tokenizer = None
+            self.solve_prefix = None
+            self.plan_prefix = None
+
+        elif backend == "transformers":
+            import torch  # noqa: F401
+            from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: F401
+            import qwen_cu  # noqa: F402
+            import solve as solve2m2  # noqa: F402
+
+            teacher_dir = qwen_cu.TEACHER_DIR
+            dtype = kwargs.get("dtype", "float32")
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                teacher_dir, trust_remote_code=True,
+            )
+            self.model = AutoModelForCausalLM.from_pretrained(
+                teacher_dir, dtype=dtype, trust_remote_code=True,
+            )
+            self.model.eval()
+            self.system_prompt = SOLVE_SYSTEM
+            self.client = None
+            # Prefilled caches (built lazily on first generate).
+            self._solve_prefix = None
+            self._plan_prefix = None
+            self._torch = torch
+            self._qwen_cu = qwen_cu
+            self._solve2m2 = solve2m2
+        else:
+            raise ValueError(f"Unknown backend: {backend}")
+
+    # -- transformers internals ------------------------------------------------
+
+    def _build_solve_prefix(self):
+        if self._solve_prefix is None:
+            self._solve_prefix = self._solve2m2.build_prefix(
+                self.model, self.tokenizer, self.system_prompt,
+            )
+        return self._solve_prefix
+
+    def _build_plan_prefix(self):
+        if self._plan_prefix is None:
+            self._plan_prefix = self._qwen_cu.make_prefix_cache(
+                self.model, self.tokenizer,
+            )
+        return self._plan_prefix
+
+    # -- unified generation ---------------------------------------------------
+
+    def generate_preliminary(self, problem: str) -> tuple[str, Optional[float]]:
+        """Qwen preliminary solve → (answer_text, confidence)."""
+        if self.backend == "ollama":
+            messages = [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": f"Problem:\n{problem}"},
+            ]
+            text = self.client.generate(messages, self.max_new_tokens)
+        else:
+            prefix = self._build_solve_prefix()
+            text = self._solve2m2.generate(
+                self.model, self.tokenizer, prefix,
+                f"Problem:\n{problem}", self.max_new_tokens,
+            )
+        return text, parse_confidence(text)
+
+    def plan_families(self, problem: str, answer: str,
+                      family_hint: Optional[str] = None) -> list[str]:
+        """Qwen-as-CU picks verifier families, best first."""
+        candidate = final_answer_text(answer)
+        if self.backend == "ollama":
+            hint = f"The problem is probably {family_hint}." if family_hint else ""
+            prompt = (
+                f"Problem: {problem}\n"
+                f"Candidate answer: {candidate}\n"
+                f"{hint}\n"
+                f"You are the Control Unit of a 2M2 CPU. Choose up to 3 "
+                f"verifier families, best first. Output a plan like:\n"
+                f"VERIFYALL R0, algebra\n"
+                f"Available families: {', '.join(sorted(FAMILIES))}"
+            )
+            messages = [
+                {"role": "system", "content": "You are a CPU Control Unit."},
+                {"role": "user", "content": prompt},
+            ]
+            plan = self.client.generate(messages, PLAN_TOKENS)
+        else:
+            prefix = self._build_plan_prefix()
+            plan = self._qwen_cu.generate_plan(
+                self.model, self.tokenizer, problem, candidate,
+                family_hint, True, PLAN_TOKENS, False, prefix,
+            )
+        return parse_families(plan, family_hint)
+
+    def revise(self, problem: str, previous: str, verdict: float,
+               family: str, expected: Optional[list[F]] = None) -> str:
+        """Ask Qwen to correct its previous answer given the ALU verdict."""
+        candidate = final_answer_text(previous)
+        ef = ""
+        if expected:
+            ef = f"Expected final value(s): {', '.join(str(v) for v in expected)}."
+
+        if self.backend == "ollama":
+            prompt = (
+                f"Problem: {problem}\n"
+                f"Previous answer: {candidate}\n"
+                f"Verifier ({family} family) verdict: {verdict:+.3f} "
+                f"(+1 fully valid, 0 uncertain, -1 invalid).\n"
+                f"{ef}\n"
+                f"The answer is probably wrong. Check each step and provide a "
+                f"corrected answer. End with 'Final answer: ...' and "
+                f"'Confidence: ...'."
+            )
+            messages = [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": prompt},
+            ]
+            return self.client.generate(messages, self.max_new_tokens)
+        else:
+            prefix = self._build_solve_prefix()
+            return self._solve2m2.generate(
+                self.model, self.tokenizer, prefix,
+                (
+                    "Problem:\n" + problem +
+                    "\n\nPrevious answer:\n" + previous +
+                    f"\n\nVerifier ({family} family) verdict: {verdict:+.3f} "
+                    "(+1 fully valid, 0 uncertain, -1 invalid).\n"
+                    f"{ef}\n"
+                    "The answer is probably wrong. Check each step and provide a "
+                    "corrected answer. End with 'Final answer: ...' and "
+                    "'Confidence: ...'."
+                ),
+                self.max_new_tokens,
+            )
 
 
-def run_2m2_fde(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
-                workdir: str, problem: str, canonical: Optional[str],
-                max_iters: int, max_new_tokens: int,
-                no_revise: bool = False) -> dict:
-    """Delegate to the full 2M2 solve/revise loop."""
-    return solve2m2.solve_one(
-        model, tokenizer, solve_prefix, plan_prefix, cpu,
-        workdir, problem, canonical, max_iters, max_new_tokens,
-        no_revise,
-    )
+# ---------------------------------------------------------------------------
+# AFDE solve core
+# ---------------------------------------------------------------------------
 
-
-def solve_one_afde(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
-                   workdir: str, problem: str, canonical: Optional[str],
-                   theta: float = DEFAULT_THETA,
-                   max_iters: int = 3,
-                   max_new_tokens: int = MAX_NEW_TOKENS,
-                   no_revise: bool = False) -> dict:
+def solve_one_afde(llm: LLM, cpu: str, workdir: str, problem: str,
+                   canonical: Optional[str], theta: float = DEFAULT_THETA,
+                   max_iters: int = 3) -> dict:
     t_total = time.time()
     trace = []
     algo_name, params, family_hint = canonical_info(canonical)
     calibrated = canonical is not None and algo_name is not None
 
+    # Expected final value(s) for calibrated problems (used in revision feedback).
+    expected_final = None
+    if calibrated and params is not None and algo_name is not None:
+        for a in ALGORITHMS:
+            if a.name == algo_name:
+                steps = a._steps(params)
+                expected_final = [F(s["value"]) for s in steps]
+                break
+
     # --- FETCH: Qwen preliminary solve ---
     t_qwen = time.time()
-    answer = generate(
-        model, tokenizer, solve_prefix, f"Problem:\n{problem}",
-        max_new_tokens,
-    )
+    answer, confidence = llm.generate_preliminary(problem)
     t_qwen = time.time() - t_qwen
 
     candidate = final_answer_text(answer)
-    confidence = parse_confidence(answer)
     conf_str = f"{confidence:.2f}" if confidence is not None else "n/a"
-    print(f"  Qwen: {candidate[:80]}  conf={conf_str} ({t_qwen:.1f}s)")
+    raw_disp = answer[:120].replace("\n", " \\ ")
+    print(f"  Qwen: {candidate[:80]}  conf={conf_str} ({t_qwen:.1f}s)  raw='{raw_disp}'")
 
     # --- EXECUTE: one small ALU pass ---
-    # Pick family: home family if calibrated, else Qwen's plan hint.
     if family_hint:
         gate_family = family_hint
     else:
-        families = plan_families(model, tokenizer, plan_prefix, problem,
-                                 candidate, None)
+        families = llm.plan_families(problem, candidate, None)
         gate_family = families[0]
 
     if algo_name is not None and params is not None:
@@ -333,12 +509,12 @@ def solve_one_afde(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
     conf_ok = (confidence is not None and confidence >= theta)
     alu_ok = (verdict is not None and verdict >= SOUND)
 
+    fde_triggered = False
+    final_verdict = verdict
+    final_answer = candidate
+
     if conf_ok and alu_ok:
         # Fast path: Qwen confident AND ALU agrees → accept immediately.
-        accepted = True
-        fde_triggered = False
-        final_verdict = verdict
-        final_answer = candidate
         conf_disp = f"{confidence:.2f}" if confidence is not None else "n/a"
         print(f"  GATE: ACCEPT (fast path: conf={conf_disp} ≥ θ={theta}, "
               f"verdict={verdict:+.3f} ≥ +0.8)")
@@ -346,32 +522,23 @@ def solve_one_afde(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
         # Qwen uncertain → full 2M2 FDE cycle.
         conf_disp = f"{confidence:.2f}" if confidence is not None else "n/a"
         print(f"  GATE: TRIGGER 2M2 FDE (conf={conf_disp} < θ={theta})")
-        fde_result = run_2m2_fde(
-            model, tokenizer, solve_prefix, plan_prefix, cpu,
-            workdir, problem, canonical, max_iters, max_new_tokens,
-            no_revise,
-        )
-        accepted = fde_result["accepted"]
-        final_verdict = fde_result["verdict"]
-        final_answer = fde_result["final"]
         fde_triggered = True
-        trace.append({"stage": "2m2_fde", **fde_result})
+        final_verdict, final_answer = _run_fde(
+            llm, cpu, workdir, problem, canonical, candidate,
+            gate_family, verdict, expected_final, max_iters, trace,
+        )
     else:
         # Qwen confident but ALU disagrees → ALU caught an error → full FDE.
         conf_disp = f"{confidence:.2f}" if confidence is not None else "n/a"
         print(f"  GATE: TRIGGER 2M2 FDE (ALU verdict={verdict:+.3f} < +0.8 "
               f"despite conf={conf_disp} ≥ θ={theta})")
-        fde_result = run_2m2_fde(
-            model, tokenizer, solve_prefix, plan_prefix, cpu,
-            workdir, problem, canonical, max_iters, max_new_tokens,
-            no_revise,
-        )
-        accepted = fde_result["accepted"]
-        final_verdict = fde_result["verdict"]
-        final_answer = fde_result["final"]
         fde_triggered = True
-        trace.append({"stage": "2m2_fde", **fde_result})
+        final_verdict, final_answer = _run_fde(
+            llm, cpu, workdir, problem, canonical, candidate,
+            gate_family, verdict, expected_final, max_iters, trace,
+        )
 
+    accepted = (final_verdict is not None and final_verdict >= SOUND)
     elapsed = time.time() - t_total
     return {
         "problem": problem,
@@ -393,19 +560,149 @@ def solve_one_afde(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
     }
 
 
+def _run_fde(llm, cpu, workdir, problem, canonical, initial_candidate,
+             initial_family, initial_verdict, expected_final, max_iters,
+             trace):
+    """Run the full 2M2-style verify-revise loop using the unified LLM."""
+    algo_name, params, family_hint = canonical_info(canonical)
+    calibrated = canonical is not None and algo_name is not None
+
+    answer = f"Final answer: {initial_candidate}\n"
+    best = (initial_verdict or -2.0, initial_family, initial_candidate)
+
+    for it in range(1, max_iters + 1):
+        candidate = final_answer_text(answer)
+
+        # Re-plan families each iteration (Qwen-as-CU).
+        families = llm.plan_families(problem, candidate, family_hint)
+        if family_hint and family_hint not in families:
+            families.append(family_hint)
+
+        best_iter = (-2.0, None, None)
+        for family in families:
+            if algo_name is not None and params is not None:
+                vec = extract_features(canonical, candidate, family,
+                                       algo_name, params)
+            else:
+                vec = extract_features(problem, candidate, family)
+            verdict, cpu_ms = verify_once(cpu, workdir, family, vec)
+            if verdict is None:
+                continue
+            trace.append({"stage": f"fde_iter{it}", "family": family,
+                          "verdict": verdict, "cpu_ms": cpu_ms})
+            print(f"    {family}: verdict={verdict:+.3f} ({cpu_ms:.0f}ms)")
+            if verdict > best_iter[0]:
+                best_iter = (verdict, family, cpu_ms)
+            if verdict >= SOUND:
+                break
+
+        v, fam, _ = best_iter
+        if fam is not None and v >= SOUND:
+            return v, candidate
+
+        if not calibrated:
+            break
+        if it == max_iters:
+            break
+
+        # Feed back to Qwen for revision.
+        answer = llm.revise(problem, answer, v or -2.0, fam, expected_final)
+        print(f"  revision: {final_answer_text(answer)[:80]}")
+
+        if v is not None and v > best[0]:
+            best = (v, fam, candidate)
+
+    return best[0] if best[1] is not None else None, final_answer_text(answer)
+
+
+# ---------------------------------------------------------------------------
+# Chatbot (REPL) mode
+# ---------------------------------------------------------------------------
+
+def chat_mode(llm: LLM, cpu: str, theta: float,
+              max_iters: int, max_new_tokens: int) -> int:
+    """Interactive REPL: user types problems, AFDE verifies them."""
+    print("2M3 Asymmetric FDE chatbot — Ollama backend")
+    print(f"  Model: {llm.client.model if llm.backend == 'ollama' else 'transformers/Qwen2.5-3B'}")
+    print(f"  Confidence threshold θ = {theta}")
+    print("  Type 'quit', 'exit', or '/quit' to exit. Type '/help' for help.\n")
+
+    with tempfile.TemporaryDirectory(prefix="2m3_chat_") as workdir:
+        turn = 0
+        while True:
+            try:
+                user_input = input("Problem: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\nGoodbye.")
+                return 0
+
+            if not user_input:
+                continue
+            if user_input.lower() in ("quit", "exit", "/quit", "/exit"):
+                print("Goodbye.")
+                return 0
+            if user_input in ("/help", "?"):
+                print("Commands:")
+                print("  /help, ?   Show this help")
+                print("  /quit      Exit the chatbot")
+                print("  /threshold <n>  Set confidence threshold (default 0.7)")
+                print("  Any other text is treated as a math problem.")
+                continue
+            if user_input.startswith("/threshold"):
+                parts = user_input.split()
+                if len(parts) == 2:
+                    try:
+                        theta = float(parts[1])
+                        print(f"Threshold set to θ={theta}")
+                    except ValueError:
+                        print("Invalid threshold value.")
+                continue
+
+            turn += 1
+            canonical = resolve_canonical(user_input)
+            print(f"\n[Turn {turn}] Problem: {user_input}")
+            if canonical is None:
+                print("  warning: no calibrated KNOWN_PROBLEMS match; "
+                      "verdicts are unreliable")
+
+            try:
+                result = solve_one_afde(
+                    llm, cpu, workdir, user_input, canonical, theta, max_iters,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"  ERROR: {exc}\n")
+                continue
+
+            path = "FAST" if not result["fde_triggered"] else "FDE"
+            verdict_s = (f"{result['verdict']:+.3f}"
+                         if result["verdict"] is not None else "n/a")
+            conf_disp = (f"{result['confidence']:.2f}"
+                         if result["confidence"] is not None else "n/a")
+            print(f"  → [{path}] {result['final']}")
+            print(f"     verdict={verdict_s} conf={conf_disp} "
+                  f"accepted={result['accepted']} "
+                  f"time={result['seconds']:.1f}s\n")
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
 def list_algos() -> int:
     print("Supported I7 verifier algorithms (algorithm -> family):")
     for a in ALGORITHMS:
         fam = ALGO_FAMILY.get(a.name, "algebra")
         print(f"  {a.name:28s} -> {fam}")
-    print(f"\nVerifier families: {', '.join(FAMILIES)}")
+    print(f"\nVerifier families: {', '.join(sorted(FAMILIES))}")
     print(f"Calibrated KNOWN_PROBLEMS: {len(KNOWN_PROBLEMS)} entries")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="2M3 Asymmetric FDE: Qwen preliminary + ALU gate")
+        description="2M3 Asymmetric FDE: Qwen preliminary + ALU gate (Ollama-native)")
     ap.add_argument("--problem", action="append", default=None,
                     help="problem text (repeatable; defaults to the demo set)")
     ap.add_argument("--canonical", default=None,
@@ -414,16 +711,48 @@ def main() -> int:
                     help="confidence threshold θ (default 0.7)")
     ap.add_argument("--max-iters", type=int, default=3)
     ap.add_argument("--max-new-tokens", type=int, default=MAX_NEW_TOKENS)
+    ap.add_argument("--backend", default="ollama",
+                    choices=["ollama", "transformers"],
+                    help="LLM backend (default: ollama)")
+    ap.add_argument("--ollama-host", default=DEFAULT_OLLAMA_HOST,
+                    help=f"Ollama host (default: {DEFAULT_OLLAMA_HOST})")
+    ap.add_argument("--ollama-port", type=int, default=DEFAULT_OLLAMA_PORT,
+                    help=f"Ollama port (default: {DEFAULT_OLLAMA_PORT})")
+    ap.add_argument("--ollama-model", default=DEFAULT_OLLAMA_MODEL,
+                    help=f"Ollama model name (default: {DEFAULT_OLLAMA_MODEL})")
     ap.add_argument("--dtype", default="float32",
-                    choices=["auto", "float32", "bfloat16", "float16"])
+                    choices=["auto", "float32", "bfloat16", "float16"],
+                    help="transformers dtype (only used with --backend transformers)")
     ap.add_argument("--no-revise", action="store_true",
                     help="single pass: no revision loop even on ALU disagreement")
+    ap.add_argument("--chat", action="store_true",
+                    help="interactive chatbot REPL mode")
     ap.add_argument("--list-algos", action="store_true",
                     help="list supported verifier algorithms and exit")
     args = ap.parse_args()
 
     if args.list_algos:
         return list_algos()
+
+    if args.chat:
+        try:
+            llm = LLM(
+                backend=args.backend,
+                ollama_host=args.ollama_host,
+                ollama_port=args.ollama_port,
+                ollama_model=args.ollama_model,
+                dtype=args.dtype,
+                max_new_tokens=args.max_new_tokens,
+            )
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if not os.path.isfile(CPU):
+            print(f"ERROR: build 2M2 first: make -C generation_2/2M2 "
+                  f"(missing {CPU})", file=sys.stderr)
+            return 2
+        return chat_mode(llm, CPU, args.threshold, args.max_iters,
+                         args.max_new_tokens)
 
     if args.problem:
         problems = []
@@ -433,26 +762,23 @@ def main() -> int:
     else:
         problems = DEMO_PROBLEMS
 
+    try:
+        llm = LLM(
+            backend=args.backend,
+            ollama_host=args.ollama_host,
+            ollama_port=args.ollama_port,
+            ollama_model=args.ollama_model,
+            dtype=args.dtype,
+            max_new_tokens=args.max_new_tokens,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     if not os.path.isfile(CPU):
         print(f"ERROR: build 2M2 first: make -C generation_2/2M2 "
               f"(missing {CPU})", file=sys.stderr)
         return 2
-
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    print(f"Loading Qwen from {qwen_cu.TEACHER_DIR} ({args.dtype}) ...")
-    tokenizer = AutoTokenizer.from_pretrained(
-        qwen_cu.TEACHER_DIR, trust_remote_code=True,
-    )
-    model = AutoModelForCausalLM.from_pretrained(
-        qwen_cu.TEACHER_DIR, dtype=args.dtype, trust_remote_code=True,
-    )
-    model.eval()
-
-    print("Prefilling solve and planner prefixes ...")
-    solve_prefix = build_prefix(model, tokenizer, SOLVE_SYSTEM)
-    plan_prefix = qwen_cu.make_prefix_cache(model, tokenizer)
 
     results = []
     fast_path_count = 0
@@ -464,9 +790,8 @@ def main() -> int:
                 print("  warning: no calibrated KNOWN_PROBLEMS match; "
                       "verdicts are unreliable")
             result = solve_one_afde(
-                model, tokenizer, solve_prefix, plan_prefix, CPU,
-                workdir, question, canonical, args.threshold,
-                args.max_iters, args.max_new_tokens, args.no_revise,
+                llm, CPU, workdir, question, canonical, args.threshold,
+                args.max_iters,
             )
             if expected:
                 answer = _norm(result["final"]).replace(" ", "")
@@ -498,7 +823,8 @@ def main() -> int:
         extra = ""
         if "correct" in result:
             extra = " correct" if result["correct"] else " WRONG"
-        conf_disp = f"{result['confidence']:.2f}" if result["confidence"] is not None else "n/a"
+        conf_disp = (f"{result['confidence']:.2f}"
+                     if result["confidence"] is not None else "n/a")
         print(f"  {status:6s} [{path:4s}] verdict={verdict_s:>6s}{extra}  "
               f"conf={conf_disp:>4s}  "
               f"{result['problem']} -> {result['final'][:60]}")
