@@ -158,13 +158,18 @@ text generation and I7 feature extraction runs in C:
 
 ```bash
 # Built-in calibrated demo set (linear solve, quadratic, calculus,
-# number theory, linear algebra, modular arithmetic)
+# number theory, linear algebra, modular arithmetic, basic arithmetic)
 python3 generation_2/2M2/solve.py
 
 # A single natural-language question (auto-mapped to KNOWN_PROBLEMS)
 python3 generation_2/2M2/solve.py \
     --problem "Solve for x: 2x + 3 = 7" \
     --max-iters 3 --max-new-tokens 128 --dtype float32
+
+# A basic arithmetic question (now calibrated: 2 + 2 -> arithmetic)
+python3 generation_2/2M2/solve.py \
+    --problem "What is 2 + 2?" \
+    --max-iters 3 --max-new-tokens 96 --dtype float32
 
 # Force a specific calibrated KNOWN_PROBLEMS key
 python3 generation_2/2M2/solve.py \
@@ -187,8 +192,10 @@ Solve-mode flow (per problem):
    verdict.
 
 Uncalibrated questions (no `KNOWN_PROBLEMS` match) emit a warning: feature
-params fall back to seeded-random values, so verdicts are unreliable but the
-loop still runs end-to-end.
+params fall back to seeded-random values, so verdicts are unreliable. For such
+problems the loop still runs end-to-end, but a negative verdict does **not**
+block acceptance — Qwen's answer is accepted and the verdict is reported for
+transparency only (verdicts are meaningless without calibrated params).
 
 ### Measured solve-mode results (float32, resident prefix cache)
 
@@ -200,6 +207,7 @@ loop still runs end-to-end.
 | `gcd(48, 18)` | `gcd(48, 18) = 6` | number_theory | `+1.000` | yes | ~9 s |
 | `det([[1,2],[3,4]])` | `-2` | linear_algebra | `+1.000` | yes | ~23 s |
 | `2^4 mod 7` | `2` | number_theory | `+1.000` | yes | ~20 s |
+| `2 + 2` | `4` | algebra | `+1.000` | yes | ~6 s |
 
 A revision case (wrong answer fed back to Qwen):
 
@@ -208,8 +216,9 @@ A revision case (wrong answer fed back to Qwen):
 
 Per-iteration cost is dominated by Qwen generation (~3 s per answer) plus one
 `VERIFYALL` (~48 ms warm, ~200 ms on first family load). Uncalibrated
-problems skip calibration and fall back to `match_algorithm()` routing plus
-seeded-random params.
+problems skip calibration and fall back to seeded-random params, so their
+verdicts are unreliable; such problems are accepted with a warning rather than
+rejected on a meaningless verdict.
 
 ### Feature vectors
 

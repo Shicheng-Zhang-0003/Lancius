@@ -503,6 +503,25 @@ _add("mod_pow_fast", "number_theory",
      "1. Reduce the base mod m. 2. While the exponent is positive: if odd, multiply it into the accumulator; then halve the exponent and square the base. 3. The accumulator is the result.",
      _b_modpow, _s_modpow, ["base", "exp", "mod"])
 
+
+# ---------------------------- BASIC ARITHMETIC ----------------------------
+
+def _b_add(rng):
+    a = F(rng.randint(1, 50)); b = F(rng.randint(-50, 50))
+    return {"a": a, "b": b, "c": a + b}
+
+
+def _s_add(p):
+    a, b = p["a"], p["b"]
+    return [{"name": "sum", "expr": f"{a} + {b}", "value": a + b}]
+
+
+_add("arithmetic", "algebra",
+     "a + b = c (b may be negative to express subtraction).",
+     "1. Add a and b. 2. Read off c.",
+     _b_add, _s_add, ["a", "b"])
+
+
 ALG.sort(key=lambda A: A.name)
 ALGORITHMS = ALG
 MAX_STEPS_ANY = 12   # euclid_gcd can reach 11 steps
