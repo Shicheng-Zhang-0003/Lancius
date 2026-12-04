@@ -1,16 +1,16 @@
-# 2M3 — Asymmetric FDE Cycle: Qwen Preliminary + ALU Gate
+# 2M3 — Asymmetric FDE Cycle: Ollama-native Chatbot
 
-**2M3 introduces the Asymmetric FDE (AFDE) cycle**: instead of running the full
-2M2 FDE cycle for every problem, Qwen first produces a preliminary answer with
-a self-reported confidence score. The ALUs run exactly one small verification
-pass. The full 2M2 FDE cycle (plan + verify + revise) only fires when Qwen is
+**2M3 introduces the Asymmetric FDE (AFDE) cycle with Ollama-native chatbot support.**
+Instead of running the full 2M2 FDE cycle for every problem, Qwen (via Ollama) first
+produces a preliminary answer with a self-reported confidence score. The ALUs run
+exactly one small verification pass. The full 2M2 FDE cycle only fires when Qwen is
 uncertain or the ALU disagrees.
 
 ## The AFDE Cycle
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│ 1. FETCH: Qwen preliminary solve                                │
+│ 1. FETCH:  Ollama preliminary solve                             │
 │    → answer + self-reported confidence (0.0–1.0)                │
 └──────────────────┬──────────────────────────────────────────────┘
                    ▼
@@ -34,61 +34,94 @@ uncertain or the ALU disagrees.
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-## Key Properties
+## Ollama-native (default backend)
 
-| Property | Value |
-|----------|-------|
-| Qwen runs | Every problem (it's the teacher/CU) |
-| ALUs run | Exactly once per problem (one small pass, 8 clones) |
-| 2M2 FDE cycle | Only when uncertain or ALU disagrees |
-| Fast path savings | Skips full 2M2 FDE (~7–40s → ~7s) |
-| ALU verdict scale | `[-1, 1]` softmax dot product (unchanged) |
-
-## Build
-
-Build 2M2 first (2M3 reuses its CPU binary and models):
+2M3 talks to a local Ollama instance via HTTP API instead of loading Qwen
+through transformers/torch. No 12 GB of model memory needed locally — Ollama
+handles the model.
 
 ```bash
-make -j"$(nproc)"          # from repository root
-make -C generation_2/2M2   # builds bin/cpu
+# Start Ollama (if not already running)
+ollama serve
+
+# Pull a model (qwen2.5:3b is the intended teacher)
+ollama pull qwen2.5:3b
+
+# Run 2M3 via Ollama
+python3 generation_2/2M3/solve.py --problem "Solve for x: 2x + 3 = 7"
 ```
 
-## Run
-
-All commands from the repository root:
+## Chatbot mode (interactive REPL)
 
 ```bash
-# Built-in calibrated demo set
-python3 generation_2/2M3/solve.py
+python3 generation_2/2M3/solve.py --chat
+```
 
-# Single problem
-python3 generation_2/2M3/solve.py --problem "Solve for x: 2x + 3 = 7"
+```
+2M3 Asymmetric FDE chatbot — Ollama backend
+  Model: qwen2.5:3b
+  Confidence threshold θ = 0.7
+  Type 'quit', 'exit', or '/quit' to exit. Type '/help' for help.
+
+Problem: Solve for x: 2x + 3 = 7
+  Qwen: x = 2  conf=1.00 (8.4s)
+  ALU gate: algebra verdict=+1.000 (2.5s)
+  GATE: ACCEPT (fast path: conf=1.00 ≥ θ=0.7, verdict=+1.000 ≥ +0.8)
+  → [FAST] 2
+     verdict=+1.000 conf=1.00 accepted=True time=10.9s
+
+Problem: What is the derivative of x^3?
+  Qwen: 3x^2  conf=1.00 (10.2s)
+  ALU gate: calculus verdict=+1.000 (2.6s)
+  GATE: ACCEPT (fast path: conf=1.00 ≥ θ=0.7, verdict=+1.000 ≥ +0.8)
+  → [FAST] 3x^2
+     verdict=+1.000 conf=1.00 accepted=True time=12.8s
+
+Problem: /quit
+Goodbye.
+```
+
+Chat commands:
+- `/help` or `?` — show help
+- `/quit`, `quit`, `exit` — exit
+- `/threshold <n>` — set confidence threshold (default 0.7)
+- Anything else — treated as a math problem
+
+## CLI usage
+
+```bash
+# Single problem via Ollama (default backend)
+python3 generation_2/2M3/solve.py --problem "2x + 3 = 7"
+
+# Specify Ollama model, host, port
+python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" \
+    --ollama-model qwen2.5:3b --ollama-host localhost:11434
 
 # Adjust confidence threshold
-python3 generation_2/2M3/solve.py --threshold 0.8
+python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" --threshold 0.8
 
-# Single pass, no revision (even on ALU disagreement)
+# Single pass, no revision loop
 python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" --no-revise
+
+# Use transformers backend instead (requires local Qwen weights)
+python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" --backend transformers
 
 # List supported verifier algorithms
 python3 generation_2/2M3/solve.py --list-algos
 ```
 
-## Measured Results (float32, threshold 0.7)
+## Measured Results (Ollama + llama3.1:8b, threshold 0.7)
 
-| Problem | Qwen answer | Conf | ALU verdict | Path | Time |
-|---------|-------------|------|-------------|------|------|
-| `2x + 3 = 7` | `x = 2` | 1.00 | +1.000 | FAST | ~7 s |
-| `x^2 - 5x + 6 = 0` | `x = 2, 3` | 1.00 | +1.000 | FAST | ~8 s |
-| derivative of `x^3` | `3x^2` | 1.00 | +1.000 | FAST | ~7 s |
-| `gcd(48, 18)` | `gcd(48, 18) = 6` | n/a | +1.000 | FDE | ~16 s |
-| `det([[1,2],[3,4]])` | `-2` | 1.00 | +1.000 | FAST | ~21 s |
-| `2^4 mod 7` | `2` | 1.00 | +1.000 | FAST | ~11 s |
+| Problem | Answer | Conf | ALU verdict | Path | Time |
+|---------|--------|------|-------------|------|------|
+| `2x + 3 = 7` | `2` | 1.00 | +1.000 | FAST | ~11 s |
+| `x^2 - 5x + 6 = 0` | `2, 3` | 1.00 | +1.000 | FAST | ~13 s |
+| derivative of `x^3` | `3x^2` | 1.00 | +1.000 | FAST | ~17 s |
+| `gcd(48, 18)` | `6` | 1.00 | +1.000 | FAST | ~25 s |
+| `det([[1,2],[3,4]])` | `-2` | 1.00 | +1.000 | FAST | ~14 s |
+| `2^4 mod 7` | `2` | 1.00 | +1.000 | FAST | ~8 s |
 
-Path breakdown: **5 fast-path, 1 full-FDE** out of 6 problems.
-
-The one FDE trigger was `gcd(48, 18)` where Qwen didn't output a confidence score
-(`conf=n/a`), which is treated as uncertain → full 2M2 FDE cycle.
+Path breakdown: **6 fast-path, 0 full-FDE** out of 6 problems.
 
 ## ALU Disagreement Catch
 
@@ -100,24 +133,31 @@ ALU gate: algebra verdict=-0.000
 Gate: conf=0.95 ≥ 0.7 BUT verdict=-0.000 < +0.8 → TRIGGER 2M2 FDE
 ```
 
-## Relationship to 2M2
+## Backends
 
-- **2M2**: Runs Qwen + full FDE cycle for every problem. ALUs used per-iteration.
-- **2M3**: Qwen runs once, ALUs run once per problem. Full 2M2 FDE only fires
-  when Qwen is uncertain or ALU disagrees. Asymmetric — the cost scales with
-  problem difficulty, not uniformly.
+| Backend | Default | Requirements |
+|---------|---------|--------------|
+| `ollama` | Yes | Local Ollama instance (`ollama serve`) |
+| `transformers` | No | Qwen2.5-3B weights at `generation_2/2M1/teacher/` (~12 GB RAM) |
+
+## Build
+
+Build 2M2 first (2M3 reuses its CPU binary and models):
+
+```bash
+make -j"$(nproc)"          # from repository root
+make -C generation_2/2M2   # builds bin/cpu
+```
 
 ## Files
 
 ```
 generation_2/2M3/
-├── solve.py     # Asymmetric FDE solve loop (Python bridge)
+├── solve.py     # Ollama-native AFDE solve loop + chatbot REPL
 └── README.md    # This document
 ```
 
 Reuses 2M2 infrastructure:
 - `generation_2/2M2/bin/cpu` — C CPU binary
 - `generation_2/2M1/feature_extractor.py` — I7 feature extraction
-- `generation_2/2M2/scripts/qwen_cu.py` — Qwen planner
 - `generation_2/2M1/models/` — 64 Lancius verifiers
-- `generation_2/2M1/teacher/` — Qwen2.5-3B
