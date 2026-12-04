@@ -36,7 +36,7 @@ bridge, because Qwen itself is loaded through `transformers`.
 
 ### Why Qwen is a planner, not a per-instruction decoder
 
-A 3B model on CPU needs ~5 s of compute per plan even when resident, while
+A 3B model on CPU needs ~3 s of compute per plan even when resident, while
 the C CPU executes an instruction in microseconds. Calling Qwen before every
 instruction would make the CPU thousands of times slower than the ALUs.
 Instead the CU works like a microprogrammed control store:
@@ -47,8 +47,9 @@ Instead the CU works like a microprogrammed control store:
    fallback to the next family when the verdict is not positive.
 
 The planner runs one-shot by default. For repeated problems, start
-`qwen_cu.py --serve` once and pass `--qwen-socket`: the model stays resident,
-so each additional plan costs ~5 s instead of ~10 s.
+`qwen_cu.py --serve` once and pass `--qwen-socket`: the model stays resident
+and the fixed system prompt is prefilled once, so each additional plan costs
+~3 s instead of ~10 s.
 
 The experimental `--qwen-decide` flag keeps the old per-instruction popen path
 for comparison, but the default Qwen mode is the planner.
@@ -188,9 +189,9 @@ Measured on the current machine:
 | `VERIFYALL` (8 clones, warm) | ~48 ms |
 | `VERIFYALL` end-to-end (includes 8 model loads) | ~1.6 s |
 | Qwen planner, one-shot (float32, includes load) | ~10 s |
-| Qwen planner, resident server (per plan) | ~5.3 s |
-| End-to-end Qwen plan + algebra verify (resident) | ~5.5 s |
-| End-to-end Qwen plan + 8-clone ensemble (resident) | ~7 s |
+| Qwen planner, resident server (per plan) | ~2.8 s |
+| End-to-end Qwen plan + algebra verify (resident) | ~3.1 s |
+| End-to-end Qwen plan + 8-clone ensemble (resident) | ~4.5 s |
 
 The default path loads each verifier once through `liblancius.a` and executes
 it in-process. Because all 128 rows of a verifier's feature batch are
@@ -202,8 +203,10 @@ execution. Model load, not inference, now dominates the first call;
 
 The planner defaults to float32 because the teacher checkpoint is bf16 and
 this CPU has no native BF16 kernels; `--dtype auto` keeps the smaller bf16
-weights but is ~2× slower in generation. A resident server holds ~12 GB of
-model memory, so use `--dtype auto` on memory-constrained machines.
+weights but is ~2× slower in generation. The resident server also prefills
+the fixed system prompt once and reuses its KV cache, so each plan only
+prefills the short user text. A resident server holds ~12 GB of model memory,
+so use `--dtype auto` on memory-constrained machines.
 
 ## Tests
 
