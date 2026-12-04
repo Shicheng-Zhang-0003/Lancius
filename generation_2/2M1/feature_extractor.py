@@ -65,6 +65,7 @@ PROBLEM_TO_ALGO = {
     # Algebra
     "linear_solve": ["linear", "solve for x", "2x + 3", "ax + b", "3x - 5"],
     "quadratic_formula": ["quadratic", "x^2", "x^2 - 5x + 6", "x^2 + 4x + 4"],
+    "arithmetic": ["2 + 2", "15 - 7", "7 + 5", "plus", "add"],
     "difference_of_squares": ["difference of squares", "a^2 - b^2"],
     "binomial_expand": ["binomial", "(x + y)", "expand"],
     "slope_from_points": ["slope", "points"],
@@ -85,6 +86,10 @@ KNOWN_PROBLEMS = {
     "5x - 2 = 13": ("linear_solve", {"a": F(5), "b": F(-2), "x": F(3), "c": F(13)}),
     "4x + 7 = 15": ("linear_solve", {"a": F(4), "b": F(7), "x": F(2), "c": F(15)}),
     "7x - 3 = 18": ("linear_solve", {"a": F(7), "b": F(-3), "x": F(3), "c": F(18)}),
+    # Basic arithmetic (addition; subtraction as addition of a negative)
+    "2 + 2": ("arithmetic", {"a": F(2), "b": F(2), "c": F(4)}),
+    "15 - 7": ("arithmetic", {"a": F(15), "b": F(-7), "c": F(8)}),
+    "7 + 5": ("arithmetic", {"a": F(7), "b": F(5), "c": F(12)}),
     # Quadratic formula
     "x^2 - 5x + 6 = 0": ("quadratic_formula", {"a": F(1), "b": F(-5), "c": F(6), "r1": F(2), "r2": F(3)}),
     "x^2 + 4x + 4 = 0": ("quadratic_formula", {"a": F(1), "b": F(4), "c": F(4), "r1": F(-2), "r2": F(-2)}),
