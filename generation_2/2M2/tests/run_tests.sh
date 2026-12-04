@@ -13,6 +13,17 @@ PROGS="$M2/programs"
 PASS=0
 FAIL=0
 
+SOCK=""
+SRV_PID=""
+cleanup_server() {
+    if [ -n "$SRV_PID" ]; then
+        kill "$SRV_PID" 2>/dev/null || true
+        wait "$SRV_PID" 2>/dev/null || true
+    fi
+    [ -n "$SOCK" ] && rm -f "$SOCK"
+}
+trap cleanup_server EXIT
+
 check() {
     local name="$1"; shift
     if "$@" >/dev/null 2>&1; then
@@ -78,6 +89,22 @@ out="$("$CPU" --load-qwen --problem "Solve for x: 2x + 3 = 7" \
         --qwen-cmd "python3 $M2/scripts/qwen_cu.py --dry-run" \
         --ensemble --max-cycles 20 2>&1)"
 check "planner ensemble mode uses VERIFYALL" contains "$out" "VERIFYALL R0, algebra"
+
+# Resident planner: exercise the Unix-socket protocol with a dry-run server.
+SOCK="/tmp/2m2_qwen_test_$$.sock"
+rm -f "$SOCK"
+python3 "$M2/scripts/qwen_cu.py" --serve --socket "$SOCK" --dry-run \
+    >/dev/null 2>&1 &
+SRV_PID=$!
+for _ in $(seq 1 100); do [ -S "$SOCK" ] && break; sleep 0.05; done
+
+out="$("$CPU" --load-qwen --problem "Solve for x: 2x + 3 = 7" \
+        --qwen-socket "$SOCK" --max-cycles 20 2>&1)"
+check "planner socket emits a plan" contains "$out" "Qwen CU plan"
+check "planner socket plan halts" contains "$out" "Halted=1"
+
+cleanup_server
+SRV_PID=""
 
 echo
 echo "== $PASS passed, $FAIL failed =="
