@@ -1,144 +1,109 @@
-# 2M3 — Asymmetric FDE Cycle: Ollama-native Chatbot
+# 2M3 — CU-Controlled Conversational Chatbot (Ollama + Lancius ALUs)
 
-**2M3 introduces the Asymmetric FDE (AFDE) cycle with Ollama-native chatbot support.**
-Instead of running the full 2M2 FDE cycle for every problem, Qwen (via Ollama) first
-produces a preliminary answer with a self-reported confidence score. The ALUs run
-exactly one small verification pass. The full 2M2 FDE cycle only fires when Qwen is
-uncertain or the ALU disagrees.
+**2M3 is a true chatbot**: you talk to Qwen (the Control Unit) conversationally,
+and Qwen decides when to invoke ALU verification and run the FDE cycle
+mid-conversation. Qwen is in control — it chooses which verifier family to
+consult, which answer to check, and whether to accept or revise based on the
+ALU verdict.
 
-## The AFDE Cycle
+## The CU-Controlled Loop
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│ 1. FETCH:  Ollama preliminary solve                             │
-│    → answer + self-reported confidence (0.0–1.0)                │
-└──────────────────┬──────────────────────────────────────────────┘
-                   ▼
-┌─────────────────────────────────────────────────────────────────┐
-│ 2. EXECUTE: one small ALU pass                                  │
-│    → 1 family × 8 clones, median verdict                        │
-└──────────────────┬──────────────────────────────────────────────┘
-                   ▼
-┌─────────────────────────────────────────────────────────────────┐
-│ 3. DECODE: asymmetric decision gate                             │
-│                                                                 │
-│    Qwen conf ≥ θ  AND  ALU verdict ≥ +0.8   → ACCEPT (fast)    │
-│    Qwen conf < θ                              → FULL 2M2 FDE    │
-│    Qwen conf ≥ θ  AND  ALU verdict < +0.8   → FULL 2M2 FDE    │
-│                                                                 │
-│    θ = confidence threshold (default 0.7)                       │
-└──────────────────┬──────────────────────────────────────────────┘
-                   ▼
-┌─────────────────────────────────────────────────────────────────┐
-│ 4. WRITEBACK: accepted answer or revised answer                 │
-└─────────────────────────────────────────────────────────────────┘
+You:  Solve for x: 2x + 3 = 7
+Qwen: 2x = 4, so x = 2. [VERIFY algebra x = 2]
+System: ALU(algebra) verdict = +1.000 (valid)     ← C CPU runs 8-clone ensemble
+Qwen: The algebra verifier confirms x = 2 is correct.
+      Final answer: x = 2
 ```
+
+Qwen embeds verification requests using `[VERIFY <family> <answer>]` tags.
+The chatbot intercepts them, runs the Lancius ALU ensemble through the C CPU,
+feeds the verdict back to Qwen, and lets Qwen continue or revise — all within
+one conversational turn.
 
 ## Ollama-native (default backend)
 
-2M3 talks to a local Ollama instance via HTTP API instead of loading Qwen
-through transformers/torch. No 12 GB of model memory needed locally — Ollama
-handles the model.
+2M3 talks to a local Ollama instance via HTTP API — no transformers/torch or
+12 GB of local model memory needed.
 
 ```bash
-# Start Ollama (if not already running)
+# Start Ollama
 ollama serve
 
-# Pull a model (qwen3.5:4b is the intended teacher)
-ollama pull qwen3.5:4b
+# Pull the teacher model
+ollama pull qwen2.5:3b
 
-# Run 2M3 via Ollama
-python3 generation_2/2M3/solve.py --problem "Solve for x: 2x + 3 = 7"
-```
-
-## Chatbot mode (interactive REPL)
-
-```bash
+# Run the chatbot
 python3 generation_2/2M3/solve.py --chat
 ```
 
+## Chat Session Example
+
 ```
-2M3 Asymmetric FDE chatbot — Ollama backend
-  Model: qwen3.5:4b
-  Confidence threshold θ = 0.7
-  Type 'quit', 'exit', or '/quit' to exit. Type '/help' for help.
+2M3 CU-Controlled Chatbot — Ollama + Lancius ALUs
+  Model: qwen2.5:3b
+  ALUs:  64 Lancius verifiers (8 families x 8 clones) via C CPU
+  CU:    Qwen (qwen2.5:3b) controls when to verify
 
-Problem: Solve for x: 2x + 3 = 7
-  Qwen: x = 2  conf=1.00 (8.4s)
-  ALU gate: algebra verdict=+1.000 (2.5s)
-  GATE: ACCEPT (fast path: conf=1.00 ≥ θ=0.7, verdict=+1.000 ≥ +0.8)
-  → [FAST] 2
-     verdict=+1.000 conf=1.00 accepted=True time=10.9s
+You: Solve for x: 2x + 3 = 7
+Qwen: (thinking...)
+    ALU(algebra) verdict = valid (+1.000) (2384ms CPU)
+Qwen: The algebra verifier confirms x = 2 is correct.
+      Final answer: x = 2.
 
-Problem: What is the derivative of x^3?
-  Qwen: 3x^2  conf=1.00 (10.2s)
-  ALU gate: calculus verdict=+1.000 (2.6s)
-  GATE: ACCEPT (fast path: conf=1.00 ≥ θ=0.7, verdict=+1.000 ≥ +0.8)
-  → [FAST] 3x^2
-     verdict=+1.000 conf=1.00 accepted=True time=12.8s
+You: What is the derivative of x^3?
+Qwen: (thinking...)
+    ALU(calculus) verdict = valid (+1.000) (2462ms CPU)
+Qwen: Using the power rule, d/dx x^3 = 3x^2. The calculus verifier confirms this.
+      Final answer: 3x^2
 
-Problem: /quit
-Goodbye.
+You: Actually, I think the answer is 5x^4. What do you say?
+Qwen: (thinking...)
+    ALU(calculus) verdict = invalid/uncertain (-1.000) (2331ms CPU)
+Qwen: Based on the ALU verification, 5x^4 is incorrect. The correct answer is 3x^2.
+      Final answer: 3x^2
+
+You: /quit
+Qwen: Goodbye.
 ```
 
-Chat commands:
-- `/help` or `?` — show help
-- `/quit`, `quit`, `exit` — exit
-- `/threshold <n>` — set confidence threshold (default 0.7)
-- Anything else — treated as a math problem
+Qwen caught that `5x^4` was wrong via the ALU and revised to `3x^2`.
 
-## CLI usage
+## Chat Commands
+
+| Command | Description |
+|---------|-------------|
+| `/help`, `?` | Show help |
+| `/quit`, `/exit` | Exit the chatbot |
+| `/threshold <n>` | Set verification threshold (default 0.7) |
+| `/verify <family> <answer>` | Manually trigger ALU verification |
+| Anything else | Sent to Qwen (the CU) as a conversational message |
+
+## CLI Usage
 
 ```bash
-# Single problem via Ollama (default backend)
-python3 generation_2/2M3/solve.py --problem "2x + 3 = 7"
+# Interactive chatbot (default when no --problem given)
+python3 generation_2/2M3/solve.py --chat
 
-# Specify Ollama model, host, port
-python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" \
-    --ollama-model qwen3.5:4b --ollama-host localhost:11434
+# Specify Ollama model
+python3 generation_2/2M3/solve.py --chat --ollama-model qwen2.5:3b
 
-# Adjust confidence threshold
-python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" --threshold 0.8
-
-# Single pass, no revision loop
-python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" --no-revise
-
-# Use transformers backend instead (requires local Qwen weights)
-python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" --backend transformers
+# Single problem (non-chat, Qwen runs one verify-revise turn)
+python3 generation_2/2M3/solve.py --problem "Solve for x: 2x + 3 = 7"
 
 # List supported verifier algorithms
 python3 generation_2/2M3/solve.py --list-algos
 ```
 
-## Measured Results (Ollama + llama3.1:8b, threshold 0.7)
+## Verification Families
 
-| Problem | Answer | Conf | ALU verdict | Path | Time |
-|---------|--------|------|-------------|------|------|
-| `2x + 3 = 7` | `2` | 1.00 | +1.000 | FAST | ~11 s |
-| `x^2 - 5x + 6 = 0` | `2, 3` | 1.00 | +1.000 | FAST | ~13 s |
-| derivative of `x^3` | `3x^2` | 1.00 | +1.000 | FAST | ~17 s |
-| `gcd(48, 18)` | `6` | 1.00 | +1.000 | FAST | ~25 s |
-| `det([[1,2],[3,4]])` | `-2` | 1.00 | +1.000 | FAST | ~14 s |
-| `2^4 mod 7` | `2` | 1.00 | +1.000 | FAST | ~8 s |
-
-Path breakdown: **6 fast-path, 0 full-FDE** out of 6 problems.
-
-## ALU Disagreement Catch
-
-When Qwen is confident but wrong, the ALU gate catches it:
-
-```
-Qwen: "x = 5"  Confidence: 0.95
-ALU gate: algebra verdict=-0.000
-Gate: conf=0.95 ≥ 0.7 BUT verdict=-0.000 < +0.8 → TRIGGER 2M2 FDE
-```
-
-## Backends
-
-| Backend | Default | Requirements |
-|---------|---------|--------------|
-| `ollama` | Yes | Local Ollama instance (`ollama serve`) |
-| `transformers` | No | Qwen2.5-3B weights at `generation_2/2M1/teacher/` (~12 GB RAM) |
+| Family | Use for |
+|--------|---------|
+| algebra | linear equations, quadratics, arithmetic |
+| calculus | derivatives, integrals |
+| number_theory | GCD, modular arithmetic |
+| linear_algebra | determinants, matrices, vectors |
+| combinatorics, geometry, logic, probability | (available via ALUs) |
 
 ## Build
 
@@ -153,7 +118,7 @@ make -C generation_2/2M2   # builds bin/cpu
 
 ```
 generation_2/2M3/
-├── solve.py     # Ollama-native AFDE solve loop + chatbot REPL
+├── solve.py     # CU-controlled chatbot + AFDE verify-revise loop
 └── README.md    # This document
 ```
 
@@ -161,3 +126,8 @@ Reuses 2M2 infrastructure:
 - `generation_2/2M2/bin/cpu` — C CPU binary
 - `generation_2/2M1/feature_extractor.py` — I7 feature extraction
 - `generation_2/2M1/models/` — 64 Lancius verifiers
+
+## Prerequisites
+- Ollama instance running (`ollama serve`)
+- `generation_2/2M1/models/` with 64 cloned I7 models (gitignored)
+- gcc, Python 3 + numpy
