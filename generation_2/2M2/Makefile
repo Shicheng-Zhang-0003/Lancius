@@ -1,8 +1,9 @@
 # 2M2 CPU Makefile — Qwen-as-CU / Lancius-as-ALU (C Implementation)
 
 CC      := gcc
-CFLAGS  := -O2 -Wall -Wextra -Wpedantic -Werror -Wno-format-truncation -std=c11 -Iinclude
-LDFLAGS := -lm
+CFLAGS  := -O2 -Wall -Wextra -Wpedantic -Werror -Wno-format-truncation -std=c11 \
+           -Iinclude -I../../include
+LDFLAGS := ../../build/lib/liblancius.a -lm -lpthread -lgomp
 
 SRC_DIR  := src
 INC_DIR  := include

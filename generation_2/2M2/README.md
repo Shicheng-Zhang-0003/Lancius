@@ -30,7 +30,7 @@ bridge, because Qwen itself is loaded through `transformers`.
                                       │
                        ┌──────────────▼───────────────┐
                        │  64 Lancius ALUs (8 × 8)     │
-                       │  .lancius via `lancius run`  │
+                       │  .lancius via liblancius.a   │
                        └──────────────────────────────┘
 ```
 
@@ -88,7 +88,11 @@ positive verdict).
 
 ## Build
 
+Build the Lancius runtime first (the 2M2 binary links `build/lib/liblancius.a`
+for in-process ALU execution), then build 2M2:
+
 ```bash
+make -j"$(nproc)"     # from the repository root
 cd generation_2/2M2
 make                  # -O2 -Wall -Wextra -Wpedantic -Werror -std=c11
 make test             # builds and runs the full test suite
@@ -115,9 +119,15 @@ generation_2/2M2/bin/cpu --load-qwen \
     --problem "Solve for x: 2x + 3 = 7" --candidate "x = 2" \
     --feature-file /path/to/vector.bin
 
-# Ensemble: all 8 clones per family (median verdict, ~3 s per VERIFYALL)
+# Ensemble: all 8 clones per family (median verdict; 8 model loads on first use)
 generation_2/2M2/bin/cpu --load-qwen --ensemble \
     --problem "Solve for x: 2x + 3 = 7" --feature-file /path/to/vector.bin
+
+# Fallback: run each ALU through the `lancius run` subprocess instead
+generation_2/2M2/bin/cpu --program 0 --alu-cli
+
+# Debug: keep the native 128-row verifier batch
+generation_2/2M2/bin/cpu --program 0 --full-batch
 
 # Reuse a previously generated plan
 generation_2/2M2/bin/cpu --load-qwen --plan-file plan.asm
@@ -160,14 +170,22 @@ Measured on the current machine:
 | Operation | Time |
 |---|---|
 | C FDE cycle (LOAD/BRANCH/HALT) | microseconds |
-| One Lancius ALU call (`VERIFY`) | ~360–390 ms |
-| `VERIFYALL` (8 clones) | ~3.1 s |
+| One ALU `VERIFY`, warm (in-process, single-row) | ~6 ms |
+| One ALU `VERIFY`, first use (includes 83 MB model load) | ~200 ms |
+| One ALU `VERIFY`, full 128-row batch (in-process) | ~160 ms |
+| One ALU `VERIFY` via `lancius run` subprocess (`--alu-cli`) | ~350 ms |
+| `VERIFYALL` (8 clones, warm) | ~48 ms |
+| `VERIFYALL` end-to-end (includes 8 model loads) | ~1.6 s |
 | Qwen planner (3B, CPU, one JSON decision) | ~13 s |
 | End-to-end Qwen plan + algebra verify | ~13.4 s |
 
-Subprocess overhead dominates each ALU call; the C orchestration itself is
-negligible. This is the main throughput limit of 2M2 and the motivation for
-the next generation.
+The default path loads each verifier once through `liblancius.a` and executes
+it in-process. Because all 128 rows of a verifier's feature batch are
+identical and only row 0's logits are read, the loader shrinks the batch to a
+single row before scheduling (`--full-batch` disables this). That cuts warm
+ALU inference ~26× versus the native batch and ~59× versus subprocess
+execution. Model load, not inference, now dominates the first call;
+`--alu-cli` keeps the old `lancius run` path as a fallback.
 
 ## Tests
 
@@ -178,6 +196,8 @@ the next generation.
 - multi-family fallback (`math_verify.asm`)
 - 4-family fallback chain (`multi_family_chain.asm`)
 - `VERIFYALL` 8-clone ensemble (`ensemble.asm`)
+- single-row vs full-batch verdict equivalence
+- `--alu-cli` subprocess fallback
 - Qwen planner output (dry-run, no model load)
 - planner `--ensemble` mode
 
@@ -202,7 +222,7 @@ generation_2/2M2/
 │   ├── registers.c        # Register file
 │   ├── cache.c            # Cache implementation
 │   ├── bus.c              # Bus implementation
-│   ├── alu_interface.c    # popen → lancius run, verdict parsing
+│   ├── alu_interface.c    # in-process liblancius ALUs + CLI fallback
 │   ├── control_unit.c     # CU decide/interpret (Qwen popen + deterministic)
 │   ├── cpu.c              # FDE cycle, execute, writeback
 │   └── main.c             # CLI, assembly loader, feature loader

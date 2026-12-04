@@ -261,6 +261,8 @@ int main(int argc, char *argv[]) {
     const char *plan_file = NULL;
     int qwen_decide = 0;   /* experimental: ask Qwen per instruction */
     int ensemble = 0;      /* ask the planner for 8-clone VERIFYALL */
+    int alu_cli = 0;       /* force `lancius run` subprocess ALU path */
+    int full_batch = 0;    /* keep the verifier's native 128-row batch */
     const char *qwen_cu_default = "python3 " QWEN_CU_DEFAULT;
 
     for (int i = 1; i < argc; i++) {
@@ -273,6 +275,8 @@ int main(int argc, char *argv[]) {
         else if (strcmp(argv[i], "--candidate") == 0 && i + 1 < argc) candidate = argv[++i];
         else if (strcmp(argv[i], "--plan-file") == 0 && i + 1 < argc) plan_file = argv[++i];
         else if (strcmp(argv[i], "--ensemble") == 0) ensemble = 1;
+        else if (strcmp(argv[i], "--alu-cli") == 0) alu_cli = 1;
+        else if (strcmp(argv[i], "--full-batch") == 0) full_batch = 1;
         else if (strcmp(argv[i], "--max-cycles") == 0 && i + 1 < argc) max_cycles = atoi(argv[++i]);
         else if (strcmp(argv[i], "--program") == 0 && i + 1 < argc) prog_idx = atoi(argv[++i]);
         else if (strcmp(argv[i], "--family") == 0 && i + 1 < argc) verify_family = argv[++i];
@@ -296,6 +300,8 @@ int main(int argc, char *argv[]) {
             printf("  --feature-file FILE Load feature vector from binary file\n");
             printf("  --family FAMILY    Override ALU family for VERIFY\n");
             printf("  --clone N          Override clone number for VERIFY\n");
+            printf("  --alu-cli          Run ALUs through `lancius run` subprocesses\n");
+            printf("  --full-batch       Keep the native 128-row verifier batch\n");
             printf("  --help             Show this help\n");
             return 0;
         }
@@ -310,8 +316,9 @@ int main(int argc, char *argv[]) {
     printf("  2M2 CPU — Qwen-as-CU / Lancius-as-ALU (C Implementation)\n");
     printf("=================================================================\n\n");
 
-    /* Check prerequisites */
-    if (access(lancius_cli, F_OK) != 0) {
+    /* Check prerequisites. The default ALU path is in-process through
+     * liblancius; the external CLI is only needed with --alu-cli. */
+    if (alu_cli && access(lancius_cli, F_OK) != 0) {
         fprintf(stderr, "ERROR: Lancius CLI not found: %s\n", lancius_cli);
         fprintf(stderr, "Build Lancius first: cd /home/magi-01/Desktop/work/projects/3344-LLMM && make -j$(nproc)\n");
         return 1;
@@ -329,6 +336,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "ERROR: failed to initialize CPU\n");
         return 1;
     }
+    cpu.alu.force_cli = alu_cli;
+    cpu.alu.single_row = full_batch ? 0 : 1;
 
     /* Load program */
     instruction_t *instrs = calloc(MAX_PROGRAM_LINES, sizeof(instruction_t));
