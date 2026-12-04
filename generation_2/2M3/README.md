@@ -44,8 +44,8 @@ handles the model.
 # Start Ollama (if not already running)
 ollama serve
 
-# Pull a model (qwen2.5:3b is the intended teacher)
-ollama pull qwen2.5:3b
+# Pull a model (qwen3.5:4b is the intended teacher)
+ollama pull qwen3.5:4b
 
 # Run 2M3 via Ollama
 python3 generation_2/2M3/solve.py --problem "Solve for x: 2x + 3 = 7"
@@ -59,7 +59,7 @@ python3 generation_2/2M3/solve.py --chat
 
 ```
 2M3 Asymmetric FDE chatbot — Ollama backend
-  Model: qwen2.5:3b
+  Model: qwen3.5:4b
   Confidence threshold θ = 0.7
   Type 'quit', 'exit', or '/quit' to exit. Type '/help' for help.
 
@@ -95,7 +95,7 @@ python3 generation_2/2M3/solve.py --problem "2x + 3 = 7"
 
 # Specify Ollama model, host, port
 python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" \
-    --ollama-model qwen2.5:3b --ollama-host localhost:11434
+    --ollama-model qwen3.5:4b --ollama-host localhost:11434
 
 # Adjust confidence threshold
 python3 generation_2/2M3/solve.py --problem "2x + 3 = 7" --threshold 0.8
