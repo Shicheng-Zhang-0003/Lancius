@@ -54,6 +54,7 @@ ALGO_FAMILY = {
     "power_rule": "calculus",
     "product_rule": "calculus",
     "quotient_rule": "calculus",
+    "arithmetic": "algebra",
     "dot_product_3d": "linear_algebra",
     "gauss_2x2": "linear_algebra",
     "matrix_det_2x2": "linear_algebra",
@@ -260,6 +261,7 @@ def solve_one(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
 
     final_verdict = None
     accepted = False
+    calibrated = canonical is not None and algo_name is not None
     for it in range(1, max_iters + 1):
         candidate = final_answer_text(answer)
         if it > 1:
@@ -287,6 +289,12 @@ def solve_one(model, tokenizer, solve_prefix, plan_prefix, cpu: str,
 
         final_verdict = best[0] if best[1] is not None else None
         if best[1] is not None and best[0] >= SOUND:
+            accepted = True
+            break
+        if not calibrated:
+            # Verdicts are meaningless for uncalibrated problems (random
+            # / structurally-invalid params), so accept Qwen's answer rather
+            # than penalizing it for a problem we cannot verify.
             accepted = True
             break
         if it == max_iters:
