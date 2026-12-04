@@ -155,3 +155,7 @@ I6_TRAINING_STATUS.md
 # tracked under generation_2/2M1/.
 generation_2/2M1/models/*
 generation_2/2M1/teacher/*
+# Generation 2 (2M2): compiled CPU artifacts and generated plans
+generation_2/2M2/bin/
+generation_2/2M2/plans/
+generation_2/2M2/__pycache__/
