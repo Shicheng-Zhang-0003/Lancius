@@ -21,6 +21,7 @@ Diagnostics go to stderr so the C side can capture only the program.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -101,9 +102,33 @@ def parse_families(text: str) -> list[str]:
     return [fam for _, fam in found][:3]
 
 
+def _cache_kwarg() -> str:
+    """transformers 5 renamed generate's past_key_values argument to cache."""
+    import transformers
+    major = int(transformers.__version__.split(".")[0])
+    return "cache" if major >= 5 else "past_key_values"
+
+
+def make_prefix_cache(model, tokenizer):
+    """Prefill the fixed system + user-header prefix once."""
+    import torch
+    prefix = (
+        "<|im_start|>system\n" + SYSTEM_PROMPT +
+        "<|im_end|>\n<|im_start|>user\n"
+    )
+    ids = tokenizer(prefix, return_tensors="pt",
+                    add_special_tokens=False).input_ids
+    with torch.inference_mode():
+        out = model(ids, use_cache=True)
+    cache = getattr(out, "cache", None)
+    if cache is None:
+        cache = getattr(out, "past_key_values", None)
+    return ids, cache
+
+
 def generate_plan(model, tokenizer, problem: str, candidate: Optional[str],
                   family: Optional[str], ensemble: bool, max_new_tokens: int,
-                  dry_run: bool = False) -> str:
+                  dry_run: bool = False, prefix_cache=None) -> str:
     """Return a 2M2 assembly plan for one problem."""
     if dry_run:
         fams = [family] if family in FAMILIES else []
@@ -122,22 +147,50 @@ def generate_plan(model, tokenizer, problem: str, candidate: Optional[str],
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user_msg},
     ]
-    prompt = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True,
-    )
-    inputs = tokenizer([prompt], return_tensors="pt")
+
     import torch  # local: dry-run must work without torch installed
+    if prefix_cache is None:
+        prefix_cache = make_prefix_cache(model, tokenizer)
+    prefix_ids, cache = prefix_cache
+
     t0 = time.time()
-    with torch.inference_mode():
-        out = model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=tokenizer.eos_token_id,
+    if cache is not None:
+        # Reuse the prefilled system prefix; only the user text is new.
+        cont = user_msg + "<|im_end|>\n<|im_start|>assistant\n"
+        cont_ids = tokenizer(cont, return_tensors="pt",
+                             add_special_tokens=False).input_ids
+        attention_mask = torch.ones(
+            1, prefix_ids.shape[1] + cont_ids.shape[1], dtype=torch.long,
         )
+        gen_kwargs = {
+            "input_ids": cont_ids,
+            "attention_mask": attention_mask,
+            "max_new_tokens": max_new_tokens,
+            "do_sample": False,
+            "pad_token_id": tokenizer.eos_token_id,
+            _cache_kwarg(): copy.deepcopy(cache),
+        }
+        with torch.inference_mode():
+            out = model.generate(**gen_kwargs)
+        prompt_len = cont_ids.shape[1]
+    else:
+        # Fallback: no usable prefix cache, prefill the full prompt.
+        prompt = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True,
+        )
+        inputs = tokenizer([prompt], return_tensors="pt")
+        with torch.inference_mode():
+            out = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+        prompt_len = inputs["input_ids"].shape[1]
+
     gen_s = time.time() - t0
     generated = tokenizer.decode(
-        out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True,
+        out[0][prompt_len:], skip_special_tokens=True,
     )
     print(f"Qwen raw ({gen_s:.2f}s): {generated.strip()!r}", file=sys.stderr)
 
@@ -168,6 +221,14 @@ def serve(sock_path: str, model, tokenizer, max_new_tokens: int,
         finally:
             probe.close()
 
+    prefix_cache = None
+    if not dry_run:
+        print("Building prefix KV cache ...", file=sys.stderr, flush=True)
+        t0 = time.time()
+        prefix_cache = make_prefix_cache(model, tokenizer)
+        print(f"Prefix cache ready in {time.time()-t0:.2f}s",
+              file=sys.stderr, flush=True)
+
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         srv.bind(sock_path)
@@ -193,7 +254,7 @@ def serve(sock_path: str, model, tokenizer, max_new_tokens: int,
                     ensemble = bool(req.get("ensemble", False))
                     plan = generate_plan(
                         model, tokenizer, problem, candidate, family,
-                        ensemble, max_new_tokens, dry_run,
+                        ensemble, max_new_tokens, dry_run, prefix_cache,
                     )
                     lines = plan.splitlines()
                     payload = f"OK {len(lines)}\n" + "".join(
