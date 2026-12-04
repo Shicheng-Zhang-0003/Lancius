@@ -14,12 +14,29 @@ typedef struct {
     long   cycles_us;     /* Execution time in microseconds */
 } alu_result_t;
 
+/* One loaded verifier, executed in-process through liblancius (opaque here). */
+typedef struct {
+    void   *graph;        /* lancius_graph* */
+    void   *sched;        /* lancius_schedule* */
+    void   *static_buf;   /* 32-byte-aligned scratch pool */
+    size_t  static_size;
+    void   *feed;         /* lancius_node* input node */
+    size_t  feed_elems;
+    void   *out;          /* lancius_node* output node (cached) */
+    double *feed_data;    /* feed_elems doubles bound as the input */
+    int     loaded;
+} alu_model_t;
+
 typedef struct {
     char    models_dir[4096];
     char    lancius_cli[4096];
 
     int     selected_family;
     int     selected_clone;
+    int     force_cli;    /* 1 = use `lancius run` subprocess instead of liblancius */
+    int     single_row;   /* 1 = shrink the 128-row batch to row 0 (rows identical) */
+
+    alu_model_t models[NUM_ALU_FAMILIES][NUM_ALU_CLONES];
 
     long    total_executions;
     long    total_cycles_us;
