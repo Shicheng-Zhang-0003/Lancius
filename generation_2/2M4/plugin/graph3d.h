@@ -13,9 +13,15 @@
  *
  * The plugin provides:
  *   graph3d_encode()   : 65-dim features → 3D graph coordinate (x, y, z)
+ *   graph3d_decode()   : 3D graph coordinate → 65-dim features (reconstruction)
  *   graph3d_sample()   : query ALU verdict at a graph coordinate
  *   graph3d_traverse() : move through graph toward verdict = +1
- *   graph3d_decode()   : 3D graph coordinate → verdict/features
+ *   graph3d_generate() : given a problem, find coordinates where verdict=+1,
+ *                        then decode back to feature vector = candidate answer
+ *   graph3d_explore()  : systematically explore graph to map high-verdict
+ *                        regions, building a "solution map"
+ *   graph3d_remember() : store verified-correct (problem, answer) pairs
+ *                        for retraining
  *
  * Memory-layout translation: maps between language space (Qwen's natural
  * language output), graph space (3D lattice coordinates), and ALU space
@@ -65,7 +71,7 @@ typedef struct {
 /* Extract family ID from 65-dim feature vector (coord 58, I7 extension). */
 int32_t graph3d_family_from_features(const double *feat, size_t feat_dim);
 
-/* Quantize problem variables from features into X bucket.
+/* Quantize problem variables from features into X bucket [0, 64).
  * Uses coords 0-49 (semantic predicate measurements) to derive a bucket. */
 int32_t graph3d_x_from_features(const double *feat, size_t feat_dim);
 
@@ -73,7 +79,10 @@ int32_t graph3d_x_from_features(const double *feat, size_t feat_dim);
 void graph3d_encode(const double *feat, size_t feat_dim,
                     graph3d_coord_t *coord);
 
-/* Decode 3D graph coordinate → 65-dim feature vector (reconstruction). */
+/* Decode 3D graph coordinate → 65-dim feature vector (reconstruction).
+ * This is the key generative operation: given a coordinate (x,y,z)
+ * that produced verdict=+1, decode back into a feature vector that
+ * represents a candidate answer. */
 void graph3d_decode(const graph3d_coord_t *coord,
                     double *feat, size_t feat_dim);
 
@@ -103,6 +112,47 @@ double graph3d_traverse(graph3d_coord_t *start,
                         float *best_confidence,
                         int max_steps);
 
+/* ---- Graph generation (the "creative" layer) ---- */
+
+/* Given a problem's feature vector, find a coordinate (x, y, z) where
+ * VERIFY returns verdict >= +1 (valid), then decode that coordinate
+ * back into a 65-dim feature vector representing a candidate answer.
+ *
+ * Returns the best verdict found, or -2.0 if no valid answer found.
+ * The decoded answer vector is written into out_vec. */
+double graph3d_generate(const graph3d_coord_t *start,
+                        const double *feat, size_t feat_dim,
+                        graph3d_coord_t *best_coord,
+                        double *out_vec, size_t out_dim,
+                        int max_steps);
+
+/* Explore the graph around a starting point, mapping regions of
+ * high verdict. Returns the number of high-verdict regions found.
+ * Stores up to max_regions coordinates in out_coords.
+ * This builds a "solution map" - a set of verified-good regions
+ * in the problem space that Qwen can navigate to. */
+int graph3d_explore(const graph3d_coord_t *start,
+                    const double *feat, size_t feat_dim,
+                    graph3d_coord_t *out_coords,
+                    int max_regions,
+                    float *out_verdicts,
+                    int max_steps_per_region);
+
+/* ---- Persistent memory (verdict → feature mapping) ---- */
+
+/* Record that a given (problem, answer) pair produced verdict=+1.
+ * This builds a corpus of verified-correct answers that can be
+ * used for retraining the ALU models (self-improvement loop). */
+void graph3d_remember(const double *problem_feat, size_t feat_dim,
+                      const graph3d_coord_t *canonical,
+                      double verdict);
+
+/* Load previously remembered solutions. Returns number loaded.
+ * Writes into out_coords/out_verdicts arrays. */
+int graph3d_recall(graph3d_coord_t *out_coords,
+                   double *out_verdicts,
+                   int max_entries);
+
 /* ---- Plugin registration ---- */
 
 /* Plugin info returned to the host. */
@@ -120,6 +170,23 @@ typedef struct {
     void     (*encode)(const double *, size_t, graph3d_coord_t *);
     void     (*decode)(const graph3d_coord_t *,
                        double *, size_t);
+    double   (*generate)(const graph3d_coord_t *,
+                         const double *, size_t,
+                         graph3d_coord_t *,
+                         double *, size_t, int);
+    int      (*explore)(const graph3d_coord_t *,
+                        const double *, size_t,
+                        graph3d_coord_t *,
+                        int max_regions,
+                        float *,
+                        int max_steps);
+    void     (*remember)(const double *problem_feat,
+                         size_t feat_dim,
+                         const graph3d_coord_t *canonical,
+                         double verdict);
+    int      (*recall)(graph3d_coord_t *out_coords,
+                       double *out_verdicts,
+                       int max_entries);
 } graph3d_plugin_t;
 
 /* Get the plugin interface table. */
