@@ -2,30 +2,39 @@
 """
 2M4 / 1I8: Graph3D-guided training for I7 verifier models.
 
-This script trains I7 verifier models WITH the 3D graph expansion plugin
-layer. Instead of training on raw 65-dim features directly, it:
+What this script really does
+----------------------------
+It trains a standard 65 -> 4096 -> 2560 -> 5 Lancius verifier, but the
+targets are produced with the 3D graph expansion layer active:
 
-1. Encodes each training feature vector to a 3D graph coordinate (x, y, z)
-   via the graph3d plugin
-2. Runs ALU verification at each coordinate via in-process liblancius
-3. Uses graph traversal to find coordinates where verdict = +1 (correct)
-4. Decodes those coordinates back into feature vectors = candidate answers
-5. Blends the original label with the graph3d-derived verdict as training target
+1. Encode each sample's 65-dim feature vector to a graph coordinate
+   (x = problem bucket, y = family, z = verdict level) via graph3d.so.
+2. Ask the in-process ALU ensemble for that sample's verdict (correct
+   family routing, ~6 ms/call instead of ~2 s via the CPU subprocess).
+3. Preserve the dataset label.  The graph verdict is only allowed to
+   *soften* the label when the two agree within --graph-margin.  When the
+   ALU disagrees strongly, the label wins.  This prevents the collapse
+   that happened when the old script blended every label with a graph
+   verdict of 0.0 (targets were halved and 7/8 models learned to answer 0).
 
-This creates a model that learns not just to verify, but to navigate
-the verification graph toward correctness - giving it generative capability.
+The graph coordinate is recorded in the stats file and is used by the 2M4
+runtime for navigation / memory, but the verifier learns from labels first.
+
+Train-time ALU teacher
+----------------------
+Use generation_2/2M1/models (the verified base I7 64-clone tree) as the
+teacher.  Do NOT use generation_1/I7/models_verified: its graph3d models
+are the corrupted outputs this script is meant to replace.
 
 Usage:
     python3 generation_2/2M4/scripts/graph3d_train.py \\
         --family algebra \\
         --corpus-dir generation_1/I7/corpus \\
-        --models-dir generation_1/I7/models_verified \\
+        --models-dir generation_2/2M1/models \\
         --graph3d-plugin generation_2/2M4/plugin/graph3d.so \\
         --alu-plugin generation_2/2M4/plugin/alu_verify_inprocess.so \\
-        --cpu-bin generation_2/2M2/bin/cpu \\
-        --output model_1i8_algebra.lancius \
-        --n-samples 5000 \
-        --epochs 20
+        --output generation_1/I7/models_verified/algebra/alu_algebra_graph3d.lancius \\
+        --n-samples 20000 --epochs 40
 """
 
 from __future__ import annotations
@@ -38,22 +47,23 @@ import subprocess
 import sys
 import tempfile
 import time
-from fractions import Fraction as F
 from typing import Optional
 
 import numpy as np
 
-TOOLS_PRM = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "..", "..", "..", "tools", "prm")
-sys.path.insert(0, TOOLS_PRM)
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 
 GRAPH3D_X_RES = 64
 GRAPH3D_Y_RES = 8
 GRAPH3D_Z_RES = 5
 NLEV = 5
 
-FAMILIES = ["algebra", "calculus", "linear_algebra", "number_theory",
-            "probability", "combinatorics", "geometry", "logic"]
+# Alphabetical order: this is the I7 family id stored at feature coord 58
+# and the order used by the 2M2 ISA.  Do not reorder.
+FAMILIES = ["algebra", "calculus", "combinatorics", "geometry",
+            "linear_algebra", "logic", "number_theory", "probability"]
+FAMILY_ID = {name: i for i, name in enumerate(FAMILIES)}
 
 LEVEL_VALUES = [-1.0, -0.5, 0.0, 0.5, 1.0]
 
@@ -67,9 +77,8 @@ class Graph3dCoord(ctypes.Structure):
 
 
 def load_plugin(plugin_path: str):
-    """Load the graph3d shared library plugin via ctypes."""
+    """Load graph3d.so (coordinate encode/decode only)."""
     lib = ctypes.CDLL(plugin_path)
-    lib.graph3d_plugin_get.restype = ctypes.POINTER(ctypes.c_void_p)
     lib.graph3d_encode.argtypes = [
         ctypes.POINTER(ctypes.c_double), ctypes.c_size_t,
         ctypes.POINTER(Graph3dCoord),
@@ -78,23 +87,17 @@ def load_plugin(plugin_path: str):
         ctypes.POINTER(Graph3dCoord),
         ctypes.POINTER(ctypes.c_double), ctypes.c_size_t,
     ]
-    lib.graph3d_traverse.argtypes = [
-        ctypes.POINTER(Graph3dCoord),
-        ctypes.POINTER(ctypes.c_double), ctypes.c_size_t,
-        ctypes.POINTER(Graph3dCoord),
-        ctypes.POINTER(ctypes.c_float), ctypes.c_int,
-    ]
-    lib.graph3d_traverse.restype = ctypes.c_double
-    # graph3d_sample is a stub in the C plugin; ALU sampling done via Python
-    # subprocess in generate_features()
     return lib
 
 
 def load_alu_plugin(plugin_path: str, models_dir: str):
-    """Load the in-process ALU verification shared library."""
+    """Load the in-process ALU bridge, sharing one graph per family.
+
+    Training only needs a teacher verdict; loading 64 independent 86 MB
+    graphs would cost ~5.5 GB per process for no benefit.  The 2M4
+    combined runtime still loads all 64 independently.
+    """
     lib = ctypes.CDLL(plugin_path)
-    lib.lancius_verify_init.argtypes = [ctypes.c_char_p]
-    lib.lancius_verify_init.restype = ctypes.c_int
     lib.lancius_verify_one.argtypes = [
         ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.c_int,
@@ -104,60 +107,41 @@ def load_alu_plugin(plugin_path: str, models_dir: str):
     lib.lancius_verify_cleanup.argtypes = []
     lib.lancius_verify_cleanup.restype = None
 
-    rc = lib.lancius_verify_init(models_dir.encode("utf-8"))
+    init_shared = getattr(lib, "lancius_verify_init_shared", None)
+    if init_shared is not None:
+        init_shared.argtypes = [ctypes.c_char_p]
+        init_shared.restype = ctypes.c_int
+        rc = init_shared(models_dir.encode("utf-8"))
+    else:
+        lib.lancius_verify_init.argtypes = [ctypes.c_char_p]
+        lib.lancius_verify_init.restype = ctypes.c_int
+        rc = lib.lancius_verify_init(models_dir.encode("utf-8"))
+
     if rc != 0:
-        raise RuntimeError(f"lancius_verify_init failed with code {rc}")
-    print(f"[2M4/1I8] ALU in-process verification initialized from {models_dir}")
+        raise RuntimeError(f"ALU init failed with code {rc}")
+    print(f"[2M4/1I8] ALU teacher initialized from {models_dir}")
     return lib
 
 
 def encode_to_graph(lib, feat: np.ndarray) -> Graph3dCoord:
-    """Encode 65-dim feature vector to 3D graph coordinate via plugin."""
     coord = Graph3dCoord()
     feat_ptr = (ctypes.c_double * len(feat))(*feat.tolist())
     lib.graph3d_encode(feat_ptr, len(feat), ctypes.byref(coord))
     return coord
 
 
-def traverse_graph(lib, start: Graph3dCoord, feat: np.ndarray,
-                   max_steps: int = 10) -> tuple[Graph3dCoord, float, float]:
-    """Traverse graph from start toward verdict = +1 via plugin."""
-    best = Graph3dCoord()
-    best_conf = ctypes.c_float(0.0)
-    feat_ptr = (ctypes.c_double * len(feat))(*feat.tolist())
-    v = lib.graph3d_traverse(
-        ctypes.byref(start), feat_ptr, len(feat),
-        ctypes.byref(best), ctypes.byref(best_conf), max_steps
-    )
-    return best, float(v), float(best_conf.value)
-
-
-def cpu_verify_inprocess(lib_alu, feat: np.ndarray, family: str) -> float:
-    """Run ALU verification via in-process liblancius (no subprocess overhead).
-
-    Much faster than subprocess (~6ms vs ~2s per sample).
-    """
-    fam_map = {0: "algebra", 1: "calculus", 2: "linear_algebra",
-               3: "number_theory", 4: "probability",
-               5: "combinatorics", 6: "geometry", 7: "logic"}
-    fam_id = int(feat[58]) if feat.shape[0] > 58 else 0
-    family_name = fam_map.get(fam_id, "algebra")
-
-    fam_idx = fam_map.get(family_name, "algebra")
-    fam_idx_list = ["algebra", "calculus", "linear_algebra", "number_theory",
-                    "probability", "combinatorics", "geometry", "logic"]
-    fam_idx = fam_idx_list.index(family_name) if family_name in fam_idx_list else 0
-
+def alu_verdict(lib_alu, feat: np.ndarray, family: str) -> Optional[float]:
+    """One ALU verdict (clone 1, correct family)."""
+    fam_idx = FAMILY_ID[family]
     feat_ptr = (ctypes.c_double * len(feat))(*feat.tolist())
     verdict = ctypes.c_double(0.0)
     confidence = ctypes.c_float(0.0)
-
     rc = lib_alu.lancius_verify_one(
         fam_idx, 1, feat_ptr, len(feat),
         ctypes.byref(verdict), ctypes.byref(confidence),
     )
     if rc != 0:
-        return 0.0
+        return None
     return float(verdict.value)
 
 
@@ -184,117 +168,183 @@ def load_corpus_split(corpus_dir: str, family: str, split: str,
 
     x_path = os.path.join(fam_dir, f"{split}.X.bin")
     t_path = os.path.join(fam_dir, f"{split}.T.bin")
-    s_path = os.path.join(fam_dir, f"{split}.S.bin")
     l_path = os.path.join(fam_dir, f"{split}.L.bin")
+    s_path = os.path.join(fam_dir, f"{split}.S.bin")
+    a_path = os.path.join(fam_dir, f"{split}.A.bin")
 
     file_size = os.path.getsize(x_path)
-    n_rows = file_size // (n_feat * 8)
+    n_total = file_size // (n_feat * 8)
+    n_rows = n_total
     if n_samples:
-        n_rows = min(n_rows, n_samples)
+        n_rows = min(n_total, n_samples)
 
-    X = np.fromfile(x_path, dtype=np.float64)[:n_rows * n_feat].reshape(n_rows, n_feat)
-    T = np.fromfile(t_path, dtype=np.int32)[:n_rows] if os.path.exists(t_path) else None
-    S = np.fromfile(s_path, dtype=np.int32)[:n_rows] if os.path.exists(s_path) else None
-    L = np.fromfile(l_path, dtype=np.int32)[:n_rows] if os.path.exists(l_path) else None
+    X_all = np.fromfile(x_path, dtype=np.float64).reshape(n_total, n_feat)
+    if n_rows < n_total:
+        # Ordered sampling would bias toward the first algorithms in the
+        # corpus; take a reproducible random subset instead.
+        rng = np.random.default_rng(20261127)
+        idx = np.sort(rng.choice(n_total, n_rows, replace=False))
+        X = X_all[idx]
+        T = (np.fromfile(t_path, dtype=np.int32)[idx]
+             if os.path.exists(t_path) else None)
+        L = (np.fromfile(l_path, dtype=np.int32)[idx]
+             if os.path.exists(l_path) else None)
+        S = (np.fromfile(s_path, dtype=np.int32)[idx]
+             if os.path.exists(s_path) else None)
+        A = (np.fromfile(a_path, dtype=np.int32)[idx]
+             if os.path.exists(a_path) else None)
+    else:
+        X = X_all
+        T = np.fromfile(t_path, dtype=np.int32) if os.path.exists(t_path) else None
+        L = np.fromfile(l_path, dtype=np.int32) if os.path.exists(l_path) else None
+        S = np.fromfile(s_path, dtype=np.int32) if os.path.exists(s_path) else None
+        A = np.fromfile(a_path, dtype=np.int32) if os.path.exists(a_path) else None
 
-    return X, T, S, L, n_rows
+    # T is the overall-verdict label and is -1 on per-step rows; L is the
+    # per-row label and is always valid.  Training must use L.
+    if L is None:
+        L = np.where(T >= 0, T, 0)
+
+    return X, T, L, S, A, n_rows
 
 
-def graph3d_augmented_targets(lib, lib_alu, X: np.ndarray, T: np.ndarray,
-                              cpu_bin: str, workdir: str,
-                              use_traverse: bool = True,
-                              blend_alpha: float = 0.5,
-                              max_steps: int = 10
-                 ) -> tuple[np.ndarray, list[dict]]:
+def load_musd(path: str) -> tuple[np.ndarray, np.ndarray]:
+    mu, sd = [], []
+    with open(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if line.startswith("MU "):
+                mu.append(float(line[3:]))
+            elif line.startswith("SD "):
+                sd.append(float(line[3:]))
+    if len(mu) < 65 or len(sd) < 65:
+        raise RuntimeError(f"{path}: expected 65 MU/SD lines")
+    mu_arr = np.asarray(mu[:65], dtype=np.float64)
+    sd_arr = np.asarray(sd[:65], dtype=np.float64)
+    sd_arr[~(sd_arr > 1e-12)] = 1.0
+    return mu_arr, sd_arr
+
+
+def normalize_rows(X: np.ndarray, mu: np.ndarray,
+                   sd: np.ndarray) -> np.ndarray:
+    """Same pinned z-score + clamp(8) used by train_i6 and feature_extractor."""
+    return np.clip((X - mu) / sd, -8.0, 8.0)
+
+
+def graph3d_targets(lib, lib_alu, X: np.ndarray, labels: np.ndarray,
+                    family: str, alpha: float = 0.85,
+                    graph_margin: float = 0.5,
+                    mu: Optional[np.ndarray] = None,
+                    sd: Optional[np.ndarray] = None):
+    """Create label-preserving graph3d targets.
+
+    target = alpha * label + (1-alpha) * alu_verdict  when |alu-label| <= margin
+    target = label                                   otherwise
+
+    X is the raw corpus array.  The ALU teacher and the graph encoder are
+    fed the pinned z-scored vector, because that is the space both the
+    exported verifier and the runtime graph3d layer operate in.
     """
-    Create graph3d-augmented training targets.
-
-    For each sample:
-    1. Encode features to graph coordinate via plugin
-    2. Sample ALU verdict at that coordinate via in-process liblancius
-    3. Optionally traverse graph toward +1 via plugin
-    4. Blend original label with graph3d verdict: target = alpha*label + (1-alpha)*graph_verdict
-
-    Returns (targets, stats)
-    """
+    if mu is None or sd is None:
+        raise RuntimeError("graph3d_targets requires pinned MU/SD")
+    Xn = normalize_rows(X, mu, sd)
     n = X.shape[0]
     targets = np.zeros(n, dtype=np.float64)
     stats = []
-
-    fam_map = {0: "algebra", 1: "calculus", 2: "linear_algebra",
-               3: "number_theory", 4: "probability",
-               5: "combinatorics", 6: "geometry", 7: "logic"}
+    agree = 0
+    used_blend = 0
 
     for i in range(n):
-        feat = X[i]
+        feat = Xn[i]
         coord = encode_to_graph(lib, feat)
+        label_v = LEVEL_VALUES[int(labels[i])]
+        alu_v = alu_verdict(lib_alu, feat, family)
+        if alu_v is None:
+            alu_v = label_v
 
-        fam_id = int(feat[58]) if feat.shape[0] > 58 else 0
-        family_name = fam_map.get(fam_id, "algebra")
-
-        # Sample ALU verdict via in-process liblancius (fast, ~6ms)
-        g_v = cpu_verify_inprocess(lib_alu, feat, family_name)
-
-        if use_traverse:
-            best_coord, best_v, best_c = traverse_graph(
-                lib, coord, feat, max_steps=max_steps
-            )
-            graph_verdict = best_v
-            graph_confidence = best_c
+        diff = abs(alu_v - label_v)
+        if diff <= graph_margin:
+            target = alpha * label_v + (1.0 - alpha) * alu_v
+            used_blend += 1
         else:
-            graph_verdict = g_v
-            graph_confidence = abs(g_v)
+            target = label_v
+        if diff <= 0.25:
+            agree += 1
 
-        label_verdict = LEVEL_VALUES[int(T[i])] if T is not None else 0.0
-
-        target = blend_alpha * label_verdict + (1.0 - blend_alpha) * graph_verdict
         targets[i] = target
-
         stats.append({
             "idx": i,
-            "label": label_verdict,
-            "graph_verdict": graph_verdict,
-            "graph_confidence": graph_confidence,
+            "label": label_v,
+            "alu_verdict": alu_v,
+            "abs_diff": diff,
             "blended_target": target,
             "coord": (coord.x, coord.y, coord.z),
         })
 
-    return targets, stats
+    return targets, stats, {
+        "agree_rate": agree / n if n else 0.0,
+        "blend_rate": used_blend / n if n else 0.0,
+    }
+
+
+def target_to_class(target: float) -> int:
+    return int(np.argmin([abs(target - v) for v in LEVEL_VALUES]))
+
+
+def reset_checkpoint_step(src: str, dst: str) -> None:
+    """Copy a train_i6 checkpoint and reset its global step / best score.
+
+    A base I7 checkpoint has already completed tens of thousands of steps.
+    train_i6 derives the starting epoch from the checkpoint step, so without
+    this patch a short fine-tune would skip every epoch.  The base files are
+    read-only here; the patched copy is temporary.
+    """
+    import struct
+
+    with open(src, "rb") as fh:
+        data = bytearray(fh.read())
+
+    # magic(4) + dims(5*8) = 44; then step(long), best(double), rng(u64)
+    if len(data) < 68:
+        raise RuntimeError(f"checkpoint too short: {src}")
+    step = struct.unpack_from("<q", data, 44)[0]
+    struct.pack_into("<q", data, 44, 0)
+    # Finite, very large: train_i6 rejects non-finite best scores.
+    struct.pack_into("<d", data, 52, 1e30)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as fh:
+        fh.write(data)
+    print(f"[2M4/1I8] resume checkpoint patched: step {step} -> 0")
 
 
 def write_augmented_corpus(out_dir: str, family: str,
                            X: np.ndarray, targets: np.ndarray,
-                           S: Optional[np.ndarray], L: Optional[np.ndarray],
+                           L_original: np.ndarray,
+                           S: Optional[np.ndarray],
                            header: dict):
+    """Write the corpus expected by train_i6.
+
+    train.L is the graph3d target class.  test.L is the *original* per-row
+    label (0..4), so the trainer's final metrics measure real accuracy
+    instead of accuracy against the easier blended targets.  test.S is
+    preserved so overall (S=0) and per-step (S>0) metrics stay separated.
+    """
     os.makedirs(out_dir, exist_ok=True)
 
     n_rows = X.shape[0]
     n_feat = X.shape[1]
-
-    # Split into train (80%) and test (20%)
     n_train = int(0.8 * n_rows)
     n_test = n_rows - n_train
 
     X_train = X[:n_train]
     X_test = X[n_train:]
-    T_aug = np.zeros(n_rows, dtype=np.int32)
-    for i in range(n_rows):
-        t = targets[i]
-        best_idx = 0
-        best_dist = abs(t - LEVEL_VALUES[0])
-        for j in range(1, NLEV):
-            dist = abs(t - LEVEL_VALUES[j])
-            if dist < best_dist:
-                best_dist = dist
-                best_idx = j
-        T_aug[i] = best_idx
-    T_train = T_aug[:n_train]
-    T_test = T_aug[n_train:]
+
+    T_target = np.array([target_to_class(t) for t in targets], dtype=np.int32)
 
     X_train.astype(np.float64).tofile(os.path.join(out_dir, "train.X.bin"))
     X_test.astype(np.float64).tofile(os.path.join(out_dir, "test.X.bin"))
-    T_train.tofile(os.path.join(out_dir, "train.T.bin"))
-    T_test.tofile(os.path.join(out_dir, "test.T.bin"))
+    T_target[:n_train].tofile(os.path.join(out_dir, "train.L.bin"))
+    L_original[n_train:].astype(np.int32).tofile(os.path.join(out_dir, "test.L.bin"))
 
     if S is not None:
         S[:n_train].tofile(os.path.join(out_dir, "train.S.bin"))
@@ -323,101 +373,108 @@ def write_augmented_corpus(out_dir: str, family: str,
         "graph3d_x_res": GRAPH3D_X_RES,
         "graph3d_y_res": GRAPH3D_Y_RES,
         "graph3d_z_res": GRAPH3D_Z_RES,
+        "train_labels": "graph3d_target",
+        "test_labels": "original_L",
     }
     with open(os.path.join(out_dir, "meta.json"), "w") as fh:
         json.dump(meta, fh, indent=2)
-
-    return out_dir
 
 
 def main():
     ap = argparse.ArgumentParser(
         description="2M4/1I8: Graph3D-guided I7 verifier training"
     )
-    ap.add_argument("--family", required=True, choices=FAMILIES,
-                    help="Verifier family to train")
-    ap.add_argument("--corpus-dir", required=True,
-                    help="Path to I7 corpus directory")
+    ap.add_argument("--family", required=True, choices=FAMILIES)
+    ap.add_argument("--corpus-dir", required=True)
     ap.add_argument("--models-dir", required=True,
-                    help="Path to I7 models directory")
-    ap.add_argument("--graph3d-plugin", required=True,
-                    help="Path to graph3d.so plugin")
-    ap.add_argument("--alu-plugin", required=True,
-                    help="Path to alu_verify_inprocess.so plugin")
-    ap.add_argument("--cpu-bin", required=True,
-                    help="Path to 2M2 CPU binary for ALU sampling")
-    ap.add_argument("--output", required=True,
-                    help="Output .lancius model path")
-    ap.add_argument("--n-samples", type=int, default=5000,
-                    help="Number of training samples (default 100, ALU sampling is slow)")
-    ap.add_argument("--epochs", type=int, default=40,
-                    help="Number of training epochs")
-    ap.add_argument("--blend-alpha", type=float, default=0.5,
-                    help="Blend: alpha*label + (1-alpha)*graph_verdict")
-    ap.add_argument("--use-traverse", action="store_true", default=True,
-                    help="Use graph traversal toward +1 as graph signal")
-    ap.add_argument("--no-traverse", action="store_true",
-                    help="Disable graph traversal (use direct sample only)")
-    ap.add_argument("--max-steps", type=int, default=10,
-                    help="Max graph traversal steps")
-    ap.add_argument("--h1", type=int, default=4096,
-                    help="Hidden layer 1 size")
-    ap.add_argument("--h2", type=int, default=2560,
-                    help="Hidden layer 2 size")
-    ap.add_argument("--batch", type=int, default=256,
-                    help="Training batch size")
-    ap.add_argument("--lr", type=float, default=0.002,
-                    help="Learning rate")
-    ap.add_argument("--seed", type=int, default=20261127,
-                    help="Random seed")
+                    help="Teacher ALU tree (use generation_2/2M1/models)")
+    ap.add_argument("--graph3d-plugin", required=True)
+    ap.add_argument("--alu-plugin", required=True)
+    ap.add_argument("--cpu-bin", default=None,
+                    help="Unused; kept for CLI compatibility")
+    ap.add_argument("--output", required=True)
+    ap.add_argument("--n-samples", type=int, default=20000)
+    ap.add_argument("--epochs", type=int, default=40)
+    ap.add_argument("--blend-alpha", type=float, default=0.85,
+                    help="Weight on the true label (default 0.85)")
+    ap.add_argument("--graph-margin", type=float, default=0.5,
+                    help="ALU may soften the label only within this distance")
+    ap.add_argument("--h1", type=int, default=4096)
+    ap.add_argument("--h2", type=int, default=2560)
+    ap.add_argument("--batch", type=int, default=256)
+    ap.add_argument("--lr", type=float, default=0.002)
+    ap.add_argument("--seed", type=int, default=20261127)
+    ap.add_argument("--threads", type=int, default=3)
+    ap.add_argument("--eval-frac", type=float, default=0.2)
+    ap.add_argument("--prepare-only", action="store_true",
+                    help="Write the augmented corpus/stats, then exit")
+    ap.add_argument("--resume-from", default=None,
+                    help="Fine-tune from a train_i6 best.bin/last.bin checkpoint")
+    ap.add_argument("--lr-min", type=float, default=0.01,
+                    help="LR floor as a fraction of --lr (1.0 = constant LR)")
+    ap.add_argument("--warmup-frac", type=float, default=0.03)
+    ap.add_argument("--mu-sd", default=None,
+                    help="Pinned I7 MU/SD file (default: <corpus-dir>/mu_sd.txt)")
+    ap.add_argument("--save-dir", default=None,
+                    help="Checkpoint dir (default: training/<family>/<output stem>)")
     args = ap.parse_args()
 
-    if args.no_traverse:
-        args.use_traverse = False
-
+    print(f"[2M4/1I8] family={args.family} (id={FAMILY_ID[args.family]})")
     print(f"[2M4/1I8] Loading graph3d plugin: {args.graph3d_plugin}")
     lib = load_plugin(args.graph3d_plugin)
-    print(f"[2M4/1I8] Plugin loaded successfully")
 
-    print(f"[2M4/1I8] Loading ALU plugin: {args.alu_plugin}")
+    print(f"[2M4/1I8] Loading ALU teacher: {args.models_dir}")
     lib_alu = load_alu_plugin(args.alu_plugin, args.models_dir)
-    print(f"[2M4/1I8] ALU plugin loaded successfully")
 
-    print(f"[2M4/1I8] Loading corpus for family: {args.family}")
-    X, T, S, L, n_total = load_corpus_split(
+    print(f"[2M4/1I8] Loading corpus for {args.family}")
+    X, T, L, S, A, _ = load_corpus_split(
         args.corpus_dir, args.family, "train", args.n_samples
     )
-    print(f"[2M4/1I8] Loaded {X.shape[0]} samples, {X.shape[1]} features")
+    if L is None:
+        raise SystemExit("corpus is missing train.L.bin")
+    print(f"[2M4/1I8] Loaded {X.shape[0]} samples x {X.shape[1]} features")
+    print(f"[2M4/1I8] Overall rows: {(S == 0).sum() if S is not None else 'n/a'}, "
+          f"step rows: {(S > 0).sum() if S is not None else 'n/a'}")
 
-    print(f"[2M4/1I8] Creating graph3d-augmented targets "
-          f"(blend_alpha={args.blend_alpha}, traverse={args.use_traverse})")
-    print(f"[2M4/1I8] ALU sampling via in-process liblancius (fast)")
+    musd_path = args.mu_sd or os.path.join(args.corpus_dir, "mu_sd.txt")
+    if not os.path.exists(musd_path):
+        raise SystemExit(f"missing pinned MU/SD file: {musd_path}")
+    mu, sd = load_musd(musd_path)
+    print(f"[2M4/1I8] Pinned MU/SD: {musd_path}")
+
+    print(f"[2M4/1I8] Creating graph3d targets "
+          f"(alpha={args.blend_alpha}, margin={args.graph_margin})")
     t0 = time.time()
-    targets, stats = graph3d_augmented_targets(
-        lib, lib_alu, X, T,
-        cpu_bin=args.cpu_bin,
-        workdir=tempfile.mkdtemp(prefix="1i8_train_"),
-        use_traverse=args.use_traverse,
-        blend_alpha=args.blend_alpha,
-        max_steps=args.max_steps,
+    targets, stats, extra = graph3d_targets(
+        lib, lib_alu, X, L, args.family,
+        alpha=args.blend_alpha, graph_margin=args.graph_margin,
+        mu=mu, sd=sd,
     )
     t1 = time.time()
-    print(f"[2M4/1I8] Graph3D target generation took {t1-t0:.1f}s")
+    print(f"[2M4/1I8] Target generation took {t1 - t0:.1f}s")
 
     label_mean = float(np.mean([s["label"] for s in stats]))
-    graph_mean = float(np.mean([s["graph_verdict"] for s in stats]))
-    target_mean = float(np.mean([s["blended_target"] for s in stats]))
-    print(f"[2M4/1I8] Label mean verdict: {label_mean:.4f}")
-    print(f"[2M4/1I8] Graph3D mean verdict: {graph_mean:.4f}")
-    print(f"[2M4/1I8] Blended target mean: {target_mean:.4f}")
+    alu_mean = float(np.mean([s["alu_verdict"] for s in stats]))
+    target_mean = float(np.mean(targets))
+    print(f"[2M4/1I8] Label mean verdict:   {label_mean:+.4f}")
+    print(f"[2M4/1I8] ALU teacher mean:      {alu_mean:+.4f}")
+    print(f"[2M4/1I8] Graph3D target mean:   {target_mean:+.4f}")
+    print(f"[2M4/1I8] ALU/label agreement:   {extra['agree_rate']:.1%}")
+    print(f"[2M4/1I8] Softened labels:       {extra['blend_rate']:.1%}")
 
     tmp_dir = tempfile.mkdtemp(prefix="1i8_corpus_")
     aug_dir = os.path.join(tmp_dir, args.family)
     write_augmented_corpus(
-        aug_dir, args.family, X, targets, S, L,
+        aug_dir, args.family, X, targets, L, S,
         {"FEAT": X.shape[1], "NCLASS": 5, "ROWS": X.shape[0]},
     )
-    print(f"[2M4/1I8] Augmented corpus written to {aug_dir}")
+    print(f"[2M4/1I8] Augmented corpus: {aug_dir}")
+
+    if args.prepare_only:
+        lib_alu.lancius_verify_cleanup()
+        print(f"[2M4/1I8] --prepare-only: stopping before training")
+        print(f"AUG_DIR={aug_dir}")
+        return
 
     trainer = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
@@ -426,56 +483,67 @@ def main():
     if not os.path.exists(trainer):
         trainer = "build/bin/train_i6"
 
-    print(f"[2M4/1I8] Training with train_i6: {args.h1} -> {args.h2} -> 5")
-    print(f"[2M4/1I8] Epochs: {args.epochs}, Batch: {args.batch}, LR: {args.lr}")
-
     os.makedirs(os.path.dirname(args.output), exist_ok=True)
-
-    save_dir = os.path.join(args.models_dir, args.family, "graph3d_train")
+    if args.save_dir:
+        save_dir = args.save_dir
+    else:
+        stem = os.path.splitext(os.path.basename(args.output))[0]
+        save_dir = os.path.join(HERE, "..", "training", args.family, stem)
+    save_dir = os.path.abspath(save_dir)
     os.makedirs(save_dir, exist_ok=True)
 
     cmd = [
-        "env", f"OMP_NUM_THREADS=3",
+        "env", f"OMP_NUM_THREADS={args.threads}",
         trainer, aug_dir,
         str(args.h1), str(args.h2), str(args.epochs), str(args.batch),
         "--seed", str(args.seed),
-        "--lr", str(args.lr), "--lr-min", "0.01", "--wd", "1e-4", "--mom", "0.9",
-        "--clip", "5.0", "--warmup-frac", "0.03", "--eval-frac", "0.5",
+        "--lr", str(args.lr), "--lr-min", str(args.lr_min),
+        "--wd", "1e-4", "--mom", "0.9",
+        "--clip", "5.0", "--warmup-frac", str(args.warmup_frac),
+        "--eval-frac", str(args.eval_frac),
         "--overall-repeat", "2", "--pos-repeat", "1",
         "--hard-negative-frac", "0", "--hard-negative-start", "2",
         "--lancius-rows", "128",
         "--export-lancius", args.output,
         "--verify-lancius",
+        "--mu-sd", musd_path,
         "--save-dir", save_dir,
     ]
+    if args.resume_from:
+        resume_path = os.path.join(
+            tempfile.mkdtemp(prefix="1i8_resume_"), "init.bin"
+        )
+        reset_checkpoint_step(args.resume_from, resume_path)
+        cmd.extend(["--resume", resume_path])
 
-    print(f"[2M4/1I8] Running train_i6 (training may take several minutes)...")
-    t0 = time.time()
-    result = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(__file__)) + "/../../..",
-                          capture_output=True, text=True, timeout=3600)
-    t1 = time.time()
+    print(f"[2M4/1I8] Training {args.h1} -> {args.h2} -> 5, "
+          f"{args.epochs} epochs, batch {args.batch}")
+    t2 = time.time()
+    result = subprocess.run(
+        cmd, cwd=os.path.dirname(os.path.abspath(__file__)) + "/../../..",
+        capture_output=True, text=True, timeout=7200,
+    )
+    t3 = time.time()
 
     if result.returncode != 0:
         print(f"[2M4/1I8] TRAINING FAILED (exit {result.returncode})")
-        print(result.stdout[-2000:] if result.stdout else "")
-        print(result.stderr[-2000:] if result.stderr else "")
+        print((result.stdout or "")[-3000:])
+        print((result.stderr or "")[-3000:])
+        lib_alu.lancius_verify_cleanup()
         sys.exit(1)
 
-    print(f"[2M4/1I8] Training complete in {t1-t0:.1f}s")
-    print(result.stdout[-1000:] if result.stdout else "")
-    print(f"[2M4/1I8] Model exported to: {args.output}")
-
-    # Cleanup ALU plugin
-    lib_alu.lancius_verify_cleanup()
+    print(f"[2M4/1I8] Training complete in {t3 - t2:.1f}s")
+    print((result.stdout or "")[-1200:])
+    print(f"[2M4/1I8] Model exported: {args.output}")
 
     stats_path = args.output.replace(".lancius", "_graph3d_stats.json")
     with open(stats_path, "w") as fh:
         json.dump({
             "family": args.family,
-            "n_samples": X.shape[0],
+            "family_id": FAMILY_ID[args.family],
+            "n_samples": int(X.shape[0]),
             "blend_alpha": args.blend_alpha,
-            "use_traverse": args.use_traverse,
-            "max_steps": args.max_steps,
+            "graph_margin": args.graph_margin,
             "epochs": args.epochs,
             "h1": args.h1,
             "h2": args.h2,
@@ -483,12 +551,17 @@ def main():
             "lr": args.lr,
             "seed": args.seed,
             "label_mean_verdict": label_mean,
-            "graph_mean_verdict": graph_mean,
+            "alu_mean_verdict": alu_mean,
             "target_mean_verdict": target_mean,
-            "training_time_s": t1 - t0,
+            "alu_label_agreement": extra["agree_rate"],
+            "softened_fraction": extra["blend_rate"],
+            "target_generation_s": t1 - t0,
+            "training_time_s": t3 - t2,
             "model_path": args.output,
         }, fh, indent=2)
-    print(f"[2M4/1I8] Stats written to {stats_path}")
+    print(f"[2M4/1I8] Stats written: {stats_path}")
+
+    lib_alu.lancius_verify_cleanup()
 
 
 if __name__ == "__main__":
