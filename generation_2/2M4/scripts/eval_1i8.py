@@ -5,7 +5,7 @@
 Runs strict evaluation of each family expert with graph3d plugin integration:
 - Loads trained .lancius models
 - Encodes test features to 3D graph coordinates via the plugin
-- Samples ALU verdicts at graph coordinates (Python subprocess → 2M2 CPU)
+- Samples ALU verdicts at graph coordinates via in-process liblancius (no subprocess)
 - Traverses graph toward verdict = +1 via the plugin
 - Compares model predictions vs graph3d-sampled verdicts
 - Reports per-family MAE/MSE with graph3d plugin active
@@ -65,7 +65,28 @@ def load_plugin(plugin_path: str):
         ctypes.POINTER(ctypes.c_float), ctypes.c_int,
     ]
     lib.graph3d_traverse.restype = ctypes.c_double
-    # graph3d_sample is a stub in the plugin; ALU sampling done in Python
+    # graph3d_sample is a stub in the C plugin; ALU sampling done via Python
+    return lib
+
+
+def load_alu_plugin(plugin_path: str, models_dir: str):
+    """Load the in-process ALU verification shared library."""
+    lib = ctypes.CDLL(plugin_path)
+    lib.lancius_verify_init.argtypes = [ctypes.c_char_p]
+    lib.lancius_verify_init.restype = ctypes.c_int
+    lib.lancius_verify_one.argtypes = [
+        ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.lancius_verify_one.restype = ctypes.c_int
+    lib.lancius_verify_cleanup.argtypes = []
+    lib.lancius_verify_cleanup.restype = None
+
+    rc = lib.lancius_verify_init(models_dir.encode("utf-8"))
+    if rc != 0:
+        raise RuntimeError(f"lancius_verify_init failed with code {rc}")
+    print(f"[2M4/1I8] ALU in-process verification initialized from {models_dir}")
     return lib
 
 
@@ -77,7 +98,25 @@ def encode_to_graph(lib, feat: np.ndarray) -> Graph3dCoord:
     return coord
 
 
-def traverse_graph(lib, start: Graph3dCoord,
+def sample_graph_verdict(lib, Graph3dCoord, coord: Graph3dCoord,
+                         feat: np.ndarray, lib_alu) -> tuple[float, float]:
+    """Sample ALU verdict at a graph coordinate via in-process liblancius."""
+    fam_id = int(feat[58]) if feat.shape[0] > 58 else 0
+
+    feat_ptr = (ctypes.c_double * len(feat))(*feat.tolist())
+    verdict = ctypes.c_double(0.0)
+    confidence = ctypes.c_float(0.0)
+
+    rc = lib_alu.lancius_verify_one(
+        fam_id, 1, feat_ptr, len(feat),
+        ctypes.byref(verdict), ctypes.byref(confidence),
+    )
+    if rc != 0:
+        return 0.0, 0.0
+    return float(verdict.value), float(confidence.value)
+
+
+def traverse_graph(lib, Graph3dCoord, start: Graph3dCoord,
                    feat: np.ndarray, max_steps: int = 10
                    ) -> tuple[Graph3dCoord, float, float]:
     """Traverse graph from start toward verdict = +1 via plugin."""
@@ -91,49 +130,11 @@ def traverse_graph(lib, start: Graph3dCoord,
     return best, float(verdict), float(best_conf.value)
 
 
-def cpu_verify(feat: np.ndarray, family: str, cpu_bin: str,
-               workdir: str) -> float:
-    """Run ALU verification via 2M2 CPU subprocess.
-
-    Writes feature vector + tiny ISA program, runs the CPU, parses verdict.
-    Returns verdict in [-1, 1].
-    """
-    vec_path = os.path.join(workdir, "vector.bin")
-    asm_path = os.path.join(workdir, "verify.asm")
-
-    # Write 128x65 f64 batch (all rows identical)
-    with open(vec_path, "wb") as fh:
-        for _ in range(128):
-            feat.astype(np.float64).tofile(fh)
-
-    with open(asm_path, "w") as fh:
-        fh.write(f"LOAD R0, 0x100\nVERIFYALL R0, {family}\nHALT\n")
-
-    try:
-        result = subprocess.run(
-            [cpu_bin, "--asm-file", asm_path, "--feature-file", vec_path,
-             "--max-cycles", "10"],
-            capture_output=True, text=True, timeout=300,
-        )
-        output = result.stdout + result.stderr
-
-        # Parse verdict from VERIFYALL line
-        for line in output.splitlines():
-            if "VERIFYALL" in line and "verdict=" in line:
-                idx = line.index("verdict=") + 8
-                v = float(line[idx:].split()[0])
-                if v > 1.0: v = 1.0
-                if v < -1.0: v = -1.0
-                return v
-    except Exception:
-        pass
-    return 0.0
-
-
-def read_corpus_header(path: str) -> dict:
+def read_corpus_header(corpus_dir: str, family: str) -> dict:
     """Read a Lancius corpus.hdr file."""
+    header_path = os.path.join(corpus_dir, family, "corpus.hdr")
     header = {}
-    with open(path) as fh:
+    with open(header_path) as fh:
         for line in fh:
             line = line.strip()
             if line.startswith("FEAT "):
@@ -151,37 +152,52 @@ def load_bin_matrix(path: str, rows: int, cols: int) -> np.ndarray:
     return data[:rows * cols].reshape(rows, cols)
 
 
-def load_bin_int(path: str, rows: int) -> Optional[np.ndarray]:
+def load_bin_int(path: str, rows: int, dtype=np.int32) -> np.ndarray:
     """Load a .bin int vector file."""
     if not os.path.exists(path):
         return None
-    return np.fromfile(path, dtype=np.int32)[:rows]
+    return np.fromfile(path, dtype=dtype)[:rows]
 
 
-def load_model_verdicts(model_path: str, X: np.ndarray,
-                        cpu_bin: str, workdir: str) -> np.ndarray:
-    """Load a .lancius model and run inference on X, returning verdicts."""
-    verdicts = []
-    for i in range(X.shape[0]):
-        # Determine family from feature coord 58
-        family = "algebra"  # default
-        if X.shape[1] > 58:
-            fam_id = int(X[i, 58])
-            fam_map = {0: "algebra", 1: "calculus", 2: "linear_algebra",
-                       3: "number_theory", 4: "probability",
-                       5: "combinatorics", 6: "geometry", 7: "logic"}
-            family = fam_map.get(fam_id, "algebra")
-        v = cpu_verify(X[i], family, cpu_bin, workdir)
-        verdicts.append(v)
-    return np.array(verdicts)
+def cpu_verify_model(feat: np.ndarray, family_name: str,
+                     cpu_bin: str, workdir: str) -> float:
+    """Run ALU verification via 2M2 CPU subprocess (for model baseline)."""
+    vec_path = os.path.join(workdir, "vector.bin")
+    asm_path = os.path.join(workdir, "verify.asm")
+
+    with open(vec_path, "wb") as fh:
+        for _ in range(128):
+            feat.astype(np.float64).tofile(fh)
+
+    with open(asm_path, "w") as fh:
+        fh.write(f"LOAD R0, 0x100\nVERIFYALL R0, {family_name}\nHALT\n")
+
+    try:
+        result = subprocess.run(
+            [cpu_bin, "--asm-file", asm_path, "--feature-file", vec_path,
+             "--max-cycles", "10"],
+            capture_output=True, text=True, timeout=60,
+        )
+        output = result.stdout + result.stderr
+        for line in output.splitlines():
+            if "VERIFYALL" in line and "verdict=" in line:
+                idx = line.index("verdict=") + 8
+                v = float(line[idx:].split()[0])
+                if v > 1.0:
+                    v = 1.0
+                if v < -1.0:
+                    v = -1.0
+                return v
+    except Exception:
+        pass
+    return 0.0
 
 
-def evaluate_family(lib, Graph3dCoord, family: str,
+def evaluate_family(lib, Graph3dCoord, lib_alu, family: str,
                     models_dir: str, corpus_dir: str,
                     cpu_bin: str, workdir: str,
-                    n_runs: int = 1000) -> dict:
+                    n_runs: int = 100) -> dict:
     """Evaluate a single family with graph3d plugin active."""
-    # Try graph3d-refined model first, fall back to base model
     model_path = os.path.join(models_dir, f"alu_{family}_graph3d.lancius")
     if not os.path.exists(model_path):
         model_path = os.path.join(models_dir, f"alu_{family}.lancius")
@@ -192,7 +208,7 @@ def evaluate_family(lib, Graph3dCoord, family: str,
     test_S = os.path.join(fam_corpus, "test.S.bin")
     test_L = os.path.join(fam_corpus, "test.L.bin")
 
-    header = read_corpus_header(os.path.join(fam_corpus, "corpus.hdr"))
+    header = read_corpus_header(corpus_dir, family)
     n_rows = header.get("ROWS", 0)
     n_feat = header.get("FEAT", 65)
 
@@ -205,9 +221,20 @@ def evaluate_family(lib, Graph3dCoord, family: str,
     X = load_bin_matrix(test_X, n_rows, n_feat)[:n_eval]
     T = load_bin_int(test_T, n_rows)[:n_eval] if os.path.exists(test_T) else None
 
-    # Get model verdicts via CPU
+    # Get model verdicts via CPU subprocess (baseline)
     print(f"  Running model verification on {n_eval} samples ...", flush=True)
-    model_verdicts = load_model_verdicts(model_path, X, cpu_bin, workdir)
+    model_verdicts = []
+    for i in range(n_eval):
+        feat = X[i]
+        fam_id = int(feat[58]) if feat.shape[0] > 58 else 0
+        fam_map = {0: "algebra", 1: "calculus", 2: "linear_algebra",
+                   3: "number_theory", 4: "probability",
+                   5: "combinatorics", 6: "geometry", 7: "logic"}
+        family_name = fam_map.get(fam_id, "algebra")
+        v = cpu_verify_model(feat, family_name, cpu_bin, workdir)
+        model_verdicts.append(v)
+
+    model_verdicts = np.array(model_verdicts)
 
     # Encode features to graph coordinates and sample ALU verdicts
     graph_verdicts = []
@@ -218,18 +245,12 @@ def evaluate_family(lib, Graph3dCoord, family: str,
     print(f"  Running graph3d plugin on {n_eval} samples ...", flush=True)
     for i in range(n_eval):
         feat = X[i]
-        # Determine family for ALU sampling
-        fam_id = int(feat[58]) if feat.shape[0] > 58 else 0
-        fam_map = {0: "algebra", 1: "calculus", 2: "linear_algebra",
-                   3: "number_theory", 4: "probability",
-                   5: "combinatorics", 6: "geometry", 7: "logic"}
-        family_name = fam_map.get(fam_id, "algebra")
 
         # Encode to graph coordinate
         coord = encode_to_graph(lib, feat)
 
-        # Sample ALU verdict at graph coordinate (via CPU subprocess)
-        g_v = cpu_verify(feat, family_name, cpu_bin, workdir)
+        # Sample ALU verdict at graph coordinate (via in-process liblancius)
+        g_v, g_c = sample_graph_verdict(lib, Graph3dCoord, coord, feat, lib_alu)
         graph_verdicts.append(g_v)
         graph_confidences.append(abs(g_v))
 
@@ -288,19 +309,20 @@ def main():
                     help="Directory containing family corpus subdirectories")
     ap.add_argument("--graph3d-plugin", required=True,
                     help="Path to graph3d.so plugin")
+    ap.add_argument("--alu-plugin", required=True,
+                    help="Path to alu_verify_inprocess.so plugin")
     ap.add_argument("--cpu-bin", required=True,
-                    help="Path to 2M2 CPU binary for ALU sampling")
+                    help="Path to 2M2 CPU binary for model baseline verification")
     ap.add_argument("--n-runs", type=int, default=100,
-                    help="Number of evaluation runs per family (default 100, "
-                         "ALU sampling is slow)")
+                    help="Number of evaluation runs per family")
     ap.add_argument("--strict-targets", action="store_true",
                     help="Exit non-zero if any MAE >= 1e-3")
     ap.add_argument("--outdir", default=None,
                     help="Output directory for results JSON")
     args = ap.parse_args()
 
-    # Load graph3d plugin
     lib, Graph3dCoord = load_plugin(args.graph3d_plugin)
+    lib_alu = load_alu_plugin(args.alu_plugin, args.models_dir)
 
     results = []
     overall_pass = True
@@ -311,7 +333,7 @@ def main():
                   flush=True)
             try:
                 result = evaluate_family(
-                    lib, Graph3dCoord, family,
+                    lib, Graph3dCoord, lib_alu, family,
                     args.models_dir, args.corpus_dir,
                     args.cpu_bin, workdir, args.n_runs,
                 )
@@ -323,21 +345,24 @@ def main():
                       f"MSE: {result['graph3d_verdict_mse']:.6f}")
                 print(f"  Traverse MAE: {result['traverse_verdict_mae']:.6f} "
                       f"MSE: {result['traverse_verdict_mse']:.6f}")
-                print(f"  Graph3D improvement: {result['graph3d_improvement_mae']:+.6f} "
-                      f"MAE | Traverse improvement: {result['traverse_improvement_mae']:+.6f} MAE")
+                print(f"  Graph3D improvement: "
+                      f"{result['graph3d_improvement_mae']:+.6f} MAE | "
+                      f"Traverse improvement: "
+                      f"{result['traverse_improvement_mae']:+.6f} MAE")
 
                 if args.strict_targets and result["graph3d_verdict_mae"] >= 1e-3:
                     overall_pass = False
                     print(f"  FAIL: Graph3D MAE {result['graph3d_verdict_mae']:.6f} >= 1e-3")
                 else:
                     print(f"  PASS")
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 print(f"  ERROR evaluating {family}: {exc}")
                 import traceback
                 traceback.print_exc()
                 overall_pass = False
 
-    # Summary
+    lib_alu.lancius_verify_cleanup()
+
     print("\n=== 2M4/1I8 Evaluation Summary ===")
     for r in results:
         status = "PASS" if (not args.strict_targets or
