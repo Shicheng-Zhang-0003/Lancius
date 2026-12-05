@@ -125,6 +125,12 @@ static int write_feature_batch(const double *feat, size_t feat_dim,
     return 0;
 }
 
+/* Alphabetical, same order as the ISA / I7 family-id at coord 58. */
+static const char *GRAPH3D_FAMILY_NAMES[GRAPH3D_Y_RES] = {
+    "algebra", "calculus", "combinatorics", "geometry",
+    "linear_algebra", "logic", "number_theory", "probability"
+};
+
 static double run_verify_at_coord(const graph3d_coord_t *coord,
                                   const double *feat, size_t feat_dim,
                                   float *confidence_out) {
@@ -134,32 +140,47 @@ static double run_verify_at_coord(const graph3d_coord_t *coord,
     for (size_t i = 0; i < n; i++) local_feat[i] = feat[i];
     graph3d_decode(coord, local_feat, 65);
 
-    /* Write feature batch */
+    int fam_idx = coord->y;
+    if (fam_idx < 0) fam_idx = 0;
+    if (fam_idx >= GRAPH3D_Y_RES) fam_idx = GRAPH3D_Y_RES - 1;
+
+    /* Write feature batch (pid + coord keeps concurrent hosts separate) */
     char vec_path[512];
-    snprintf(vec_path, sizeof(vec_path), "/tmp/graph3d_vec_%d_%d_%d.bin",
-             coord->x, coord->y, coord->z);
+    snprintf(vec_path, sizeof(vec_path),
+             "/tmp/graph3d_vec_%ld_%d_%d_%d.bin",
+             (long)getpid(), coord->x, coord->y, coord->z);
     if (write_feature_batch(local_feat, 65, vec_path) != 0) {
         if (confidence_out) *confidence_out = 0.0f;
         return 0.0;
     }
 
-    /* Write asm program */
+    /* Write asm program.  VERIFYALL takes a family *name*, not an id. */
     char asm_path[512];
-    snprintf(asm_path, sizeof(asm_path), "/tmp/graph3d_asm_%d_%d_%d.asm",
-             coord->x, coord->y, coord->z);
+    snprintf(asm_path, sizeof(asm_path),
+             "/tmp/graph3d_asm_%ld_%d_%d_%d.asm",
+             (long)getpid(), coord->x, coord->y, coord->z);
     FILE *af = fopen(asm_path, "w");
     if (!af) {
+        unlink(vec_path);
         if (confidence_out) *confidence_out = 0.0f;
         return 0.0;
     }
-    fprintf(af, "LOAD R0, 0x100\nVERIFYALL R0, %d\nHALT\n", coord->y);
+    fprintf(af, "LOAD R0, 0x100\nVERIFYALL R0, %s\nHALT\n",
+            GRAPH3D_FAMILY_NAMES[fam_idx]);
     fclose(af);
 
-    /* Run CPU binary */
+    /* Run CPU binary.  Defaults target the 2M4 64-ALU tree; both paths and
+     * the model directory can be overridden from the host environment. */
+    const char *cpu_bin = getenv("LANCIUS_CPU_BIN");
+    if (!cpu_bin || !*cpu_bin) cpu_bin = "generation_2/2M2/bin/cpu";
+    const char *models_dir = getenv("LANCIUS_MODELS_DIR");
+    if (!models_dir || !*models_dir) models_dir = "generation_2/2M4/models";
+
     char cmd[2048];
     snprintf(cmd, sizeof(cmd),
-             "%s --asm-file %s --feature-file %s --max-cycles 10 2>/dev/null",
-             "generation_2/2M2/bin/cpu", asm_path, vec_path);
+             "%s --asm-file %s --feature-file %s --models %s "
+             "--max-cycles 10 2>/dev/null",
+             cpu_bin, asm_path, vec_path, models_dir);
 
     FILE *pipe = popen(cmd, "r");
     if (!pipe) {
@@ -179,6 +200,8 @@ static double run_verify_at_coord(const graph3d_coord_t *coord,
         }
     }
     pclose(pipe);
+    unlink(asm_path);
+    unlink(vec_path);
 
     /* Parse verdict from VERIFYALL line */
     double verdict = 0.0;
