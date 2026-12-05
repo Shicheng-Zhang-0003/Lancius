@@ -74,6 +74,7 @@ build_plugin() {
 }
 
 CPU_BIN="${REPO_ROOT}/generation_2/2M2/bin/cpu"
+ALU_PLUGIN="${REPO_DIR}/plugin/alu_verify_inprocess.so"
 
 # ---------------------------------------------------------------------------
 # Train a single family WITH graph3d plugin
@@ -88,6 +89,7 @@ train_1i8_one() {
     --corpus-dir "${I7_CORPUS}" \
     --models-dir "${I7_MODELS}" \
     --graph3d-plugin "${GRAPH3D_PLUGIN}" \
+    --alu-plugin "${ALU_PLUGIN}" \
     --cpu-bin "${CPU_BIN}" \
     --output "${I7_MODELS}/${fam}/alu_${fam}_graph3d.lancius" \
     --n-samples 5000 \
@@ -121,6 +123,7 @@ train_1i8_eval() {
     --models-dir "${I7_MODELS}" \
     --corpus-dir "${I7_CORPUS}" \
     --graph3d-plugin "${GRAPH3D_PLUGIN}" \
+    --alu-plugin "${ALU_PLUGIN}" \
     --cpu-bin "${CPU_BIN}" \
     --n-runs 100 \
     --strict-targets
