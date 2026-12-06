@@ -462,19 +462,38 @@ static int claimed_final(const char* text, rat* out){
     static char buf[8192];
     size_t tl = strlen(text);
     if (tl >= sizeof(buf)) return -2;
-    /* segment: after "final answer:" if present */
+    /* segment: mirror Python re.search(r"final\s+answer\s*:\s*") exactly.
+     * The colon must follow "answer" (modulo whitespace): prose like
+     * "the final answer to the equation ... is:" is NOT a marker, and
+     * Python falls back to the whole text.  The "confidence:" cut and
+     * the first-line cut apply only inside the marker branch. */
     const char* seg = text;
-    const char* fa = ci_find(text, "final answer");
-    if (fa) {
-        const char* colon = strchr(fa, ':');
-        if (colon) seg = colon + 1;
+    int marker = 0;
+    {
+        const char* scan = text;
+        const char* fa;
+        while ((fa = ci_find(scan, "final")) != NULL) {
+            const char* q = fa + 5;
+            const char* ws0 = q;
+            while (*q==' '||*q=='\t'||*q=='\n'||*q=='\r'||*q=='\f'||*q=='\v') q++;
+            if (q == ws0) { scan = fa + 5; continue; }
+            if (ci_find(q, "answer") != q) { scan = fa + 5; continue; }
+            q += 6;
+            while (*q==' '||*q=='\t'||*q=='\n'||*q=='\r'||*q=='\f'||*q=='\v') q++;
+            if (*q == ':') { seg = q + 1; marker = 1; break; }
+            scan = fa + 5;
+        }
     }
-    /* cut at "confidence" */
     size_t seglen = strlen(seg);
-    const char* conf = ci_find(seg, "confidence");
-    if (conf) seglen = (size_t)(conf - seg);
-    /* first line only when a final-answer marker was used */
-    if (fa) {
+    if (marker) {
+        /* cut at "confidence" (Python: confidence\s*:) */
+        const char* conf = ci_find(seg, "confidence");
+        if (conf) {
+            const char* q = conf + 10;
+            while (*q==' '||*q=='\t') q++;
+            if (*q == ':') seglen = (size_t)(conf - seg);
+        }
+        /* first line only */
         const char* nl = strchr(seg, '\n');
         if (nl && (size_t)(nl - seg) < seglen) seglen = (size_t)(nl - seg);
     }
@@ -602,36 +621,40 @@ static int parse_params(int algo, const char* problem, const char* lower, rat* P
         }
         return 0; }
     case A_LINEAR: {
-        const char* eq = strchr(lower, '=');
-        if (!eq) return -1;
-        const char* x = strchr(lower, 'x');
-        if (!x || x > eq) return -1;
-        /* coefficient before x */
-        long long acoef = 1;
-        {
+        /* Mirror Python's re.search(r"(-?\d+)\s*x\s*([+-])\s*(-?\d+)\s*=\s*(-?[\d/]+)"):
+         * scan every 'x'; the coefficient digits are REQUIRED (bare "x + .."
+         * does not match in Python either), whitespace may intervene, and
+         * the first full pattern match decides (a==0 there means no parse).
+         * This matters for prefixed phrasings like "Solve for x: 4x - 7 = 13",
+         * where the first 'x' belongs to the prefix. */
+        const char* x = lower;
+        while ((x = strchr(x, 'x')) != NULL) {
             const char* s = x;
-            while (s > lower && isdigit((unsigned char)s[-1])) s--;
-            if (s < x) { const char* t = s; long long v; if (parse_u64(&t, &v) != 0) return -1; acoef = v; }
-            /* sign before digits (for "-3x" the '-' precedes digits or x) */
-            const char* pre = s;
-            if (pre > lower && (pre[-1] == '-' )) acoef = -acoef;
-            else if (pre == x && pre > lower && pre[-1] == '-') acoef = -1;
+            while (s > lower && (s[-1] == ' ' || s[-1] == '\t')) s--;
+            const char* dstart = s;
+            while (dstart > lower && isdigit((unsigned char)dstart[-1])) dstart--;
+            if (dstart == s) { x++; continue; } /* no coefficient digits */
+            long long av;
+            { const char* t = dstart; if (parse_u64(&t, &av) != 0) { x++; continue; } }
+            if (dstart > lower && dstart[-1] == '-') av = -av;
+            const char* q = x + 1; skip_ws(&q);
+            if (*q != '+' && *q != '-') { x++; continue; }
+            int bneg = (*q == '-'); q++;
+            long long bv;
+            if (parse_int_after(q, &bv, &q) != 0) { x++; continue; }
+            if (bneg) bv = -bv;
+            skip_ws(&q);
+            if (*q != '=') { x++; continue; }
+            rat c;
+            const char* cq = q + 1;
+            if (parse_rat_token(&cq, &c) != 0) { x++; continue; }
+            if (av == 0) return -1; /* first match decides, as in Python */
+            rat a = rat_int(av), b = rat_int(bv), diff, xv;
+            if (rat_sub(&diff, c, b) != 0 || rat_div(&xv, diff, a) != 0) return -1;
+            P[0] = a; P[1] = b; P[2] = c; P[3] = xv;
+            return 0;
         }
-        const char* q = x + 1; skip_ws(&q);
-        if (*q != '+' && *q != '-') return -1;
-        int bneg = (*q == '-'); q++;
-        long long bv;
-        if (parse_int_after(q, &bv, &q) != 0) return -1;
-        if (bneg) bv = -bv;
-        skip_ws(&q);
-        if (*q != '=') return -1;
-        rat c;
-        if (parse_rat_token(&(const char*){q + 1}, &c) != 0) return -1;
-        if (acoef == 0) return -1;
-        rat a = rat_int(acoef), b = rat_int(bv), diff, xv;
-        if (rat_sub(&diff, c, b) != 0 || rat_div(&xv, diff, a) != 0) return -1;
-        P[0] = a; P[1] = b; P[2] = c; P[3] = xv;
-        return 0; }
+        return -1; }
     case A_QUAD: {
         const char* eq = strstr(lower, "= 0");
         if (!eq) eq = strstr(lower, "=0");
