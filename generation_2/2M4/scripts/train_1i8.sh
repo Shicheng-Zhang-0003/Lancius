@@ -90,8 +90,16 @@ prepare() {
 }
 
 evaluate() {
-  python3 "${REPO_DIR}/scripts/eval_2m4_all.py" \
-    --models-dir "${REPO_DIR}/models" --n 200
+  # C evaluator preferred (clone-1 fast path, identical metrics);
+  # falls back to the Python evaluator if the binary is missing.
+  if [ -x "${REPO_ROOT}/build/bin/eval_batch" ]; then
+    "${REPO_ROOT}/build/bin/eval_batch" \
+      --plugin "${ALU_PLUGIN}" --models "${REPO_DIR}/models" \
+      --corpus "${I7_CORPUS}" --rows 200
+  else
+    python3 "${REPO_DIR}/scripts/eval_2m4_all.py" \
+      --models-dir "${REPO_DIR}/models" --n 200
+  fi
 }
 
 cmd="${1:-help}"

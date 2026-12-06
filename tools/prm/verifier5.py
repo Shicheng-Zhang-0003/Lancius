@@ -201,8 +201,53 @@ def level_realized(algo, params, steps, rep, struct, level):
 # the checker: measure a candidate against the known algorithm
 # ---------------------------------------------------------------------------
 
-def check(algo, params, steps, rep, struct):
-    """Return measurements. No labels here -- this is instrumentation only."""
+def _struct_metrics(algo, params, struct):
+    """(struct_ok, struct_rel, coef_err) -- shared by the Python and
+    C-accelerated check() paths (few keys; Fraction equality stays here)."""
+    struct_ok = 1
+    struct_diff = []
+    for k in algo.structure_keys:
+        want = params[k]
+        got = struct.get(k)
+        if got is None or _struct_val(got) != _struct_val(want):
+            struct_ok = 0
+            try:
+                d = float(abs(_struct_val(got) - _struct_val(want)))
+            except TypeError:
+                d = 1.0
+            struct_diff.append(min(d, 1e6))
+    struct_rel = (sum(struct_diff) / len(struct_diff)) if struct_diff else 0.0
+
+    coef_keys = [k for k in algo.structure_keys if k not in ("c", "e", "f")]
+    coef_errs = []
+    for k in coef_keys:
+        want = params[k]
+        got = struct.get(k)
+        if got is None:
+            coef_errs.append(1.0)
+            continue
+        try:
+            want_v = _struct_val(want)
+            got_v = _struct_val(got)
+            if isinstance(want_v, tuple):
+                if len(want_v) != len(got_v):
+                    coef_errs.append(1.0)
+                    continue
+                errs = []
+                for wv, gv in zip(want_v, got_v):
+                    d = abs(wv) if wv != 0 else F(1)
+                    errs.append(float(abs(gv - wv) / d))
+                coef_errs.append(min(max(errs), 1e6))
+            else:
+                denom = abs(want_v) if want_v != 0 else F(1)
+                coef_errs.append(min(float(abs(got_v - want_v) / denom), 1e6))
+        except TypeError:
+            coef_errs.append(1.0)
+    coef_err = (sum(coef_errs) / len(coef_errs)) if coef_errs else 0.0
+    return struct_ok, struct_rel, coef_err
+
+
+def _check_python(algo, params, steps, rep, struct):
     n = len(steps)
     per_step = []
     for i, s in enumerate(steps):
@@ -220,46 +265,7 @@ def check(algo, params, steps, rep, struct):
         per_step.append({"missing": False, "exact": exact, "rel": rel,
                          "logrel": _log1p(rel), "sign": sign})
 
-    # structural agreement
-    struct_ok = 1
-    struct_diff = []
-    for k in algo.structure_keys:
-        want = params[k]
-        got = struct.get(k)
-        if got is None or _struct_val(got) != _struct_val(want):
-            struct_ok = 0
-            try:
-                d = float(abs(_struct_val(got) - _struct_val(want)))
-            except TypeError:
-                d = 1.0
-            struct_diff.append(min(d, 1e6))
-    struct_rel = (sum(struct_diff) / len(struct_diff)) if struct_diff else 0.0
-
-    # coefficient accuracy: the parameters that define the equation itself
-    coef_keys = [k for k in algo.structure_keys if k not in ("c", "e", "f")]
-    coef_errs = []
-    for k in coef_keys:
-        want = params[k]
-        got = struct.get(k)
-        if got is None:
-            coef_errs.append(1.0); continue
-        try:
-            want_v = _struct_val(want)
-            got_v = _struct_val(got)
-            if isinstance(want_v, tuple):
-                # list-valued key: max relative error across elements
-                if len(want_v) != len(got_v):
-                    coef_errs.append(1.0); continue
-                errs = []
-                for wv, gv in zip(want_v, got_v):
-                    d = abs(wv) if wv != 0 else F(1)
-                    errs.append(float(abs(gv - wv) / d))
-                coef_errs.append(min(max(errs), 1e6))
-            else:
-                denom = abs(want_v) if want_v != 0 else F(1)
-                coef_errs.append(min(float(abs(got_v - want_v) / denom), 1e6))
-        except TypeError:
-            coef_errs.append(1.0)
+    struct_ok, struct_rel, coef_err = _struct_metrics(algo, params, struct)
 
     # final result
     final_exp = F(steps[-1]["value"])
@@ -286,12 +292,116 @@ def check(algo, params, steps, rep, struct):
     return {
         "per_step": per_step, "n_steps": n,
         "struct_ok": struct_ok, "struct_rel": min(struct_rel, 1e6),
-        "coef_err": (sum(coef_errs) / len(coef_errs)) if coef_errs else 0.0,
+        "coef_err": coef_err,
         "final_exact": final_exact, "final_rel": final_rel,
         "frac_exact": frac_exact, "undecidable": undecidable,
         "max_rel": max_rel, "mean_rel": mean_rel,
         "n_wrong": n_wrong, "n_missing": n_missing,
     }
+
+
+# --- C accelerator (generation_2/2M1/feature_accel.c, lancius_check_full) ---
+# Per-step arithmetic in C with exact rational equality; struct/coef
+# metrics stay in _struct_metrics above.  Falls back to _check_python
+# on any absence/failure.  Disable with LANCiUS_PRM_ACCEL=0.
+_ACCEL = None
+if not os.environ.get("LANCiUS_PRM_ACCEL") == "0":
+    try:
+        import ctypes as _ct
+
+        _root = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))
+        _lib = _ct.CDLL(os.path.join(
+            _root, "generation_2", "2M1", "feature_accel.so"))
+        _lib.lancius_check_full.argtypes = [
+            _ct.POINTER(_ct.c_longlong), _ct.POINTER(_ct.c_longlong),
+            _ct.c_size_t,
+            _ct.POINTER(_ct.c_longlong), _ct.POINTER(_ct.c_longlong),
+            _ct.POINTER(_ct.c_ubyte),
+            _ct.POINTER(_ct.c_double), _ct.POINTER(_ct.c_double),
+            _ct.POINTER(_ct.c_double), _ct.POINTER(_ct.c_ubyte),
+            _ct.POINTER(_ct.c_double),
+        ]
+        _lib.lancius_check_full.restype = _ct.c_int
+        _ACCEL = _lib
+    except Exception:  # noqa: BLE001
+        _ACCEL = None
+
+
+def _check_accel(algo, params, steps, rep, struct):
+    import ctypes as _ct
+
+    n = len(steps)
+    if n == 0:
+        return None
+    sn = (_ct.c_longlong * n)()
+    sd_ = (_ct.c_longlong * n)()
+    rn = (_ct.c_longlong * n)()
+    rd = (_ct.c_longlong * n)()
+    rp = (_ct.c_ubyte * n)()
+    LIM = 2 ** 62
+    for i, s in enumerate(steps):
+        v = F(s["value"])
+        if abs(v.numerator) > LIM or v.denominator > LIM:
+            return None
+        sn[i] = v.numerator
+        sd_[i] = v.denominator
+    for i in range(n):
+        g = rep[i] if i < len(rep) else None
+        if g is None:
+            rp[i] = 0
+            rn[i] = 0
+            rd[i] = 1
+        else:
+            gv = F(g)
+            if abs(gv.numerator) > LIM or gv.denominator > LIM:
+                return None
+            rp[i] = 1
+            rn[i] = gv.numerator
+            rd[i] = gv.denominator
+    per_rel = (_ct.c_double * n)()
+    per_log = (_ct.c_double * n)()
+    per_sign = (_ct.c_double * n)()
+    per_ex = (_ct.c_ubyte * n)()
+    agg = (_ct.c_double * 8)()
+    if _ACCEL.lancius_check_full(sn, sd_, n, rn, rd, rp,
+                                 per_rel, per_log, per_sign, per_ex,
+                                 agg) != 0:
+        return None
+    struct_ok, struct_rel, coef_err = _struct_metrics(algo, params, struct)
+    per_step = []
+    for i in range(n):
+        if not rp[i]:
+            per_step.append({"missing": True, "exact": 0, "rel": 1.0,
+                             "logrel": 0.0, "sign": 0.0})
+        else:
+            per_step.append({"missing": False, "exact": int(per_ex[i]),
+                             "rel": float(per_rel[i]),
+                             "logrel": float(per_log[i]),
+                             "sign": float(per_sign[i])})
+    return {
+        "per_step": per_step, "n_steps": n,
+        "struct_ok": struct_ok, "struct_rel": min(struct_rel, 1e6),
+        "coef_err": coef_err,
+        "final_exact": int(agg[0]), "final_rel": float(agg[1]),
+        "frac_exact": float(agg[2]), "undecidable": int(agg[3]),
+        "max_rel": float(agg[4]), "mean_rel": float(agg[5]),
+        "n_wrong": int(agg[6]), "n_missing": int(agg[7]),
+    }
+
+
+def check(algo, params, steps, rep, struct):
+    """Return measurements. No labels here -- this is instrumentation only.
+    C-accelerated when feature_accel.so is present (exact predicates;
+    rel floats may differ from the Python path by ~1ulp), else Python."""
+    if _ACCEL is not None:
+        try:
+            out = _check_accel(algo, params, steps, rep, struct)
+            if out is not None:
+                return out
+        except Exception:  # noqa: BLE001
+            pass
+    return _check_python(algo, params, steps, rep, struct)
 
 
 def _log1p(x):

@@ -232,11 +232,40 @@ def normalize_rows(X: np.ndarray, mu: np.ndarray,
     return np.clip((X - mu) / sd, -8.0, 8.0)
 
 
+def _batch_verdicts(plugin_path: str, models_dir: str, family: str,
+                    Xn: np.ndarray) -> Optional[np.ndarray]:
+    """All clone-1 verdicts via the C batch_verdicts tool (falls back
+    to None -> per-row ctypes loop in the caller)."""
+    import subprocess as _sp
+    import tempfile as _tf
+
+    binary = os.path.join(REPO, "build", "bin", "batch_verdicts")
+    if not os.path.exists(binary):
+        return None
+    try:
+        with _tf.TemporaryDirectory(prefix="bv_") as td:
+            xin = os.path.join(td, "x.bin")
+            vout = os.path.join(td, "v.bin")
+            np.ascontiguousarray(Xn, dtype=np.float64).tofile(xin)
+            r = _sp.run([binary, "--plugin", plugin_path, "--models", models_dir,
+                         "--family", str(FAMILY_ID[family]),
+                         "--in", xin, "--out", vout],
+                        capture_output=True, text=True, timeout=3600)
+            if r.returncode != 0:
+                return None
+            vs = np.fromfile(vout, dtype=np.float64)
+            return vs if len(vs) == len(Xn) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def graph3d_targets(lib, lib_alu, X: np.ndarray, labels: np.ndarray,
                     family: str, alpha: float = 0.85,
                     graph_margin: float = 0.5,
                     mu: Optional[np.ndarray] = None,
-                    sd: Optional[np.ndarray] = None):
+                    sd: Optional[np.ndarray] = None,
+                    batch_plugin: Optional[str] = None,
+                    batch_models: Optional[str] = None):
     """Create label-preserving graph3d targets.
 
     target = alpha * label + (1-alpha) * alu_verdict  when |alu-label| <= margin
@@ -250,6 +279,11 @@ def graph3d_targets(lib, lib_alu, X: np.ndarray, labels: np.ndarray,
         raise RuntimeError("graph3d_targets requires pinned MU/SD")
     Xn = normalize_rows(X, mu, sd)
     n = X.shape[0]
+    # C batch verdicts when available (identical clone-1 bridge calls,
+    # loop in C instead of Python); falls back to the per-row loop.
+    batch_vs = None
+    if batch_plugin and batch_models:
+        batch_vs = _batch_verdicts(batch_plugin, batch_models, family, Xn)
     targets = np.zeros(n, dtype=np.float64)
     stats = []
     agree = 0
@@ -260,7 +294,7 @@ def graph3d_targets(lib, lib_alu, X: np.ndarray, labels: np.ndarray,
         feat = Xn[i]
         coord = encode_to_graph(lib, feat)
         label_v = LEVEL_VALUES[int(labels[i])]
-        alu_v = alu_verdict(lib_alu, feat, family)
+        alu_v = float(batch_vs[i]) if batch_vs is not None else alu_verdict(lib_alu, feat, family)
         if alu_v is None:
             alu_v = label_v
 
@@ -449,6 +483,7 @@ def main():
         lib, lib_alu, X, L, args.family,
         alpha=args.blend_alpha, graph_margin=args.graph_margin,
         mu=mu, sd=sd,
+        batch_plugin=args.alu_plugin, batch_models=args.models_dir,
     )
     t1 = time.time()
     print(f"[2M4/1I8] Target generation took {t1 - t0:.1f}s")
