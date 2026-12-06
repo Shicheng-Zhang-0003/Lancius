@@ -1,5 +1,26 @@
 # Lancius Changelog
 
+## Unreleased
+
+**Creation-model training (`train_create`).** Every trainer in the tree
+previously trained judgement models only (classifier head + cross-entropy
++ argmax metrics). The new `train_create` trainer trains CREATION models:
+continuous outputs under an MSE objective with a linear head — conditional
+generation (context → artifact) and autoencoding (context → recreated
+context through a bottleneck). It reuses the audited components
+(`lancius_mse` autodiff VJP, `lancius_sgdm_step`, global-norm clip,
+warmup-cosine LR), applies `--seed` correctly, drops partial tail batches
+instead of target-duplicating them, selects checkpoints by validation MSE,
+and exports self-contained raw-in/raw-out `.lancius` graphs (input/output
+normalization folded into the exported weights; round-trip verified at
+~1e-15). Tested end-to-end in `tools/audit/test_train_create.py`
+(conditional test MSE 0.032 vs ~1 predict-mean baseline; autoencode
+reconstruction MSE 0.012 through a 3-wide bottleneck).
+Known boundary: autoregressive TOKEN creation remains unsupported because
+`LANCIUS_OP_EMBEDDING` backward is still stubbed in
+`src/math/lancius_autodiff.c` ("forward not yet implemented in trainer") —
+continuous creation is trainable today, sequence creation is not yet.
+
 ## V1.2-Stable (2026-12-02) — stable release of the 1.2 cycle; cross-compiler and cross-architecture hardening
 
 V1.2-Stable consolidates the `v12R2` milestone and the V1.2-RC3.x point

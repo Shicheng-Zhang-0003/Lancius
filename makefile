@@ -72,6 +72,7 @@ $(eval $(call LINK,train_i3,examples/train_i3.c,-fopenmp -lpthread))
 $(eval $(call LINK,train_i4,examples/train_i4.c,-fopenmp -lpthread))
 $(eval $(call LINK,train_i5,examples/train_i5.c,-fopenmp -lpthread))
 $(eval $(call LINK,train_i6,examples/train_i6.c,-fopenmp -lpthread))
+$(eval $(call LINK,train_create,examples/train_create.c,-fopenmp -lpthread))
 $(eval $(call LINK,eval_verifier,examples/eval_verifier.c,-fopenmp -lpthread))
 $(eval $(call LINK,train_verifier_head,examples/train_verifier_head.c,-fopenmp -lpthread))
 $(eval $(call LINK,fuzz_lancius,examples/fuzz_lancius.c,-fopenmp))
@@ -144,7 +145,7 @@ BINS = $(addprefix $(BIN)/,lancius train_mnist train_cifar10 fuzz_lancius \
         audit_fault_injection audit_despot_probe train_verifier_head \
         distill_prm800k audit_train_lib trainlib_dump audit_sandbox \
         train_micromodel eval_verifier audit_sum_axis_nd audit_train_bwd \
-        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier)
+        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create)
 
 all: $(LIB) $(BINS)
 	@echo "build ready."
@@ -180,6 +181,7 @@ help:
 	@echo "  train_verifier                 unified verifier trainer (CE, persistent graph)"
 	@echo "  train_mnist train_cifar10 train_micromodel train_verifier_head"
 	@echo "  train_i3 train_i4 train_i5 train_i6            cell-year decision-surface trainers"
+	@echo "  train_create                                   creation trainer (MSE generation/autoencode)"
 	@echo "  eval_verifier                  score a .lancius verifier"
 	@echo "  distill_prm800k                standalone PRM distiller (links nothing)"
 	@echo
