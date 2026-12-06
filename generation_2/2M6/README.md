@@ -37,7 +37,7 @@ generation_2/2M6/
 │   └── graph3d.c/.h/.so             # 2M4 translation (+2M5 multigrid traversal)
 ├── scripts/
 │   ├── prepare_2m6.sh       # build plugins, link 2M5 models, copy conformal.json
-│   ├── stress_2m6.py        # dual + graph + CU-flow tests (19 checks)
+│   ├── stress_2m6.py        # dual + graph + CU-flow + store tests (22 checks)
 │   └── stress_creation_2m6.py  # raw creation on unseen problems, live CU (measurement)
 ├── conformal.json           # copied from 2M5 (sound thresholds)
 ├── models/                  # symlinks to 2M5 dual models (gitignored)
@@ -50,7 +50,7 @@ generation_2/2M6/
 ./generation_2/2M6/scripts/prepare_2m6.sh
 python3 generation_2/2M6/solve.py --chat
 python3 generation_2/2M6/solve.py --problem "What is the gcd of 48 and 18?" --generate
-python3 generation_2/2M6/scripts/stress_2m6.py    # 19/19 PASS
+python3 generation_2/2M6/scripts/stress_2m6.py    # 22/22 PASS
 python3 generation_2/2M6/scripts/stress_creation_2m6.py   # raw creation, ~20 min live
 ```
 
@@ -84,9 +84,28 @@ claimed-final marker semantics on CU prose), now bit-exact over
 125 equivalence cases.
 
 Chat commands: `/help`, `/quit`, `/threshold`, `/verify <fam> <ans>`,
-`/create <fam> <ans>`. The CU may also emit `[VERIFY <family> <answer>]`
-tags mid-conversation; invalid verdicts trigger creation-consistency
-reporting and, when available, graph3d guided-revision hints.
+`/create <fam> <ans>`, `/generate`, `/candidates <n>`, `/rounds <n>`.
+The CU may also emit `[VERIFY <family> <answer>]` tags mid-conversation;
+invalid verdicts trigger creation-consistency reporting and, when
+available, graph3d guided-revision hints.
+
+### Full 2M3 chatbot configuration
+
+2M6's REPL is configured as the complete 2M3 chatbot, with the two
+capabilities 2M3 documented but never wired up made real:
+
+- **Tag flow** (default): CU answers conversationally, embeds
+  `[VERIFY <family> <answer>]`, verdicts are fed back mid-turn, revise
+  rounds repeat (confirm-only after an all-valid round).
+- **Generative mode**: Qwen proposes `--max-candidates` candidates,
+  the ALUs verify all, graph3d hints when all are invalid, CU confirms
+  or revises. Enter it per-session (`--chat --generate`), by toggle
+  (`/generate`), or one-shot (`/generate <problem>`) — in 2M3 this
+  mode was unreachable from the CLI/chat.
+- **Self-improvement store**: every judge-verified answer (tag or best
+  candidate, verifiable rows only) is appended as JSONL training data
+  to `chat_verified.jsonl` (gitignored; `--session-log` to redirect
+  or disable). Invalid/unverifiable verdicts store nothing.
 
 ## Honest limits
 
