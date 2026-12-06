@@ -1,39 +1,34 @@
 #!/usr/bin/env python3
 """
-2M6 — the 2M3 group rebuilt on 2M5 dual models with 2M4 graph3d translation.
+2M8 — FORCED FDE cycle on the 2M6 dual-model chatbot. NO AFDE.
 
-Architecture (three layers, each from its native generation):
-  * CU group (2M3): conversational Qwen Control Unit; [VERIFY fam ans]
-    tags intercepted mid-turn, verdicts fed back, revise rounds.
-  * Dual models (2M5): judgement clones (in-process bridge, ~60ms vs
-    2M3's ~2s CPU subprocess) + creation models (inpainting consistency).
-  * Graph translation (2M4): plugin/graph3d.so -- feature <-> (x,y,z)
-    coordinate encode/decode, multigrid+expander traversal sampling
-    VERIFYALL through the 2M2 CPU.  2M3's graph3d_guided_revision was
-    a stub returning (None, None); here it is the real thing: when a
-    candidate judges invalid, traversal searches the coordinate graph
-    for a valid region and feeds the created pattern back as a hint.
+Hard modification of 2M6: the Asymmetric FDE gate (2M4/2M5: confidence
++ verdict fast-path that skips the revision loop) is REMOVED, and the
+CU-discretion [VERIFY] tag flow (2M3/2M6) is REMOVED with it. Every
+mathematical turn runs the old full FDE cycle, forced by the system:
 
-Also fixed from 2M3: the generate-multiple path referenced an undefined
-`family_name` (NameError on use); /verify now uses the last problem in
-context instead of the command line as its problem text.
+    FETCH    CU draft answer (no tags; system extracts the claim)
+    EXECUTE  ALU ensemble verdict + creation consistency — ALWAYS
+    DECODE   accept iff verdict >= conformal sound threshold on a
+             verifiable row; unverifiable fails closed after the
+             single forced check
+    WRITEBACK forced revision prompt (verdict + creation label +
+             graph hint); loop, bounded, with cycle detection
+
+Generative mode forces every candidate through the ALUs each round.
+Judge-verified answers append to chat_verified.jsonl (2M3 store).
+Creation is advisory (oracle label in revision prompts; MSE never
+selects) — measured by scripts/stress_creation_alus_2m8.py before
+this cycle was built around it.
 
 Usage:
-    python3 generation_2/2M6/solve.py --chat
-    python3 generation_2/2M6/solve.py --chat --generate
-    python3 generation_2/2M6/solve.py --problem "Solve for x: 2x + 3 = 7"
-    python3 generation_2/2M6/solve.py --problem "gcd of 48 and 18" --generate
-    python3 generation_2/2M6/solve.py --list-algos
+    python3 generation_2/2M8/solve.py --chat
+    python3 generation_2/2M8/solve.py --chat --generate
+    python3 generation_2/2M8/solve.py --problem "gcd of 84 and 30?"
+    python3 generation_2/2M8/solve.py --problem "gcd of 84 and 30?" --generate
+    python3 generation_2/2M8/solve.py --list-algos
 
-Full 2M3-style chatbot: conversational REPL where the CU verifies
-mid-turn via [VERIFY] tags (tag flow) or proposes multiple candidates
-the ALUs all judge (generative mode, in chat via --generate,
-/generate toggle or /generate <problem> one-shots). Judge-verified
-answers are appended to the session log (chat_verified.jsonl) as
-training data — the self-improvement store documented for 2M3.
-
-Chat commands: /help /quit /exit /threshold /verify /create
-               /generate [/candidates] [/rounds]
+Chat commands: /help /quit /verify /create /generate /candidates /rounds
 """
 
 from __future__ import annotations
@@ -71,7 +66,6 @@ CPU_BIN = os.path.join(GEN2, "2M2", "bin", "cpu")
 CREATE_MASK_COORDS = (53, 57, 61)
 
 SOUND = 0.8
-DEFAULT_THETA = 0.7
 DEFAULT_OLLAMA_HOST = "localhost"
 DEFAULT_OLLAMA_PORT = 11434
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
@@ -122,65 +116,48 @@ def sound_threshold(family: Optional[str] = None) -> float:
 
 
 CU_SYSTEM = (
-    "You are the Control Unit (CU) of a 2M6 dual von Neumann CPU. Your job "
-    "is to help the user solve math problems conversationally. You have "
-    "direct control over Lancius judgement ALUs (8 families x 8 clones, "
-    "~10M params each) that score answers, creation models (~20M params "
-    "each) that recreate masked answer predicates from context, and a 3D "
-    "graph layer that searches answer-pattern space when an answer is "
-    "invalid.\n"
+    "You are the Control Unit (CU) of a 2M8 von Neumann CPU running a "
+    "FORCED FDE cycle. You draft answers; the system ALWAYS routes every "
+    "mathematical claim through Lancius judgement ALUs (8 families x 8 "
+    "clones) plus creation models that recreate masked answer predicates, "
+    "and returns a verdict after every draft. Verification is not "
+    "optional and not yours to schedule: never ask for it, never emit "
+    "verification tags. Just answer briefly and correctly; the cycle "
+    "will judge you and send you back to revise when you are wrong.\n"
     "\n"
     "YOUR RESPONSIBILITIES:\n"
-    "1. Solve math problems when asked.\n"
-    "2. Generate MULTIPLE candidate answers when you're not sure — don't just "
-    "   give one answer and hope. Propose 2-3 different approaches.\n"
-    "3. PROACTIVELY verify your answers using ALU verification — don't wait "
-    "   for the user to ask.\n"
-    "4. Embed verification requests in your replies using this exact format:\n"
-    "       [VERIFY <family> <candidate answer>]\n"
-    "   where <family> is one of: algebra, calculus, number_theory,\n"
-    "   linear_algebra, combinatorics, geometry, logic, probability.\n"
-    "5. After the system returns the ALU verdict, accept the answer if valid "
-    "   (+1), or revise it if invalid/uncertain (< +0.8). If the system "
-    "   reports a graph-search hint, use it to guide your revision.\n"
-    "6. The verdict scale is [-1, 1]: +1 = fully valid, 0 = uncertain,\n"
-    "   -1 = invalid.\n"
+    "1. Solve math problems when asked, briefly (about 150 words max).\n"
+    "2. End EVERY mathematical reply with exactly one line:\n"
+    "       Final answer: <value>\n"
+    "   then stop. The system extracts that claimed value and forces it "
+    "through the ALUs.\n"
+    "3. If a reply revises an earlier answer, change the derivation or "
+    "the value — do not repeat a rejected answer unchanged.\n"
+    "4. The verdict scale is [-1, 1]: +1 = fully valid, 0 = uncertain, "
+    "-1 = invalid. Acceptance needs the conformal sound threshold.\n"
     "\n"
-    "VERIFICATION FAMILY GUIDE:\n"
-    "  algebra          → linear equations, quadratics, arithmetic\n"
-    "  calculus         → derivatives, integrals\n"
-    "  number_theory    → GCD, modular arithmetic, primes\n"
-    "  linear_algebra   → determinants, matrices, vectors\n"
+    "CREATION:\n"
+    "- When asked to create an object with a prescribed root, zero or "
+    "value, build it in factored form so the property holds by "
+    "construction — e.g. a factor (t - t0) forces a zero at t=t0 — then "
+    "check by substitution. Never reuse components that do not satisfy "
+    "the constraint.\n"
+    "- End creation answers with 'Final answer: <the created object or "
+    "its defining value>' so the cycle can judge the claim.\n"
     "\n"
     "Example of correct behavior:\n"
     "  User: Solve 2x + 3 = 7\n"
-    "  Qwen: 2x = 4, so x = 2. [VERIFY algebra x = 2]\n"
-    "  (System returns: ALU(algebra) verdict = +1.000)\n"
-    "  Qwen: The algebra verifier confirms x = 2 is correct.\n"
-    "          Final answer: x = 2\n"
+    "  Qwen: 2x = 4, so x = 2.\n"
+    "          Final answer: 2\n"
+    "  (System returns the ALU verdict and, if invalid, sends Qwen back "
+    "to revise. If the verdict says unverifiable, no verifier covers "
+    "that problem type — keep a sound answer; revise only for a real "
+    "error you find.)\n"
     "\n"
-    "STYLE (important — long replies are truncated):\n"
-    "- Be BRIEF: about 150 words maximum unless asked for detail. Show only "
-    "the key steps, then stop.\n"
-    "- End every mathematical answer with exactly one "
-    "[VERIFY <family> <answer>] tag, then stop. Do not add text after it.\n"
-    "- CREATION: when asked to create an object with a prescribed root, "
-    "zero or value, build it in factored form so the property holds by "
-    "construction — e.g. a factor (t - t0) forces a zero at t=t0 — then "
-    "verify by substitution. Never reuse components that do not satisfy "
-    "the constraint.\n"
-    "- If a verdict says unverifiable, no verifier covers that problem "
-    "type — that is NOT a judgement that you are wrong. Keep a sound "
-    "answer; revise only if you find an actual error in it.\n"
-    "\n"
-    "Be conversational and helpful. You control the ALUs — use them to be sure "
-    "your answers are correct. Always verify mathematical answers before "
-    "giving them to the user as final."
+    "Be conversational for non-math chat. For mathematics: brief "
+    "derivation, one Final answer line, stop — the FDE cycle does the "
+    "rest."
 )
-
-VERIFY_RE = re.compile(r"\[VERIFY\s+([a-z_]+)\s+(.+?)\]",
-                       re.IGNORECASE | re.DOTALL)
-
 
 # ---------------------------------------------------------------------------
 # Ollama client (2M3 protocol)
@@ -664,195 +641,225 @@ def record_verified(store, problem, family, answer, verdict, source):
     })
 
 
-def _looks_mathematical(text: str) -> bool:
-    """Heuristic for the no-tag nudge: digits plus an equation/answer cue.
-    Greetings and small talk return False and are left alone."""
-    if not text or not any(ch.isdigit() for ch in text):
-        return False
-    low = text.lower()
-    return "=" in text or "answer" in low or "therefore" in low
+def _is_math_turn(problem: str) -> bool:
+    """Forced FDE applies to mathematical turns. Conversational turns
+    (greetings, meta-chat) take a single plain CU reply — forcing ALU
+    cycles on them would burn rounds demanding a Final answer."""
+    if any(ch.isdigit() for ch in problem):
+        return True
+    low = problem.lower()
+    keys = ("solve", "equation", "quadratic", "vector", "gcd", "slope",
+            "integral", "derivative", "factor", "root", "zero",
+            "probability", "triangle", "angle", "matrix", "determinant",
+            "series", "polygon", "polynomial", "limit", "theorem")
+    return any(k in low for k in keys)
 
 
-def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
-                    creates: Optional[CreateBridge],
-                    graph: Optional[Graph3dBridge],
-                    messages: list[dict], theta: float,
-                    max_verify_rounds: int = 3,
-                    generate_multiple: bool = False,
-                    max_candidates: int = 3,
-                    verified: Optional[list] = None,
-                    max_tokens: int = 1024) -> tuple[str, list[dict]]:
-    if generate_multiple:
-        answers = generate_multiple_answers(
-            llm, messages[-1]["content"], max_candidates)
-        response = "\n".join(f"Candidate {i+1}: {c}"
-                             for i, c in enumerate(answers))
-        messages.append({"role": "assistant", "content": response})
+def _forced_family(canonical: Optional[str], problem: str) -> str:
+    """System-side family routing (no CU discretion): canonical hint,
+    else the deterministic keyword matcher, else algebra."""
+    _algo, _params, fam_hint = canonical_info(canonical)
+    if fam_hint:
+        return fam_hint
+    algo = match_algorithm(problem)
+    if algo and algo in ALGO_FAMILY:
+        return ALGO_FAMILY[algo]
+    return "algebra"
 
-        user_msgs = [m for m in messages if m["role"] == "user"]
-        problem_text = user_msgs[-1]["content"] if user_msgs else ""
-        canonical = resolve_canonical(problem_text)
-        _algo, _params, fam_hint = canonical_info(canonical)
 
-        best_verdict = -2.0
-        best_candidate = None
-        best_vec = None
-        best_family = fam_hint or "algebra"
-        for cand in answers:
-            # FIXED (2M3 bug): family_name was undefined here.
-            fam = fam_hint or best_family
-            vec, _a, _p = build_feature_vec(canonical, problem_text, cand, fam)
-            result, _v = _verify(alus, creates, canonical, problem_text, cand, fam)
-            if result.verdict is not None and result.verdict > best_verdict:
-                best_verdict = result.verdict
-                best_candidate = cand
-                best_family = fam
-                best_vec = vec
+def fde_turn(llm: OllamaClient, alus: AluEnsemble,
+             creates: Optional[CreateBridge],
+             graph: Optional[Graph3dBridge],
+             messages: list[dict],
+             max_rounds: int = 3,
+             generate_multiple: bool = False,
+             max_candidates: int = 3,
+             verified: Optional[list] = None,
+             max_tokens: int = 1024) -> tuple[str, list[dict], dict]:
+    """One chat turn under the FORCED FDE cycle (2M8; no AFDE gate).
 
-        best_verdict_str = (f"{best_verdict:+.3f}"
-                            if best_verdict is not None and best_verdict > -2 else "n/a")
-        print(f"    Best candidate verdict: {best_verdict_str}")
-        if (best_candidate is not None and best_vec is not None
-                and best_verdict >= sound_threshold(best_family)
-                and not _is_missing(best_vec)):
-            record_verified(verified, problem_text, best_family,
-                            best_candidate, best_verdict, "generate")
-        hint = ""
-        if (best_candidate is not None and best_vec is not None
-                and best_verdict < sound_threshold(best_family)):
-            hint = _guided_hint(graph, alus, best_family, best_vec)
-        response = (
-            f"Qwen generated {len(answers)} candidates. Best verdict: "
-            f"{best_verdict_str}.{hint}\n"
-        )
-        messages[-1] = {"role": "assistant", "content": response}
-        followup = (
-            f"\n\n[Verifier results: best verdict={best_verdict_str} "
-            f"for '{best_candidate}']\n"
-            f"Based on these results, confirm your best answer or revise it. "
-            f"If the verdict is negative, provide a corrected answer. "
-            f"End with 'Final answer: ...'."
-        )
-        messages.append({"role": "user", "content": followup})
-        response = llm.generate(messages, max_tokens=max_tokens)
-        messages.append({"role": "assistant", "content": response})
-        return response, messages
+    FETCH:   CU draft (or N candidates in generative mode).
+    EXECUTE: forced ALU verdict + creation consistency on every draft,
+             every round — never skipped, never CU-optional.
+    DECODE:  accept iff verdict >= conformal sound threshold on a
+             verifiable row (coord55 clear). Unverifiable rows fail
+             closed after the single forced check (no revision chase).
+    WRITEBACK: forced revision prompt (verdict + creation label +
+             graph hint when available); loops to EXECUTE.
 
-    # Single-answer tag flow (2M3 original).
-    # Capture the turn's problem ONCE, at entry: system follow-ups are
-    # appended as user messages during the turn, so re-reading the last
-    # user message inside the loop would verify against the follow-up
-    # prompt text instead of the problem (corrupts nudge/round>=2 rows).
-    _entry_users = [m for m in messages if m["role"] == "user"]
-    entry_problem = _entry_users[-1]["content"] if _entry_users else ""
-    entry_canonical = resolve_canonical(entry_problem)
-    response = llm.generate(messages, max_tokens=max_tokens)
-    messages.append({"role": "assistant", "content": response})
+    Returns (final_text, messages, result) where result carries
+    status in {accepted, invalid, unverifiable, no-claim,
+    conversational}, the final verdict/family/claimed value, and the
+    number of EXECUTE rounds used. The returned text ends with an
+    explicit [FDE: ...] status line for mathematical turns.
+    """
+    users = [m for m in messages if m["role"] == "user"]
+    problem = users[-1]["content"] if users else ""
+    canonical = resolve_canonical(problem)
+    family = _forced_family(canonical, problem)
+    thr = sound_threshold(family)
+    result = {"status": "invalid", "verdict": None, "family": family,
+              "claimed": None, "rounds": 0, "accepted": False}
 
-    # No-tag nudge (once): small CUs often answer without emitting the
-    # [VERIFY] tag, so nothing ever gets checked. If the reply looks
-    # mathematical, ask once for the tag instead of silently finishing.
-    if not VERIFY_RE.search(response) and _looks_mathematical(response):
-        messages.append({"role": "user", "content": (
-            "\n\n[System] You did not include a verification tag. Restate "
-            "your answer briefly and end with exactly one tag: "
-            "[VERIFY <family> <answer>] using one of algebra, calculus, "
-            "linear_algebra, number_theory, probability, combinatorics, "
-            "geometry, logic. Then stop."
-        )})
-        response = llm.generate(messages, max_tokens=max_tokens)
-        messages.append({"role": "assistant", "content": response})
+    if not _is_math_turn(problem):
+        draft = llm.generate(messages, max_tokens=max_tokens)
+        messages.append({"role": "assistant", "content": draft})
+        result["status"] = "conversational"
+        return draft, messages, result
 
-    for _round in range(1, max_verify_rounds + 1):
-        tags = list(VERIFY_RE.finditer(response))
-        if not tags:
-            break
-        all_valid = True
-        all_missing = True
+    visited: set = set()
+    best_v = -2.0
+    best_cand: Optional[str] = None
+    last_draft = ""
+    gen_context = problem
 
-        for match in tags:
-            family = match.group(1).strip().lower()
-            candidate = match.group(2).strip()
+    def finish(final_text: str, status: str) -> tuple[str, list[dict], dict]:
+        result["status"] = status
+        result["accepted"] = (status == "accepted")
+        if not messages or messages[-1].get("content") != final_text:
+            messages.append({"role": "assistant", "content": final_text})
+        return final_text, messages, result
 
-            if family not in FAMILY_ID:
-                all_valid = False
-                all_missing = False
-                verdict_text = f"unknown family '{family}'"
-                print(f"    ALU: unknown family '{family}'")
-                response = response.replace(
-                    match.group(0), f"[ALU result: {verdict_text}]", 1)
+    for rnd in range(1, max_rounds + 1):
+        result["rounds"] = rnd
+
+        if generate_multiple:
+            answers = generate_multiple_answers(llm, gen_context,
+                                                max_candidates)
+            last_draft = "\n".join(f"Candidate {i+1}: {c}"
+                                   for i, c in enumerate(answers)) \
+                or "(no candidates generated)"
+            if not answers:
+                print(f"    FDE execute r{rnd}: no candidates produced")
+                if rnd == max_rounds:
+                    result["status"] = "no-claim"
+                    return finish(last_draft + "\n[FDE: NOT ACCEPTED "
+                                  "(no candidates)]", "no-claim")
+                messages.append({"role": "assistant", "content": last_draft})
+                messages.append({"role": "user", "content": (
+                    "\n\n[FDE] No usable candidates were produced. "
+                    "Generate fresh candidate answers, each ending with "
+                    "'Candidate N: <answer>'."
+                )})
+                gen_context = problem
                 continue
+            judged = []
+            for cand in answers:
+                r, vec = _verify(alus, creates, canonical, problem,
+                                 cand, family)
+                v = r.verdict if r.verdict is not None else -2.0
+                cm = (f" create_mse={r.create_mse:.4f} "
+                      f"created_oracle={r.create_label}"
+                      if r.create_mse is not None else "")
+                print(f"    FDE execute r{rnd} ({family}) "
+                      f"cand={cand[:40]!r} verdict={v:+.3f}{cm}")
+                judged.append((v, cand, r, vec))
+            v, cand, r, vec = max(judged, key=lambda t: t[0])
+            claimed = claimed_final_number(cand)
+            result["verdict"] = r.verdict
+            result["claimed"] = str(claimed) if claimed is not None else None
+            if v > best_v:
+                best_v, best_cand = v, cand
+            missing = _is_missing(vec)
+            if missing:
+                return finish(
+                    f"Final answer: {cand}\n[FDE: UNVERIFIABLE "
+                    f"(forced check verdict {v:+.3f}; no verifier covers "
+                    f"this problem type — answer NOT accepted)]",
+                    "unverifiable")
+            if v >= thr:
+                record_verified(verified, problem, family, cand, v,
+                                "generate")
+                return finish(
+                    f"Final answer: {cand}\n[FDE: ACCEPTED verdict="
+                    f"{v:+.3f} family={family} rounds={rnd}]", "accepted")
+            key = (str(claimed), family)
+            if key in visited:
+                print(f"    FDE cycle detected ({key[0]!r}); stopping")
+                break
+            visited.add(key)
+            if rnd == max_rounds:
+                break
+            hint = _guided_hint(graph, alus, family, vec)
+            messages.append({"role": "assistant", "content": last_draft})
+            messages.append({"role": "user", "content": (
+                f"\n\n[FDE verdict: best candidate '{cand}' judged "
+                f"{v:+.3f} (sound threshold {thr:.3f}); creation oracle "
+                f"label {r.create_label}.{hint} Generate fresh candidate "
+                f"answers by different approaches.]"
+            )})
+            gen_context = (f"{problem}\n\n[Previous candidates were "
+                           f"judged invalid (best verdict {v:+.3f}). "
+                           f"Try different approaches.]")
+            continue
 
-            problem_text = entry_problem
-            canonical = entry_canonical
+        # --- single-draft forced cycle ---
+        draft = llm.generate(messages, max_tokens=max_tokens)
+        last_draft = draft
+        claimed = claimed_final_number(draft)
+        if claimed is None:
+            print(f"    FDE execute r{rnd}: no claimed final answer "
+                  f"extractable — forced revision")
+            if rnd == max_rounds:
+                result["status"] = "no-claim"
+                return finish(draft + "\n[FDE: NOT ACCEPTED (no claimed "
+                              "final answer could be extracted)]", "no-claim")
+            messages.append({"role": "assistant", "content": draft})
+            messages.append({"role": "user", "content": (
+                "\n\n[FDE] No final answer could be extracted from your "
+                "reply. Restate your result and end with exactly one "
+                "line: Final answer: <value>. Then stop."
+            )})
+            continue
+        r, vec = _verify(alus, creates, canonical, problem, draft, family)
+        v = r.verdict if r.verdict is not None else -2.0
+        cm = (f" create_mse={r.create_mse:.4f} "
+              f"created_oracle={r.create_label}"
+              if r.create_mse is not None else "")
+        print(f"    FDE execute r{rnd} ({family}) verdict={v:+.3f} "
+              f"thr={thr:.3f}{cm} ({r.ms:.0f}ms)")
+        result["verdict"] = r.verdict
+        result["claimed"] = str(claimed)
+        if v > best_v:
+            best_v, best_cand = v, str(claimed)
+        missing = _is_missing(vec)
+        if missing:
+            return finish(
+                draft + f"\n[FDE: UNVERIFIABLE (forced check verdict "
+                        f"{v:+.3f}; no verifier covers this problem "
+                        f"type — answer NOT accepted)]", "unverifiable")
+        if v >= thr:
+            record_verified(verified, problem, family, draft, v, "fde")
+            return finish(
+                draft + f"\n[FDE: ACCEPTED verdict={v:+.3f} "
+                        f"family={family} rounds={rnd}]", "accepted")
+        key = (str(claimed), family)
+        if key in visited:
+            print(f"    FDE cycle detected ({key[0]!r}); stopping")
+            break
+        visited.add(key)
+        if rnd == max_rounds:
+            break
+        hint = _guided_hint(graph, alus, family, vec)
+        messages.append({"role": "assistant", "content": draft})
+        messages.append({"role": "user", "content": (
+            f"\n\n[FDE verdict: your answer {claimed} was judged "
+            f"{v:+.3f} (sound threshold {thr:.3f}); creation recreated "
+            f"oracle label {r.create_label}.{hint} Revise the answer or "
+            f"the derivation, then end with 'Final answer: <value>'.]"
+        )})
 
-            result, vec = _verify(alus, creates, canonical, problem_text,
-                                  candidate, family)
-            thr = sound_threshold(family)
-            if result.verdict is None:
-                all_valid = False
-                all_missing = False
-                verdict_text = "verification failed"
-            else:
-                v_str = f"{result.verdict:+.3f}"
-                status = "valid" if result.verdict >= thr else "invalid/uncertain"
-                missing = _is_missing(vec)
-                if not missing:
-                    all_missing = False
-                if result.verdict < thr:
-                    all_valid = False
-                elif not missing:
-                    record_verified(verified, problem_text, family,
-                                    candidate, result.verdict, "tag")
-                verdict_text = f"{status} ({v_str})"
-                if missing:
-                    verdict_text += " (unverifiable: no verifier covers this problem type)"
-                if result.create_mse is not None:
-                    verdict_text += (f" create_mse={result.create_mse:.4f} "
-                                     f"created_oracle={result.create_label}")
-                if result.verdict < thr:
-                    verdict_text += _guided_hint(graph, alus, family, vec)
-
-            print(f"    ALU({family}) verdict = {verdict_text} "
-                  f"({result.ms:.0f}ms)")
-            response = response.replace(
-                match.group(0), f"[ALU result: {verdict_text}]", 1)
-
-        messages[-1] = {"role": "assistant", "content": response}
-        if all_valid:
-            # Raw-creation stress finding: a blanket "confirm or revise"
-            # prompt talked the CU out of a verified-correct answer
-            # (det [[4,1],[2,5]]: 18 -> 1 after a +1.000 verdict).
-            followup = (
-                "\n\n[ALU results inserted above.] Every answer above was "
-                "verified VALID. Confirm your final answer exactly as "
-                "stated — do not change the answer or the derivation, and "
-                "do not introduce new candidate answers. End with "
-                "'Final answer: ...' restating the verified answer."
-            )
-        elif all_missing:
-            # Unverifiable != invalid: the judge has no algorithm for
-            # this problem type. Chasing a verdict here only garbles
-            # sound answers (creation-stress probability probe).
-            followup = (
-                "\n\n[ALU results inserted above.] The verifier cannot "
-                "judge this problem type (unverifiable is not invalid). "
-                "If your derivation is sound, keep your answer exactly; "
-                "revise only if you find an actual error in it. End with "
-                "'Final answer: ...'."
-            )
-        else:
-            followup = (
-                "\n\n[ALU results inserted above.] Based on these verdicts, "
-                "either confirm your final answer or revise it. If a verdict was "
-                "invalid or uncertain, provide a corrected answer and re-verify "
-                "if needed. Continue your response naturally."
-            )
-        messages.append({"role": "user", "content": followup})
-        response = llm.generate(messages, max_tokens=max_tokens)
-        messages.append({"role": "assistant", "content": response})
-
-    return response, messages
+    # Rounds exhausted (or cycle): release best-seen, marked NOT ACCEPTED.
+    result["verdict"] = best_v if best_v > -2.0 else None
+    if generate_multiple and best_cand is not None:
+        final = (f"Final answer: {best_cand}\n[FDE: NOT ACCEPTED "
+                 f"verdict={best_v:+.3f} family={family} "
+                 f"rounds={result['rounds']}]")
+    else:
+        final = (last_draft + f"\n[FDE: NOT ACCEPTED verdict="
+                 f"{best_v:+.3f} family={family} "
+                 f"rounds={result['rounds']}]")
+    return finish(final, "invalid")
 
 
 # ---------------------------------------------------------------------------
@@ -861,18 +868,19 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
 
 def chat_mode(llm: OllamaClient, alus: AluEnsemble,
               creates: Optional[CreateBridge],
-              graph: Optional[Graph3dBridge], theta: float,
+              graph: Optional[Graph3dBridge],
               generative: bool = False, max_candidates: int = 3,
               max_rounds: int = 3, session_log: str = "",
               max_tokens: int = 1024) -> int:
     print("=" * 60)
-    print("2M6 CU-Controlled Chatbot — Ollama + 2M5 dual ALUs + graph3d")
+    print("2M8 Forced-FDE Chatbot — Ollama CU + dual ALUs + graph3d (no AFDE)")
     print(f"  Model: {llm.model}")
     print(f"  Host:  {llm.base}")
     print(f"  ALUs:  64 judgement clones (8x8) + 8 creation models, in-process")
     print(f"  Graph: {'enabled (2M4 translation)' if graph and graph.enabled else 'disabled'}")
-    print(f"  CU:    Qwen ({llm.model}) controls when to verify")
-    print(f"  Mode:  {'GENERATIVE (multi-candidate)' if generative else 'tag (verify-revise)'}"
+    print(f"  Cycle: FORCED FDE every mathematical turn (no CU discretion, "
+          f"no fast path)")
+    print(f"  Mode:  {'GENERATIVE (multi-candidate)' if generative else 'single-draft'}"
           f"  candidates={max_candidates} rounds={max_rounds}")
     print(f"  Log:   verified answers -> {session_log or '(none)'}")
     print("=" * 60)
@@ -880,20 +888,18 @@ def chat_mode(llm: OllamaClient, alus: AluEnsemble,
     print("Commands:")
     print("  /help, ?          Show this help")
     print("  /quit, /exit      Exit the chatbot")
-    print("  /threshold <n>    Set verification threshold (default 0.7)")
-    print("  /verify <fam> <ans>  Manually trigger ALU verification")
-    print("  /create <fam> <ans>  Creation-model consistency check")
+    print("  /verify <fam> <ans>  Diagnostic: run ALU ensemble once")
+    print("  /create <fam> <ans>  Diagnostic: creation consistency check")
     print("  /generate         Toggle generative (multi-candidate) mode")
     print("  /generate <text>  One generative solve for <text>")
     print("  /candidates <n>   Candidates per generative turn (1-6)")
-    print("  /rounds <n>       Verify-revise rounds per turn (1-5)")
+    print("  /rounds <n>       Forced FDE cycles per turn (1-5)")
     print()
-    print("Talk to Qwen (the CU). Qwen can invoke ALU verification using")
-    print("  [VERIFY <family> <answer>]")
-    print("in its responses. The system will run the check and feed the")
-    print("verdict back to Qwen mid-conversation. In generative mode Qwen")
-    print("proposes several candidates, the ALUs verify all of them, and")
-    print("graph3d search hints at a valid pattern when all are invalid.")
+    print("Every mathematical reply from Qwen is forced through the ALUs:")
+    print("the system extracts its Final answer, judges it (plus creation")
+    print("consistency), accepts only on a sound verdict, and otherwise")
+    print("sends Qwen back to revise — up to the round limit. Replies end")
+    print("with an [FDE: ACCEPTED|NOT ACCEPTED|UNVERIFIABLE] status line.")
     print("Judge-verified answers are stored to the session log as")
     print("training data for future self-improvement (2M3 design).")
     print()
@@ -933,19 +939,10 @@ def chat_mode(llm: OllamaClient, alus: AluEnsemble,
             print("\nQwen: Goodbye.")
             return 0
         if user_input in ("/help", "?"):
-            print("\nQwen: I'm your CU (Control Unit). I can solve math problems")
-            print("      and verify answers using Lancius ALU verifiers. Just ask!")
-            print("      Use [VERIFY <family> <answer>] to ask me to check something.")
+            print("\nQwen: I'm your CU (Control Unit) on a forced FDE cycle. "
+                  "Ask me math; every answer I give is judged by the ALUs "
+                  "before it can be accepted. Just ask!")
             print()
-            continue
-        if user_input.startswith("/threshold"):
-            parts = user_input.split()
-            if len(parts) == 2:
-                try:
-                    theta = float(parts[1])
-                    print(f"Qwen: Threshold set to θ={theta}")
-                except ValueError:
-                    print("Qwen: Invalid threshold value.")
             continue
         if user_input.startswith("/verify") or user_input.startswith("/create"):
             is_create = user_input.startswith("/create")
@@ -996,7 +993,7 @@ def chat_mode(llm: OllamaClient, alus: AluEnsemble,
             if not rest:
                 generative = not generative
                 print(f"Qwen: Generative mode "
-                      f"{'ON (multi-candidate)' if generative else 'OFF (tag flow)'}")
+                      f"{'ON (multi-candidate)' if generative else 'OFF (single-draft)'}")
                 continue
             turn_generate = True
             user_input = rest
@@ -1014,7 +1011,7 @@ def chat_mode(llm: OllamaClient, alus: AluEnsemble,
             if len(parts) == 2:
                 try:
                     max_rounds = max(1, min(5, int(parts[1])))
-                    print(f"Qwen: Verify-revise rounds per turn = {max_rounds}")
+                    print(f"Qwen: Forced FDE cycles per turn = {max_rounds}")
                 except ValueError:
                     print("Qwen: Invalid round count.")
             continue
@@ -1023,9 +1020,9 @@ def chat_mode(llm: OllamaClient, alus: AluEnsemble,
         print(f"\nQwen: (thinking...)")
         messages.append({"role": "user", "content": user_input})
         try:
-            response, messages = process_cu_turn(
-                llm, alus, creates, graph, messages, theta,
-                max_verify_rounds=max_rounds,
+            response, messages, _res = fde_turn(
+                llm, alus, creates, graph, messages,
+                max_rounds=max_rounds,
                 generate_multiple=turn_generate,
                 max_candidates=max_candidates,
                 verified=verified, max_tokens=max_tokens)
@@ -1057,7 +1054,7 @@ def list_algos() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="2M6 — 2M3-style CU group on 2M5 dual models + 2M4 graph3d")
+        description="2M8 — forced FDE cycle (no AFDE) on 2M5 dual models + 2M4 graph3d")
     ap.add_argument("--chat", action="store_true",
                     help="interactive chatbot REPL mode (default if no problem)")
     ap.add_argument("--problem", action="append", default=None,
@@ -1068,7 +1065,7 @@ def main() -> int:
     ap.add_argument("--max-candidates", type=int, default=3,
                     help="candidates per generative turn (default 3)")
     ap.add_argument("--max-rounds", type=int, default=3,
-                    help="verify-revise rounds per tag-flow turn (default 3)")
+                    help="forced FDE cycles per turn (default 3)")
     ap.add_argument("--max-tokens", type=int, default=1024,
                     help="max tokens per CU generation (default 1024; "
                          "512 truncated derivations mid-sentence)")
@@ -1080,7 +1077,6 @@ def main() -> int:
     ap.add_argument("--ollama-host", default=DEFAULT_OLLAMA_HOST)
     ap.add_argument("--ollama-port", type=int, default=DEFAULT_OLLAMA_PORT)
     ap.add_argument("--ollama-model", default=DEFAULT_OLLAMA_MODEL)
-    ap.add_argument("--threshold", type=float, default=DEFAULT_THETA)
     ap.add_argument("--models-dir", default=MODELS_DIR)
     ap.add_argument("--alu-plugin", default=ALU_PLUGIN)
     ap.add_argument("--create-plugin", default=CREATE_PLUGIN)
@@ -1107,7 +1103,7 @@ def main() -> int:
 
     if not os.path.isdir(args.models_dir):
         print(f"ERROR: models dir not found: {args.models_dir}\n"
-              f"Run: generation_2/2M6/scripts/prepare_2m6.sh", file=sys.stderr)
+              f"Run: generation_2/2M8/scripts/prepare_2m8.sh", file=sys.stderr)
         return 2
 
     alus = AluEnsemble(models_dir=args.models_dir, plugin_path=args.alu_plugin)
@@ -1125,7 +1121,7 @@ def main() -> int:
 
     try:
         if args.chat or not args.problem:
-            return chat_mode(llm, alus, creates, graph, args.threshold,
+            return chat_mode(llm, alus, creates, graph,
                              generative=args.generate,
                              max_candidates=args.max_candidates,
                              max_rounds=args.max_rounds,
@@ -1143,9 +1139,9 @@ def main() -> int:
         ]
         verified: list = []
         try:
-            response, _ = process_cu_turn(
-                llm, alus, creates, graph, messages, args.threshold,
-                max_verify_rounds=args.max_rounds,
+            response, _, _res = fde_turn(
+                llm, alus, creates, graph, messages,
+                max_rounds=args.max_rounds,
                 generate_multiple=args.generate,
                 max_candidates=args.max_candidates,
                 verified=verified, max_tokens=args.max_tokens)
