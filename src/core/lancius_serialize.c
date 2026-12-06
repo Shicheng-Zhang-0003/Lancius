@@ -228,7 +228,7 @@ lancius_graph* lancius_graph_load(const char* path) {
 
         if (fread(&op, sizeof(uint32_t), 1, f) != 1) goto fail;
         op = ser_from_le32(op);
-        if (op > LANCIUS_OP_GELU_BWD) goto fail;
+        if (op > LANCIUS_OP_EMBEDDING_BWD) goto fail;
         if (fread(&ndim, sizeof(uint8_t), 1, f) != 1) goto fail;
         if (ndim == 0 || ndim > 4) goto fail;
         /* v12R1 fix: shape read as fixed-width uint64_t (was native size_t). */
@@ -331,6 +331,9 @@ lancius_graph* lancius_graph_load(const char* path) {
         }
         else if (op == LANCIUS_OP_CROSS_ENTROPY) {
             if (in0 && in1) n = lancius_cross_entropy(g, in0, in1);
+        }
+        else if (op == LANCIUS_OP_EMBEDDING) {
+            if (in0 && in1) n = lancius_embedding(g, in0, in1);
         }
         else if (op == LANCIUS_OP_LAYERNORM) {
             if (in0 && in1 && in2) n = lancius_layernorm(g, in0, in1, in2);
