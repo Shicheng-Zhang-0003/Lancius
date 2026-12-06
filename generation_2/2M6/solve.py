@@ -159,6 +159,20 @@ CU_SYSTEM = (
     "  Qwen: The algebra verifier confirms x = 2 is correct.\n"
     "          Final answer: x = 2\n"
     "\n"
+    "STYLE (important — long replies are truncated):\n"
+    "- Be BRIEF: about 150 words maximum unless asked for detail. Show only "
+    "the key steps, then stop.\n"
+    "- End every mathematical answer with exactly one "
+    "[VERIFY <family> <answer>] tag, then stop. Do not add text after it.\n"
+    "- CREATION: when asked to create an object with a prescribed root, "
+    "zero or value, build it in factored form so the property holds by "
+    "construction — e.g. a factor (t - t0) forces a zero at t=t0 — then "
+    "verify by substitution. Never reuse components that do not satisfy "
+    "the constraint.\n"
+    "- If a verdict says unverifiable, no verifier covers that problem "
+    "type — that is NOT a judgement that you are wrong. Keep a sound "
+    "answer; revise only if you find an actual error in it.\n"
+    "\n"
     "Be conversational and helpful. You control the ALUs — use them to be sure "
     "your answers are correct. Always verify mathematical answers before "
     "giving them to the user as final."
@@ -650,6 +664,15 @@ def record_verified(store, problem, family, answer, verdict, source):
     })
 
 
+def _looks_mathematical(text: str) -> bool:
+    """Heuristic for the no-tag nudge: digits plus an equation/answer cue.
+    Greetings and small talk return False and are left alone."""
+    if not text or not any(ch.isdigit() for ch in text):
+        return False
+    low = text.lower()
+    return "=" in text or "answer" in low or "therefore" in low
+
+
 def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
                     creates: Optional[CreateBridge],
                     graph: Optional[Graph3dBridge],
@@ -657,7 +680,8 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
                     max_verify_rounds: int = 3,
                     generate_multiple: bool = False,
                     max_candidates: int = 3,
-                    verified: Optional[list] = None) -> tuple[str, list[dict]]:
+                    verified: Optional[list] = None,
+                    max_tokens: int = 1024) -> tuple[str, list[dict]]:
     if generate_multiple:
         answers = generate_multiple_answers(
             llm, messages[-1]["content"], max_candidates)
@@ -710,19 +734,41 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
             f"End with 'Final answer: ...'."
         )
         messages.append({"role": "user", "content": followup})
-        response = llm.generate(messages, max_tokens=512)
+        response = llm.generate(messages, max_tokens=max_tokens)
         messages.append({"role": "assistant", "content": response})
         return response, messages
 
     # Single-answer tag flow (2M3 original).
-    response = llm.generate(messages, max_tokens=512)
+    # Capture the turn's problem ONCE, at entry: system follow-ups are
+    # appended as user messages during the turn, so re-reading the last
+    # user message inside the loop would verify against the follow-up
+    # prompt text instead of the problem (corrupts nudge/round>=2 rows).
+    _entry_users = [m for m in messages if m["role"] == "user"]
+    entry_problem = _entry_users[-1]["content"] if _entry_users else ""
+    entry_canonical = resolve_canonical(entry_problem)
+    response = llm.generate(messages, max_tokens=max_tokens)
     messages.append({"role": "assistant", "content": response})
+
+    # No-tag nudge (once): small CUs often answer without emitting the
+    # [VERIFY] tag, so nothing ever gets checked. If the reply looks
+    # mathematical, ask once for the tag instead of silently finishing.
+    if not VERIFY_RE.search(response) and _looks_mathematical(response):
+        messages.append({"role": "user", "content": (
+            "\n\n[System] You did not include a verification tag. Restate "
+            "your answer briefly and end with exactly one tag: "
+            "[VERIFY <family> <answer>] using one of algebra, calculus, "
+            "linear_algebra, number_theory, probability, combinatorics, "
+            "geometry, logic. Then stop."
+        )})
+        response = llm.generate(messages, max_tokens=max_tokens)
+        messages.append({"role": "assistant", "content": response})
 
     for _round in range(1, max_verify_rounds + 1):
         tags = list(VERIFY_RE.finditer(response))
         if not tags:
             break
         all_valid = True
+        all_missing = True
 
         for match in tags:
             family = match.group(1).strip().lower()
@@ -730,31 +776,37 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
 
             if family not in FAMILY_ID:
                 all_valid = False
+                all_missing = False
                 verdict_text = f"unknown family '{family}'"
                 print(f"    ALU: unknown family '{family}'")
                 response = response.replace(
                     match.group(0), f"[ALU result: {verdict_text}]", 1)
                 continue
 
-            user_msgs = [m for m in messages if m["role"] == "user"]
-            problem_text = user_msgs[-1]["content"] if user_msgs else ""
-            canonical = resolve_canonical(problem_text)
+            problem_text = entry_problem
+            canonical = entry_canonical
 
             result, vec = _verify(alus, creates, canonical, problem_text,
                                   candidate, family)
             thr = sound_threshold(family)
             if result.verdict is None:
                 all_valid = False
+                all_missing = False
                 verdict_text = "verification failed"
             else:
                 v_str = f"{result.verdict:+.3f}"
                 status = "valid" if result.verdict >= thr else "invalid/uncertain"
+                missing = _is_missing(vec)
+                if not missing:
+                    all_missing = False
                 if result.verdict < thr:
                     all_valid = False
-                elif not _is_missing(vec):
+                elif not missing:
                     record_verified(verified, problem_text, family,
                                     candidate, result.verdict, "tag")
                 verdict_text = f"{status} ({v_str})"
+                if missing:
+                    verdict_text += " (unverifiable: no verifier covers this problem type)"
                 if result.create_mse is not None:
                     verdict_text += (f" create_mse={result.create_mse:.4f} "
                                      f"created_oracle={result.create_label}")
@@ -778,6 +830,17 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
                 "do not introduce new candidate answers. End with "
                 "'Final answer: ...' restating the verified answer."
             )
+        elif all_missing:
+            # Unverifiable != invalid: the judge has no algorithm for
+            # this problem type. Chasing a verdict here only garbles
+            # sound answers (creation-stress probability probe).
+            followup = (
+                "\n\n[ALU results inserted above.] The verifier cannot "
+                "judge this problem type (unverifiable is not invalid). "
+                "If your derivation is sound, keep your answer exactly; "
+                "revise only if you find an actual error in it. End with "
+                "'Final answer: ...'."
+            )
         else:
             followup = (
                 "\n\n[ALU results inserted above.] Based on these verdicts, "
@@ -786,7 +849,7 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
                 "if needed. Continue your response naturally."
             )
         messages.append({"role": "user", "content": followup})
-        response = llm.generate(messages, max_tokens=512)
+        response = llm.generate(messages, max_tokens=max_tokens)
         messages.append({"role": "assistant", "content": response})
 
     return response, messages
@@ -800,7 +863,8 @@ def chat_mode(llm: OllamaClient, alus: AluEnsemble,
               creates: Optional[CreateBridge],
               graph: Optional[Graph3dBridge], theta: float,
               generative: bool = False, max_candidates: int = 3,
-              max_rounds: int = 3, session_log: str = "") -> int:
+              max_rounds: int = 3, session_log: str = "",
+              max_tokens: int = 1024) -> int:
     print("=" * 60)
     print("2M6 CU-Controlled Chatbot — Ollama + 2M5 dual ALUs + graph3d")
     print(f"  Model: {llm.model}")
@@ -964,7 +1028,7 @@ def chat_mode(llm: OllamaClient, alus: AluEnsemble,
                 max_verify_rounds=max_rounds,
                 generate_multiple=turn_generate,
                 max_candidates=max_candidates,
-                verified=verified)
+                verified=verified, max_tokens=max_tokens)
         except Exception as exc:  # noqa: BLE001
             print(f"Qwen: Error: {exc}")
             messages.pop()
@@ -1005,6 +1069,9 @@ def main() -> int:
                     help="candidates per generative turn (default 3)")
     ap.add_argument("--max-rounds", type=int, default=3,
                     help="verify-revise rounds per tag-flow turn (default 3)")
+    ap.add_argument("--max-tokens", type=int, default=1024,
+                    help="max tokens per CU generation (default 1024; "
+                         "512 truncated derivations mid-sentence)")
     ap.add_argument("--session-log",
                     default=os.path.join(HERE, "chat_verified.jsonl"),
                     help="append judge-verified answers here as training data "
@@ -1062,7 +1129,8 @@ def main() -> int:
                              generative=args.generate,
                              max_candidates=args.max_candidates,
                              max_rounds=args.max_rounds,
-                             session_log=args.session_log)
+                             session_log=args.session_log,
+                             max_tokens=args.max_tokens)
 
         problem = args.problem[0]
         print(f"Problem: {problem}")
@@ -1080,7 +1148,7 @@ def main() -> int:
                 max_verify_rounds=args.max_rounds,
                 generate_multiple=args.generate,
                 max_candidates=args.max_candidates,
-                verified=verified)
+                verified=verified, max_tokens=args.max_tokens)
         except Exception as exc:  # noqa: BLE001
             print(f"Qwen: Error: {exc}", file=sys.stderr)
             return 1
