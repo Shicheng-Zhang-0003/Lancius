@@ -59,10 +59,11 @@ GRAPH3D_Y_RES = 8
 GRAPH3D_Z_RES = 5
 NLEV = 5
 
-# Alphabetical order: this is the I7 family id stored at feature coord 58
-# and the order used by the 2M2 ISA.  Do not reorder.
-FAMILIES = ["algebra", "calculus", "combinatorics", "geometry",
-            "linear_algebra", "logic", "number_theory", "probability"]
+# Canonical I7 corpus order: this is the family id stored at feature
+# coord 58, the 2M2 ISA order and the ALU-bridge routing index.  Do not
+# reorder (it was previously -- incorrectly -- alphabetical here).
+FAMILIES = ["algebra", "calculus", "linear_algebra", "number_theory",
+            "probability", "combinatorics", "geometry", "logic"]
 FAMILY_ID = {name: i for i, name in enumerate(FAMILIES)}
 
 LEVEL_VALUES = [-1.0, -0.5, 0.0, 0.5, 1.0]
@@ -253,6 +254,7 @@ def graph3d_targets(lib, lib_alu, X: np.ndarray, labels: np.ndarray,
     stats = []
     agree = 0
     used_blend = 0
+    coord_family_mismatches = 0
 
     for i in range(n):
         feat = Xn[i]
@@ -271,6 +273,9 @@ def graph3d_targets(lib, lib_alu, X: np.ndarray, labels: np.ndarray,
         if diff <= 0.25:
             agree += 1
 
+        if coord.y != FAMILY_ID[family]:
+            coord_family_mismatches += 1
+
         targets[i] = target
         stats.append({
             "idx": i,
@@ -284,6 +289,9 @@ def graph3d_targets(lib, lib_alu, X: np.ndarray, labels: np.ndarray,
     return targets, stats, {
         "agree_rate": agree / n if n else 0.0,
         "blend_rate": used_blend / n if n else 0.0,
+        # graph3d_encode must recover this family's I7 id from coord 58;
+        # nonzero here means the encode/family-order contract regressed.
+        "coord_family_mismatches": coord_family_mismatches,
     }
 
 
@@ -555,6 +563,7 @@ def main():
             "target_mean_verdict": target_mean,
             "alu_label_agreement": extra["agree_rate"],
             "softened_fraction": extra["blend_rate"],
+            "coord_family_mismatches": extra["coord_family_mismatches"],
             "target_generation_s": t1 - t0,
             "training_time_s": t3 - t2,
             "model_path": args.output,

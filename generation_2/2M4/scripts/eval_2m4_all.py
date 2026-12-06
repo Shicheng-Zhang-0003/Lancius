@@ -41,8 +41,9 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 
-FAMILIES = ["algebra", "calculus", "combinatorics", "geometry",
-            "linear_algebra", "logic", "number_theory", "probability"]
+# Canonical I7 corpus order == bridge routing index == coord-58 family id.
+FAMILIES = ["algebra", "calculus", "linear_algebra", "number_theory",
+            "probability", "combinatorics", "geometry", "logic"]
 FAMILY_ID = {name: i for i, name in enumerate(FAMILIES)}
 LEVELS = np.array([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=np.float64)
 

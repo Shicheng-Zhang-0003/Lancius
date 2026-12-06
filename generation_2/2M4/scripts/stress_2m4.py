@@ -10,7 +10,9 @@ Checks, in order:
                    agree with each other.
   3. Accuracy    : per-family corpus accuracy / MAE on held-out rows,
                    using the same pinned z-score as training.
-  4. AFDE gates  : fast path accepts a confident + sound answer; low
+  4. Soundness   : correct final answers pass; intermediate step values
+                   (e.g. 12 for gcd(48,18)) and unverifiable problems do not.
+  5. AFDE gates  : fast path accepts a confident + sound answer; low
                    confidence and unsound verdicts trigger the full FDE
                    revision loop and recover the correct answer.
   5. Generative  : candidate generation picks the highest-verdict answer.
@@ -44,7 +46,7 @@ from eval_2m4_all import (  # noqa: E402
     FAMILIES, FAMILY_ID, LEVELS, load_musd, load_split, metrics,
 )
 from solve import (  # noqa: E402
-    DEFAULT_THETA, AluEnsemble, GraphMemory, solve_one_afde,
+    DEFAULT_THETA, AluEnsemble, GraphMemory, build_features, solve_one_afde,
 )
 
 MODELS_DIR = os.path.join(REPO, "generation_2", "2M4", "models")
@@ -59,11 +61,16 @@ BAD_ANSWER = "7"
 class Results:
     def __init__(self):
         self.items: list[tuple[str, bool, str]] = []
+        self.warnings: list[tuple[str, str]] = []
 
     def add(self, name: str, ok: bool, detail: str = "") -> None:
         self.items.append((name, bool(ok), detail))
         mark = "PASS" if ok else "FAIL"
         print(f"  [{mark}] {name}" + (f" — {detail}" if detail else ""))
+
+    def warn(self, name: str, detail: str = "") -> None:
+        self.warnings.append((name, detail))
+        print(f"  [WARN] {name}" + (f" — {detail}" if detail else ""))
 
     def ok(self) -> bool:
         return all(ok for _, ok, _ in self.items)
@@ -96,7 +103,7 @@ class FakeLLM:
         return [family_hint or "number_theory"]
 
     def revise(self, problem: str, previous: str, verdict: float,
-               family: str, expected=None) -> str:
+               family: str) -> str:
         self.revisions += 1
         return self._fmt(self.revision, 0.95)
 
@@ -133,6 +140,18 @@ def run_gate_tests(alus: AluEnsemble, res: Results) -> None:
     llm = FakeLLM(BAD_ANSWER, 0.95, revision=GOOD_ANSWER)
     r = run(llm)
     res.add("gate/bad-answer+confidence->FDE revise",
+            r["fde_triggered"] and r["accepted"]
+            and r["final"].strip() == GOOD_ANSWER and llm.revisions >= 1,
+            f"final={r['final']!r} revisions={llm.revisions} "
+            f"verdict={r['verdict']:+.3f}")
+
+    # Regression: 12 is gcd(48,18)'s first remainder (an intermediate step
+    # value), NOT its gcd.  The old extractor accepted any number matching
+    # any step, so "12" passed the ALU gate with +1.000.  It must now be
+    # rejected and revised.
+    llm = FakeLLM("12", 0.95, revision=GOOD_ANSWER)
+    r = run(llm)
+    res.add("gate/intermediate-value 12 ->FDE revise",
             r["fde_triggered"] and r["accepted"]
             and r["final"].strip() == GOOD_ANSWER and llm.revisions >= 1,
             f"final={r['final']!r} revisions={llm.revisions} "
@@ -217,6 +236,18 @@ def main() -> int:
             f"{64 - len(missing)}/64 files, {len(uniq)} distinct payloads")
     if missing:
         res.add("missing paths", False, ", ".join(missing[:4]))
+    if len(uniq) < 64:
+        detail = (f"{len(uniq)} distinct payload(s) aliased into 64 clone "
+                  f"slots; clone median is a single model repeated, not an "
+                  f"independent ensemble")
+        if os.environ.get("LANCIUS_REQUIRE_DISTINCT_CLONES") == "1":
+            res.add("clone payloads distinct", False, detail)
+        else:
+            res.warn("clone payloads distinct", detail +
+                     " (set LANCIUS_REQUIRE_DISTINCT_CLONES=1 to fail)")
+    else:
+        res.add("clone payloads distinct", True,
+                "64 distinct payloads")
 
     # One family vector for clone consistency.
     mu, sd = load_musd(args.corpus_dir)
@@ -265,6 +296,34 @@ def main() -> int:
                     f"MAE={m['mae']:.4f} "
                     f"latency={np.mean(lat):.1f} ms")
 
+    print("\n[2b] answer soundness (intermediate values must not pass)")
+    # (problem, family, correct answers, wrong/intermediate answers)
+    soundness_cases = [
+        ("What is the gcd of 48 and 18?", "number_theory",
+         ["6"], ["12", "0", "7", "48"]),
+        ("gcd of 36 and 24", "number_theory",
+         ["12"], ["15", "6", "24"]),
+        ("x^2 + 7x + 12 = 0", "algebra",
+         ["-3", "-4"], ["1", "12", "7"]),
+        ("What is the prime factorization of 97?", "number_theory",
+         [], ["97"]),  # unverifiable -> must fail closed, never accept
+    ]
+    for problem, fam, goods, bads in soundness_cases:
+        for cand in goods:
+            vec = build_features(None, problem, cand, fam)
+            r = alus.verify(fam, vec)
+            res.add(f"sound/accept {cand!r} for {problem[:28]!r}",
+                    r.verdict is not None and r.verdict >= 0.8,
+                    f"verdict={r.verdict:+.3f}" if r.verdict is not None
+                    else "verify failed")
+        for cand in bads:
+            vec = build_features(None, problem, cand, fam)
+            r = alus.verify(fam, vec)
+            res.add(f"sound/reject {cand!r} for {problem[:28]!r}",
+                    r.verdict is None or r.verdict < 0.8,
+                    f"verdict={r.verdict:+.3f}" if r.verdict is not None
+                    else "verify failed (rejected)")
+
     print("\n[3] AFDE gate tests")
     if args.skip_afde:
         print("  skipped")
@@ -289,6 +348,10 @@ def main() -> int:
     else:
         print(f"RESULT: PASS ({len(res.items)}/{len(res.items)} checks)")
         code = 0
+    if res.warnings:
+        print(f"WARNINGS ({len(res.warnings)}):")
+        for name, detail in res.warnings:
+            print(f"  - {name}" + (f" — {detail}" if detail else ""))
     print("=" * 72)
 
     alus.close()

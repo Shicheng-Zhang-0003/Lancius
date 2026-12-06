@@ -26,15 +26,17 @@ static const char *opcode_names[] = {
     [OP_SEI]    = "SEI",
 };
 
+/* Canonical I7 corpus order: index == feature coord-58 family id ==
+ * routing index in alu_interface.c and the 2M4 in-process bridge. */
 static const char *family_names[] = {
     "algebra",
     "calculus",
-    "combinatorics",
-    "geometry",
     "linear_algebra",
-    "logic",
     "number_theory",
     "probability",
+    "combinatorics",
+    "geometry",
+    "logic",
 };
 
 void isa_init(void) {

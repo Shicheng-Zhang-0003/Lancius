@@ -101,7 +101,9 @@ def encode_to_graph(lib, feat: np.ndarray) -> Graph3dCoord:
 def sample_graph_verdict(lib, Graph3dCoord, coord: Graph3dCoord,
                          feat: np.ndarray, lib_alu) -> tuple[float, float]:
     """Sample ALU verdict at a graph coordinate via in-process liblancius."""
-    fam_id = int(feat[58]) if feat.shape[0] > 58 else 0
+    # coord.y is the denormalized I7 family id from graph3d_encode.  (The old
+    # code used int(feat[58]) on a z-scored vector, yielding garbage ids.)
+    fam_id = int(coord.y)
 
     feat_ptr = (ctypes.c_double * len(feat))(*feat.tolist())
     verdict = ctypes.c_double(0.0)
