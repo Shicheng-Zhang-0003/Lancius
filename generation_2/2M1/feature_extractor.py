@@ -47,7 +47,7 @@ PRM_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 if PRM_DIR not in sys.path:
     sys.path.insert(0, PRM_DIR)
 
-from algos import ALGORITHMS  # noqa: E402
+from algos import ALGORITHMS, Algorithm, _sqrtq  # noqa: E402
 import verifier5 as V  # noqa: E402
 
 FEAT_DIM = 65
@@ -89,6 +89,10 @@ PROBLEM_TO_ALGO = {
     "geometric_series": ["geometric series"],
     "arithmetic_series": ["arithmetic series"],
     "substitution_system": ["substitution", "system of equations"],
+    # Polynomial-vector zero problems (2M8 local pseudo-algorithm, below):
+    # <p(t), q(t)> = 0 at a common rational root t.
+    "poly_vector_zero": ["vector <", "vector<", "entire vector",
+                         "zero vector", "zeroes at", "zero at"],
 }
 
 # Known problem → (algorithm name, params) for deterministic testing.
@@ -389,6 +393,7 @@ NUMERIC_FINAL_STEPS = {
     "mod_pow_fast": ("result",),
     "quadratic_formula": ("x_plus", "x_minus"),
     "slope_from_points": ("slope", "intercept"),  # narrowed by problem text
+    "poly_vector_zero": ("c1_plus", "c1_minus"),  # fallback; see intersection below
 }
 
 
@@ -401,6 +406,19 @@ def acceptable_final_values(algo_name: Optional[str], steps: list[dict],
     "gcd" step (= 6) is acceptable -- 12 (first remainder) and 0 (last
     remainder) are wrong answers.
     """
+    if algo_name == "poly_vector_zero":
+        # Acceptable = rational roots COMMON to every component (the
+        # vector is 0 only where all components vanish simultaneously).
+        by_name = {s["name"]: F(s["value"]) for s in steps}
+        sets = []
+        for ci in (0, 1):
+            s = {by_name.get(f"c{ci}_plus"), by_name.get(f"c{ci}_minus")}
+            s.discard(None)
+            if not s:
+                return None
+            sets.append(s)
+        inter = sets[0] & sets[1]
+        return inter or None
     if algo_name == "slope_from_points":
         want = "intercept" if "intercept" in (problem or "").lower() else "slope"
         names = (want,)
@@ -538,6 +556,10 @@ def parse_params_from_problem(problem: str, algo_name: Optional[str]) -> Optiona
                 p2 = [_frac(t) for t in m.group(2).split(",")]
                 if len(p1) == 2 and len(p2) == 2 and p1[0] != p2[0]:
                     return {"x1": p1[0], "y1": p1[1], "x2": p2[0], "y2": p2[1]}
+        elif algo_name == "poly_vector_zero":
+            comps = _parse_poly_vector(text)
+            if comps:
+                return {"comps": comps}
         elif algo_name == "arithmetic":
             m = re.search(r"(-?[\d/]+)\s*([+-])\s*(-?[\d/]+)", text)
             if m:
@@ -547,6 +569,80 @@ def parse_params_from_problem(problem: str, algo_name: Optional[str]) -> Optiona
     except (ValueError, ZeroDivisionError):
         return None
     return None
+
+
+def _parse_poly_vector(text: str):
+    """Parse '<p(t), q(t)>' (exactly two expanded components, degree <= 2,
+    integer/rational coefficients, variable t or x) into ((a,b,c),(a,b,c)).
+    Anything else returns None (fail closed). Factored components such as
+    '(t-5)(t+2)' are deliberately NOT parsed."""
+    m = re.search(r"<([^<>]*)>", text)
+    if not m:
+        return None
+    parts = [p.strip() for p in m.group(1).split(",")]
+    if len(parts) != 2 or not all(parts):
+        return None
+    comps = []
+    for part in parts:
+        s = re.sub(r"\s+", "", part)
+        terms = re.findall(r"[+-]?[^+-]+", s)
+        if not terms or "".join(terms) != s:
+            return None
+        a = b = c = F(0)
+        for term in terms:
+            mm = re.fullmatch(r"([+-]?(?:\d+(?:/\d+)?)?)([tx])(?:\^2)?", term)
+            if mm:
+                coef_s = mm.group(1)
+                power = 2 if term.endswith("^2") else 1
+                coef = (F(1) if coef_s in ("", "+") else
+                        F(-1) if coef_s == "-" else _frac(coef_s))
+            elif re.fullmatch(r"[+-]?[\d/]+", term):
+                coef, power = _frac(term), 0
+            else:
+                return None
+            if power == 2:
+                a += coef
+            elif power == 1:
+                b += coef
+            else:
+                c += coef
+        comps.append((a, b, c))
+    return tuple(comps)
+
+
+def _steps_polyvec(p):
+    out = []
+    for i, (a, b, c) in enumerate(p["comps"]):
+        if a == 0 and b == 0:
+            raise ValueError("constant component has no root structure")
+        disc = b * b - 4 * a * c
+        sq = _sqrtq(disc)
+        if a == 0:
+            rp = rm = -c / b
+        else:
+            rp = (-b + sq) / (2 * a)
+            rm = (-b - sq) / (2 * a)
+        out += [{"name": f"c{i}_disc", "expr": "b^2-4ac", "value": disc},
+                {"name": f"c{i}_plus", "expr": "root1", "value": rp},
+                {"name": f"c{i}_minus", "expr": "root2", "value": rm}]
+    return out
+
+
+def _build_polyvec(rng):
+    # Deterministic probe instance for the fail-closed step-count path;
+    # params from this build are never used for verification.
+    return {"comps": ((F(1), F(0), F(-4)), (F(1), F(-3), F(2)))}
+
+
+# Local pseudo-algorithm (not part of the shared 20-algo library in
+# tools/prm/algos.py): polynomial-vector zero problems from live chat.
+ALGORITHMS.append(Algorithm(
+    "poly_vector_zero", "algebra",
+    "Vector <p(t), q(t)> of quadratics is 0 iff every component is 0; "
+    "the acceptable t values are the rationals common to all components.",
+    "1. Per component: discriminant, sqrt, both roots. "
+    "2. Intersect the root sets across components.",
+    _build_polyvec, _steps_polyvec, []))
 
 
 class _FixedRng:

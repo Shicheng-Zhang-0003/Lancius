@@ -12,9 +12,19 @@
   no `[VERIFY]` tags in 2M8; the system extracts the claimed final
   answer from every CU response and routes it through the ALUs.
 - Bounded by `--max-rounds` with cycle detection; unverifiable rows
-  fail closed after one forced check (status UNVERIFIABLE, no
-  revision chasing). Exhausted rounds return the best answer seen,
-  explicitly marked NOT ACCEPTED with its verdict.
+  fail closed (never accepted) but first get one forced self-check
+  revision round (CU substitutes prescribed values into every
+  component/condition and fixes failures — transcript hole:
+  `<t-5, 1>` for "zeroes at t=5" shipped unchallenged before this).
+  Exhausted rounds return the best answer seen, explicitly marked
+  NOT ACCEPTED with its verdict.
+- Coverage: the live-chat polynomial-vector family
+  (`poly_vector_zero`: `<p(t), q(t)>` expanded quadratics, common
+  rational roots as acceptable finals) is implemented in both the
+  Python extractor and `feature_full.c` (bit-exact); the trained
+  judge accepts/rejects it correctly (+1.000/−0.500 measured live).
+  Creation prompts without parseable components stay unverifiable
+  and rely on the self-check round.
 
 ## Creation-ALU stress (run first, 2026-12-06)
 
@@ -69,7 +79,8 @@ Chat commands: `/help`, `/quit`, `/verify <fam> <ans>` (diagnostic),
 ## Honest limits
 
 - Forced verification cannot create decidability: problems outside
-  the 20-algorithm cover stay UNVERIFIABLE (fail closed, by contract).
+  the verifier cover stay UNVERIFIABLE (fail closed, by contract;
+  the self-check round improves the draft but cannot accept it).
 - The FDE loop's revision quality is bounded by the CU (default
   qwen2.5:3b); the cycle guarantees every claim is judged and only
   sound-verdict answers are marked accepted — it cannot make a wrong

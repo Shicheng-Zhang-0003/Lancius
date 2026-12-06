@@ -111,7 +111,7 @@ enum {
     A_ARITHMETIC=0, A_ARITH_SERIES, A_BINOMIAL, A_CHAIN, A_DEFINT,
     A_DIFFSQ, A_DOT, A_GCD, A_GAUSS, A_GEOM, A_LINEAR, A_DET2,
     A_MODPOW, A_PST, A_POWER, A_PRODUCT, A_QUAD, A_QUOTIENT,
-    A_SLOPE, A_SUBS, A_CUBES, A_COUNT
+    A_SLOPE, A_SUBS, A_CUBES, A_POLYVEC, A_COUNT
 };
 static const char* ALGO_NAMES[A_COUNT] = {
     "arithmetic","arithmetic_series","binomial_expand","chain_rule",
@@ -119,11 +119,11 @@ static const char* ALGO_NAMES[A_COUNT] = {
     "euclid_gcd","gauss_2x2","geometric_series","linear_solve",
     "matrix_det_2x2","mod_pow_fast","perfect_square_trinomial",
     "power_rule","product_rule","quadratic_formula","quotient_rule",
-    "slope_from_points","substitution_system","sum_of_cubes"
+    "slope_from_points","substitution_system","sum_of_cubes","poly_vector_zero"
 };
 /* I7 family id per algorithm (algebra0 calculus1 linear2 number3 prob4 comb5 geom6 logic7) */
 static const int ALGO_FAM[A_COUNT] = {
-    0,0,0,1,1,0,2,3,2,0,0,2,3,0,1,1,0,1,0,0,0
+    0,0,0,1,1,0,2,3,2,0,0,2,3,0,1,1,0,1,0,0,0,0
 };
 /* numeric-final (acceptable) step index sets are handled per-algo in
  * acceptable computation below; A_COUNT entries, -1 = unverifiable */
@@ -360,6 +360,34 @@ static int algo_steps(int algo, const rat* P, rat* S, int* nsteps){
         if (rat_pow(&t, P[0], 3) != 0 || rat_pow(&u, P[1], 3) != 0 ||
             rat_add(&S[n++], t, u) != 0) return 1;
         break; }
+    case A_POLYVEC: {
+        /* Per component: disc, root_plus, root_minus (mirror _steps_polyvec). */
+        for (int ci = 0; ci < 2; ci++) {
+            const rat *a = &P[3*ci], *b = &P[3*ci+1], *c = &P[3*ci+2];
+            if (a->n == 0 && b->n == 0) return 1;
+            rat disc, sqnum;
+            if (rat_mul(&t, *b, *b) != 0) return 1;
+            if (rat_mul(&u, *a, *c) != 0) return 1;
+            u.n *= 4; rat_norm_(&u);
+            if (rat_sub(&disc, t, u) != 0) return 1;
+            S[n++] = disc;
+            __int128 rn, rd;
+            if (isqrt128(disc.n, &rn) != 0 || rn*rn != disc.n) return 1;
+            if (isqrt128(disc.d, &rd) != 0 || rd*rd != disc.d) return 1;
+            sqnum.n = rn; sqnum.d = rd; rat_norm_(&sqnum);
+            rat negb = *b; negb.n = -negb.n;
+            if (a->n == 0) {
+                rat r;
+                if (rat_div(&r, *c, *b) != 0) return 1;
+                r.n = -r.n; rat_norm_(&r);
+                S[n++] = r; S[n++] = r;
+            } else {
+                rat twoa = *a; twoa.n *= 2; rat_norm_(&twoa);
+                if (rat_add(&t, negb, sqnum) != 0 || rat_div(&S[n++], t, twoa) != 0) return 1;
+                if (rat_sub(&t, negb, sqnum) != 0 || rat_div(&S[n++], t, twoa) != 0) return 1;
+            }
+        }
+        break; }
     default:
         return -2;
     }
@@ -385,6 +413,25 @@ static int acceptable_values(int algo, const rat* S, int nsteps,
         if (problem_lower && strstr(problem_lower, "intercept")) { acc[0] = S[nsteps-1]; }
         else { acc[0] = S[nsteps-2]; }
         return 1;
+    case A_POLYVEC: {
+        /* Acceptable = roots common to both components (steps layout
+         * [c0_disc, c0_plus, c0_minus, c1_disc, c1_plus, c1_minus]).
+         * Empty intersection returns 0; the caller maps that to the
+         * Python "acceptable is None" missing row for this algo. */
+        if (nsteps < 6) return -1;
+        int cnt = 0;
+        rat set0[2] = { S[1], S[2] }, set1[2] = { S[4], S[5] };
+        for (int i = 0; i < 2; i++) {
+            for (int j = 0; j < 2; j++) {
+                if (rat_eq(set0[i], set1[j])) {
+                    int dup = 0;
+                    for (int k = 0; k < cnt; k++) if (rat_eq(acc[k], set0[i])) dup = 1;
+                    if (!dup && cnt < 2) acc[cnt++] = set0[i];
+                }
+            }
+        }
+        return cnt;
+    }
     default:
         return -1;
     }
@@ -776,6 +823,76 @@ static int parse_params(int algo, const char* problem, const char* lower, rat* P
         if (rat_eq(v[0], v[2])) return -1;
         P[0]=v[0]; P[1]=v[1]; P[2]=v[2]; P[3]=v[3];
         return 0; }
+    case A_POLYVEC: {
+        /* '<p(t), q(t)>' exactly two expanded components, degree <= 2,
+         * coeffs [+-]?digits[/digits], variable t or x (mirror
+         * _parse_poly_vector). Whitespace is insignificant. */
+        const char* lt = strchr(lower, '<');
+        if (!lt) return -1;
+        const char* gt = strchr(lt + 1, '>');
+        if (!gt) return -1;
+        const char* comma = NULL;
+        for (const char* s = lt + 1; s < gt; s++) {
+            if (*s == '<') return -1;
+            if (*s == ',') { if (comma) return -1; comma = s; }
+        }
+        if (!comma) return -1;
+        const char* bounds[2][2] = { {lt + 1, comma}, {comma + 1, gt} };
+        for (int ci = 0; ci < 2; ci++) {
+            const char* q = bounds[ci][0];
+            const char* end = bounds[ci][1];
+            rat aa = rat_int(0), bb = rat_int(0), cc = rat_int(0);
+            int terms = 0;
+            while (1) {
+                while (q < end && (*q==' '||*q=='\t')) q++;
+                if (q >= end) break;
+                int neg = 0;
+                if (*q == '+' || *q == '-') { neg = (*q == '-'); q++; }
+                while (q < end && (*q==' '||*q=='\t')) q++;
+                rat coef; int have_coef = 0;
+                if (q < end && isdigit((unsigned char)*q)) {
+                    long long num;
+                    if (parse_u64(&q, &num) != 0) return -1;
+                    long long den = 1;
+                    if (q < end && *q == '/') {
+                        const char* s2 = q + 1;
+                        if (parse_u64(&s2, &den) != 0 || den == 0) return -1;
+                        q = s2;
+                    }
+                    coef = rat_make(num, den); have_coef = 1;
+                    while (q < end && (*q==' '||*q=='\t')) q++;
+                }
+                int power = 0;
+                if (q < end && (*q == 't' || *q == 'x')) {
+                    q++;
+                    power = 1;
+                    while (q < end && (*q==' '||*q=='\t')) q++;
+                    if (q < end && *q == '^') {
+                        q++;
+                        while (q < end && (*q==' '||*q=='\t')) q++;
+                        if (q >= end || *q != '2') return -1;
+                        q++; power = 2;
+                    }
+                }
+                if (!have_coef) {
+                    if (power == 0) return -1;
+                    coef = rat_int(1);
+                }
+                if (neg) coef.n = -coef.n;
+                rat_norm_(&coef);
+                if (power == 2) { if (rat_add(&aa, aa, coef) != 0) return -1; }
+                else if (power == 1) { if (rat_add(&bb, bb, coef) != 0) return -1; }
+                else { if (rat_add(&cc, cc, coef) != 0) return -1; }
+                terms++;
+                while (q < end && (*q==' '||*q=='\t')) q++;
+                if (q >= end) break;
+                if (*q != '+' && *q != '-') return -1;
+                /* sign consumed at loop top */
+            }
+            if (terms == 0) return -1;
+            P[3*ci] = aa; P[3*ci+1] = bb; P[3*ci+2] = cc;
+        }
+        return 0; }
     case A_ARITHMETIC: {
         const char* s = lower;
         while (*s) {
@@ -869,7 +986,7 @@ static const known_t KNOWN[] = {
 
 /* PROBLEM_TO_ALGO keyword table (insertion order matters for ties,
  * mirrors feature_extractor.py). */
-typedef struct { int algo; const char* kws[6]; } kw_t;
+typedef struct { int algo; const char* kws[7]; } kw_t;
 static const kw_t KW_TABLE[] = {
     {A_CHAIN, {"chain rule","composite function","f(g(x))",NULL}},
     {A_PRODUCT, {"product rule","product of two functions",NULL}},
@@ -892,6 +1009,7 @@ static const kw_t KW_TABLE[] = {
     {A_GEOM, {"geometric series",NULL}},
     {A_ARITH_SERIES, {"arithmetic series",NULL}},
     {A_SUBS, {"substitution","system of equations",NULL}},
+    {A_POLYVEC, {"vector <","vector<","entire vector","zero vector","zeroes at","zero at",NULL}},
 };
 #define N_KW (sizeof(KW_TABLE)/sizeof(KW_TABLE[0]))
 
@@ -899,7 +1017,7 @@ static int match_algorithm(const char* lower){
     int best = -1, best_score = 0;
     for (size_t t = 0; t < N_KW; t++) {
         int score = 0;
-        for (int i = 0; i < 6 && KW_TABLE[t].kws[i]; i++)
+        for (int i = 0; i < 7 && KW_TABLE[t].kws[i]; i++)
             if (ci_contains(lower, KW_TABLE[t].kws[i])) score++;
         if (score > best_score) { best_score = score; best = KW_TABLE[t].algo; }
     }
@@ -956,6 +1074,22 @@ int lancius_extract_features(const char* problem, const char* candidate,
     int fam_id = ALGO_FAM[algo];
 
     if (!have_params) {
+        if (algo == A_POLYVEC) {
+            /* Python probe path: empty structure_keys -> struct_ok=1
+             * even on the undecidable row (coord50=1, unlike other
+             * algos' withheld-structure fail-closed row). */
+            double raw[65];
+            for (int i = 0; i < 65; i++) raw[i] = 0.0;
+            raw[50] = 1.0; raw[55] = 1.0; raw[59] = 1.0; raw[61] = 1.0;
+            raw[58] = (double)fam_id;
+            for (int i = 0; i < 65; i++) {
+                double v = (raw[i] - mu[i]) / sd[i];
+                if (v > 8.0) v = 8.0;
+                if (v < -8.0) v = -8.0;
+                out65[i] = v;
+            }
+            return 0;
+        }
         put_failclosed(out65, fam_id, mu, sd);
         return 0;
     }
@@ -980,6 +1114,11 @@ int lancius_extract_features(const char* problem, const char* candidate,
     raw[59] = 1.0;
     if (nacc < 0) {
         /* unverifiable: structure withheld, all missing */
+        raw[55] = 1.0;
+    } else if (algo == A_POLYVEC && nacc == 0) {
+        /* No common root: Python acceptable=None -> missing rep but
+         * struct_ok=1 (empty structure_keys), regardless of claim. */
+        raw[50] = 1.0;
         raw[55] = 1.0;
     } else if (!has_claimed) {
         raw[50] = 1.0;
