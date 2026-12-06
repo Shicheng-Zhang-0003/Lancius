@@ -152,6 +152,34 @@ def main() -> int:
         ok = all(encode(Xn[i]).y == FE.I7_FAM_ID[fam] for i in range(len(Xn)))
         check(f"corpus y({fam})", ok)
 
+    # --- traversal (multigrid/expander/heat phases) via 2M2 CPU ---
+    # Uses the 2M5 plugin copy (multigrid traverse lives there; 2M4's
+    # plugin keeps the classic neighbour crawl).
+    cpu_bin = os.path.join(REPO, "generation_2", "2M2", "bin", "cpu")
+    plugin5 = os.path.join(REPO, "generation_2", "2M5", "plugin", "graph3d.so")
+    if os.path.exists(cpu_bin) and os.path.exists(plugin5):
+        lib = ctypes.CDLL(plugin5)
+        os.environ["LANCIUS_CPU_BIN"] = cpu_bin
+        os.environ["LANCIUS_MODELS_DIR"] = os.path.join(
+            REPO, "generation_2", "2M5", "models")
+        lib.graph3d_traverse.argtypes = [
+            ctypes.POINTER(Coord), ctypes.POINTER(ctypes.c_double),
+            ctypes.c_size_t, ctypes.POINTER(Coord),
+            ctypes.POINTER(ctypes.c_float), ctypes.c_int]
+        lib.graph3d_traverse.restype = ctypes.c_double
+        feat0 = np.zeros(65)
+        fptr = (ctypes.c_double * 65)(*feat0.tolist())
+        start = Coord(0, 3, 0)  # x=0, number_theory, z=plain-false
+        best = Coord()
+        bconf = ctypes.c_float(0.0)
+        bv = lib.graph3d_traverse(ctypes.byref(start), fptr, 65,
+                                  ctypes.byref(best), ctypes.byref(bconf), 10)
+        check("traverse reaches +1 region from z=0",
+              bv >= 0.99 and best.z == 4,
+              f"best_v={bv:+.3f} at ({best.x},{best.y},{best.z})")
+    else:
+        print("  [SKIP] traverse (2M2 cpu binary missing)")
+
     print(f"\n{CHECKS - len(FAILURES)}/{CHECKS} checks passed")
     if FAILURES:
         print("FAILED:")

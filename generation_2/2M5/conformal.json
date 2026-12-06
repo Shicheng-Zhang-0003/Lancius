@@ -1,0 +1,15 @@
+{
+  "alpha": 0.01,
+  "global": 0.500000001,
+  "per_family": {
+    "algebra": 0.500000001,
+    "calculus": 0.500000001,
+    "linear_algebra": 0.500000001,
+    "number_theory": 0.500000001,
+    "probability": 0.500000001,
+    "combinatorics": 0.500000001,
+    "geometry": 0.500000001,
+    "logic": 0.500000001
+  },
+  "rows_per_family": 1000
+}
