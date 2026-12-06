@@ -56,12 +56,14 @@
 
 static const double LEVELS[NCLASS] = {-1.0, -0.5, 0.0, 0.5, 1.0};
 
-/* Alphabetical order == I7 family id stored at feature coord 58 and the
- * family order used by the 2M2 ISA (isa_family_id), so this bridge and the
- * C CPU always agree on what "family 3" means. */
+/* Canonical I7 corpus order: index == I7 family id stored at feature
+ * coord 58 == 2M2 ISA family id (isa_family_id), so this bridge, the C CPU
+ * and the corpus all agree on what "family 3" means (number_theory).
+ * (Previously alphabetical, which contradicted the corpus for 6/8 families;
+ * accuracy did not reveal it because the trained nets ignore coord 58.) */
 static const char *FAMILY_NAMES[VERIFY_FAMILIES] = {
-    "algebra", "calculus", "combinatorics", "geometry",
-    "linear_algebra", "logic", "number_theory", "probability",
+    "algebra", "calculus", "linear_algebra", "number_theory",
+    "probability", "combinatorics", "geometry", "logic",
 };
 
 typedef struct {
@@ -457,7 +459,10 @@ int lancius_verify_ensemble(int family, const double *feature_vec,
         }
     }
 
-    *median_out = sorted[VERIFY_CLONES / 2];
+    /* True median of 8: average of the two middle values.  (Previously the
+     * upper-middle element sorted[4], which biased the ensemble and only
+     * coincidentally matched statistics.median when all clones were equal.) */
+    *median_out = 0.5 * (sorted[VERIFY_CLONES / 2 - 1] + sorted[VERIFY_CLONES / 2]);
     if (confidence_out) {
         double mean_abs = 0.0;
         for (int c = 0; c < VERIFY_CLONES; c++) mean_abs += fabs(verdicts[c]);

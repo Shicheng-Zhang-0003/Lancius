@@ -71,18 +71,24 @@ typedef struct {
 /* Extract family ID from 65-dim feature vector (coord 58, I7 extension). */
 int32_t graph3d_family_from_features(const double *feat, size_t feat_dim);
 
-/* Quantize problem variables from features into X bucket [0, 64).
- * Uses coords 0-49 (semantic predicate measurements) to derive a bucket. */
+/* X bucket [0, 64) from the semantic predicates (bit per coord in
+ * {50,53,55,57,60,61}).  The sparse schema has no problem-identity
+ * coordinates (0-49 are always zero), so X is a predicate-pattern bucket,
+ * not a problem bucket.  Inputs are in pinned z-scored space; coords are
+ * denormalized with the corpus MU/SD before thresholding. */
 int32_t graph3d_x_from_features(const double *feat, size_t feat_dim);
 
-/* Encode full 65-dim feature vector → 3D graph coordinate. */
+/* Encode full 65-dim z-scored feature vector → 3D graph coordinate.
+ * y = I7 family id (coord 58, denormalized); z = feature-implied verdict
+ * level under the I6/I7 sparse-label contract (overall-row semantics). */
 void graph3d_encode(const double *feat, size_t feat_dim,
                     graph3d_coord_t *coord);
 
-/* Decode 3D graph coordinate → 65-dim feature vector (reconstruction).
- * This is the key generative operation: given a coordinate (x,y,z)
- * that produced verdict=+1, decode back into a feature vector that
- * represents a candidate answer. */
+/* Decode 3D graph coordinate → 65-dim z-scored feature vector whose raw
+ * predicate pattern the label oracle maps to the coordinate's Z level.
+ * This reconstructs a predicate pattern only -- the sparse features carry
+ * no answer value, so no candidate answer can be recovered from a
+ * coordinate. */
 void graph3d_decode(const graph3d_coord_t *coord,
                     double *feat, size_t feat_dim);
 

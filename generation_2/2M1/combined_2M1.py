@@ -38,9 +38,10 @@ MODELS_DIR = os.path.join(HERE, "models")
 LANCIUS_CLI = os.path.join(REPO, "build", "bin", "lancius")
 RESULTS_PATH = os.path.join(HERE, "combined_2M1_results.json")
 
+# Canonical I7 corpus order (see feature_extractor.I7_FAMILIES).
 FAMILIES = [
-    "algebra", "calculus", "combinatorics", "geometry",
-    "linear_algebra", "logic", "number_theory", "probability",
+    "algebra", "calculus", "linear_algebra", "number_theory",
+    "probability", "combinatorics", "geometry", "logic",
 ]
 FAM_ID = {f: i for i, f in enumerate(FAMILIES)}
 
