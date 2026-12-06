@@ -307,51 +307,100 @@ double graph3d_sample_batch(const graph3d_coord_t *coords, size_t n,
 
 /* ---- Graph traversal ---- */
 
+static uint64_t g3d_hash64(uint64_t x){
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static double g3d_try(graph3d_coord_t *cur, graph3d_coord_t *trial,
+                      const double *feat, size_t feat_dim,
+                      double *best_v, graph3d_coord_t *best_coord,
+                      float *best_confidence){
+    if (trial->x < 0) trial->x = 0;
+    if (trial->x >= GRAPH3D_X_RES) trial->x = GRAPH3D_X_RES - 1;
+    if (trial->z < 0) trial->z = 0;
+    if (trial->z >= GRAPH3D_Z_RES) trial->z = GRAPH3D_Z_RES - 1;
+    float tconf = 0.0f;
+    double v = graph3d_sample(trial, feat, feat_dim, &tconf);
+    if (v > *best_v) {
+        *best_v = v;
+        *cur = *trial;
+        *best_coord = *trial;
+        if (best_confidence) *best_confidence = tconf;
+    }
+    return v;
+}
+
+/* Multigrid + expander + heat-kernel traversal (2M5).
+ * Phase order: z-scan -> coarse-to-fine x strides (multigrid descent)
+ * -> deterministic hash jumps (small-world/expander long-range edges)
+ * -> short random-walk endpoints (heat-kernel exploration).  Early
+ * exit as soon as verdict +1 is reached.  Deterministic throughout
+ * (splitmix64 of coordinates), so traversals are reproducible. */
 double graph3d_traverse(graph3d_coord_t *start,
                         const double *feat, size_t feat_dim,
                         graph3d_coord_t *best_coord,
                         float *best_confidence,
                         int max_steps) {
+    (void)max_steps;
     graph3d_coord_t cur = *start;
     float conf = 0.0f;
     double best_v = graph3d_sample(&cur, feat, feat_dim, &conf);
     *best_coord = cur;
     if (best_confidence) *best_confidence = conf;
-
     if (best_v >= 1.0 - 1e-6) return best_v;
 
-    /* Try all Z levels at current (x, y) */
+    /* Phase 1: all Z levels at current (x, y) */
     for (int z = 0; z < GRAPH3D_Z_RES; z++) {
         if (z == cur.z) continue;
-        graph3d_coord_t trial = cur;
-        trial.z = z;
-        float tconf = 0.0f;
-        double v = graph3d_sample(&trial, feat, feat_dim, &tconf);
-        if (v > best_v) {
-            best_v = v;
-            cur = trial;
-            *best_coord = trial;
-            if (best_confidence) *best_confidence = tconf;
+        graph3d_coord_t trial = cur; trial.z = z;
+        g3d_try(&cur, &trial, feat, feat_dim, &best_v, best_coord, best_confidence);
+        if (best_v >= 1.0 - 1e-6) return best_v;
+    }
+
+    /* Phase 2: multigrid x strides, coarse to fine */
+    static const int strides[] = {16, 8, 4, 2, 1};
+    for (size_t si = 0; si < sizeof(strides)/sizeof(strides[0]); si++) {
+        int st = strides[si];
+        for (int sgn = -1; sgn <= 1; sgn += 2) {
+            graph3d_coord_t trial = cur; trial.x += sgn * st;
+            g3d_try(&cur, &trial, feat, feat_dim, &best_v, best_coord, best_confidence);
             if (best_v >= 1.0 - 1e-6) return best_v;
         }
     }
 
-    /* Try neighboring X buckets */
-    int dx[] = {-1, 1, -2, 2};
-    for (size_t i = 0; i < sizeof(dx) / sizeof(dx[0]); i++) {
+    /* Phase 3: expander hash jumps (long-range edges) */
+    for (int i = 0; i < 8; i++) {
+        uint64_t h = g3d_hash64((uint64_t)(cur.x + 1) * 0x9E3779B97F4A7C15ULL
+                              ^ (uint64_t)(cur.y + 1) * 0xC2B2AE3D27D4EB4FULL
+                              ^ (uint64_t)(cur.z + 1) * 0x165667B19E3779F9ULL
+                              ^ (uint64_t)(i + 1) * 0x27D4EB2F165667C5ULL);
         graph3d_coord_t trial = cur;
-        trial.x += dx[i];
-        if (trial.x < 0) trial.x = 0;
-        if (trial.x >= GRAPH3D_X_RES) trial.x = GRAPH3D_X_RES - 1;
-        float tconf = 0.0f;
-        double v = graph3d_sample(&trial, feat, feat_dim, &tconf);
-        if (v > best_v) {
-            best_v = v;
-            cur = trial;
-            *best_coord = trial;
-            if (best_confidence) *best_confidence = tconf;
-            if (best_v >= 1.0 - 1e-6) return best_v;
+        trial.x = (int32_t)(h % GRAPH3D_X_RES);
+        trial.z = (int32_t)((h >> 8) % GRAPH3D_Z_RES);
+        g3d_try(&cur, &trial, feat, feat_dim, &best_v, best_coord, best_confidence);
+        if (best_v >= 1.0 - 1e-6) return best_v;
+    }
+
+    /* Phase 4: heat-kernel style short random walks, sample endpoints */
+    for (int w = 0; w < 3; w++) {
+        graph3d_coord_t walk = cur;
+        uint64_t state = g3d_hash64((uint64_t)(walk.x + 7) * 0x9E3779B9ULL
+                                  ^ (uint64_t)(w + 3) * 0x85EBCA6BULL
+                                  ^ (uint64_t)(walk.z + 1) * 0x27D4EB2FULL);
+        for (int step = 0; step < 6; step++) {
+            state = g3d_hash64(state + 0x9E3779B97F4A7C15ULL);
+            if (state & 1ULL) walk.x += (state & 2ULL) ? 1 : -1;
+            else walk.z += (state & 2ULL) ? 1 : -1;
+            if (walk.x < 0) walk.x = 0;
+            if (walk.x >= GRAPH3D_X_RES) walk.x = GRAPH3D_X_RES - 1;
+            if (walk.z < 0) walk.z = 0;
+            if (walk.z >= GRAPH3D_Z_RES) walk.z = GRAPH3D_Z_RES - 1;
         }
+        g3d_try(&cur, &walk, feat, feat_dim, &best_v, best_coord, best_confidence);
+        if (best_v >= 1.0 - 1e-6) return best_v;
     }
 
     return best_v;

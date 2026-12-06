@@ -78,6 +78,54 @@ python3 generation_2/2M5/solve.py --problem "What is the gcd of 48 and 18?" --ge
 python3 generation_2/2M5/scripts/stress_2m5.py
 ```
 
+## New mathematics in the gate and traversal (2M5)
+
+The AFDE gate and graph traversal now use the classical objects their
+heuristics were approximating:
+
+- **SPRT gate + HARQ evidence ledger** (`solve.py:evidence_llr`): clone
+  verdicts accumulate as log-likelihood ratios (aliased clones count
+  once — they are one observation); accept/reject boundaries are Wald's
+  A/B for α=0.01/β=0.10. FDE iterations soft-combine discounted LLR
+  instead of best-replaces-best.
+- **Value-of-information triggering**: in the undecided zone, revise
+  only if P(wrong)·COST_ERR > COST_REV.
+- **Conformal thresholds** (`conformal.json`, `scripts/calibrate_conformal_2m5.py`):
+  per-family acceptance thresholds with empirical false-accept ≤1% on
+  calibration data (all land at +0.5+ε — verdicts saturate at discrete
+  levels, so this is equivalent to any threshold in (0.5, 1) and
+  strictly more conservative than it looks).
+- **D-optimal-lite family choice**: deterministic parse+keyword scoring
+  replaces the LLM planner call in the FDE loop whenever it has signal.
+- **Log-opinion clone combining** when clones genuinely differ
+  (aliased trees keep the bridge median exactly).
+- **Residual memoization**: identical (problem, candidate, family)
+  queries are cached across FDE iterations.
+- **Cycle/stall detection**: repeated (candidate, family) or two
+  sub-1e-3 improvements stop the revision loop (Lyapunov-style
+  non-progress certificate) instead of burning max_iters.
+- **Multigrid + expander + heat-kernel traversal** (`plugin/graph3d.c`:
+  coarse-to-fine x strides, deterministic hash-jump long-range edges,
+  short random-walk endpoints) replacing the ±1/±2 neighbour crawl.
+- **Spectral x-axis** (`spectral/spectral_<family>.json`,
+  `scripts/spectral_axis_2m5.py`): Laplacian-eigenmap Nyström weights
+  override the predicate-bit x in graph memory coordinates. Measured
+  honestly: spectral 2D label purity (0.66–1.00) is *below* predicate
+  bits (0.91–0.96) — bits remain the stronger label signal; spectral
+  is retained for traversal geometry, not discrimination.
+- **Diagnostics** (`tools/audit/sheaf_coherence_2m5.py`,
+  `tools/audit/persistence_2m5.py`): sheaf incoherence is vacuous at
+  saturated fluid verdicts (zero variance — needs logit-level access
+  to bite); 0-dim persistence finds **4–6 disconnected solution
+  basins per family** at the sound threshold — real coverage
+  structure. Poincaré vs Euclidean stress is indistinguishable at
+  this coordinate scale, so hyperbolic x is not pursued.
+
+Not yet: Fisher-geodesic traversal and Ricci routing (need exposed
+judge distributions and an irregular graph), tensor-network ensemble
+contraction (needs genuinely independent clones), sheaf-gated
+acceptance (needs a non-degenerate incoherence signal).
+
 ## Honest limits
 
 - Creation operates in the sparse feature space: it recreates

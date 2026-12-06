@@ -105,8 +105,8 @@ sys.path.insert(0, os.path.join(GEN2, "2M1"))
 sys.path.insert(0, os.path.join(GEN2, "2M2", "scripts"))
 
 from feature_extractor import (  # noqa: E402
-    KNOWN_PROBLEMS, MU, SD, extract_features, match_algorithm,
-    parse_params_from_problem, save_vector,
+    KNOWN_PROBLEMS, MU, SD, PROBLEM_TO_ALGO, extract_features,
+    match_algorithm, parse_params_from_problem, save_vector,
 )
 from algos import ALGORITHMS  # noqa: E402
 
@@ -139,6 +139,92 @@ FAMILIES = ["algebra", "calculus", "linear_algebra", "number_theory",
 FAMILY_ID = {name: i for i, name in enumerate(FAMILIES)}
 
 LEVEL_VALUES = [-1.0, -0.5, 0.0, 0.5, 1.0]
+
+# --- Evidence-theoretic gate (2M5 new maths) ---
+# SPRT (Wald): accumulate log-likelihood ratio from clone verdicts;
+# accept crosses A=log((1-beta)/alpha), reject crosses B=log(beta/(1-alpha)).
+# VoI: in the undecided zone, revise only if P(wrong)*COST_ERR > COST_REV.
+# Conformal: per-family acceptance thresholds from models/conformal.json
+# (scripts/calibrate_conformal_2m5.py) when present, else SOUND.
+SPRT_ALPHA = 0.01   # target false-accept rate
+SPRT_BETA = 0.10    # target false-reject rate
+SPRT_A = float(np.log((1.0 - SPRT_BETA) / SPRT_ALPHA))
+SPRT_B = float(np.log(SPRT_BETA / (1.0 - SPRT_ALPHA)))
+LLR_WEIGHT = 0.35   # evidence calibration: saturated verdicts cross A alone
+COST_ERR = 1000.0   # cost of accepting a wrong answer (arbitrary units)
+COST_REV = 50.0     # cost of one FDE revision round
+
+_CONFORMAL: dict = {}
+for _cpath in (os.path.join(HERE, "conformal.json"),
+               os.path.join(MODELS_DIR, "conformal.json")):
+    try:
+        with open(_cpath) as _fh:
+            _CONFORMAL = json.load(_fh)
+        break
+    except Exception:  # noqa: BLE001
+        _CONFORMAL = {}
+
+
+def sound_threshold(family: Optional[str] = None) -> float:
+    """Acceptance threshold: conformal per-family if calibrated, else SOUND."""
+    per = _CONFORMAL.get("per_family", {}) if isinstance(_CONFORMAL, dict) else {}
+    if family is not None and family in per:
+        return float(per[family])
+    if isinstance(_CONFORMAL, dict) and "global" in _CONFORMAL:
+        return float(_CONFORMAL["global"])
+    return SOUND
+
+
+def evidence_llr(verdicts: list[float], shared: bool) -> float:
+    """Log-likelihood-ratio evidence from clone fluid verdicts.
+
+    Aliased clones are ONE independent observation (n_eff=1); distinct
+    clones are combined as mean-logit * sqrt(n_eff) (conservative).
+    """
+    if not verdicts:
+        return 0.0
+    vs = verdicts[:1] if shared else list(verdicts)
+    logits = []
+    for v in vs:
+        p = min(max((float(v) + 1.0) / 2.0, 1e-4), 1.0 - 1e-4)
+        logits.append(float(np.log(p / (1.0 - p))))
+    return LLR_WEIGHT * float(np.mean(logits)) * float(np.sqrt(len(vs)))
+
+
+def combine_logopinion(verdicts: list[float], median_fallback: float) -> float:
+    """Geometric (log-opinion) pool of clone verdicts when clones are
+    genuinely distinct; identical (aliased) verdicts return the median."""
+    if not verdicts or max(verdicts) - min(verdicts) < 1e-9:
+        return median_fallback
+    logits = []
+    for v in verdicts:
+        p = min(max((float(v) + 1.0) / 2.0, 1e-6), 1.0 - 1e-6)
+        logits.append(float(np.log(p / (1.0 - p))))
+    p = 1.0 / (1.0 + float(np.exp(-np.mean(logits))))
+    return 2.0 * p - 1.0
+
+
+def family_scores(problem: str) -> list[tuple[str, int]]:
+    """D-optimal-lite family ranking without an LLM call.
+
+    Score = algo-parse certainty (matched algorithm's family +3) plus
+    keyword evidence per family.  Deterministic; replaces the LLM
+    planner in the FDE loop whenever it has any signal.
+    """
+    scores: dict[str, int] = {f: 0 for f in FAMILIES}
+    algo = match_algorithm(problem)
+    if algo is not None and algo in ALGO_FAMILY:
+        scores[ALGO_FAMILY[algo]] += 3
+    low = problem.lower()
+    for algo_name, keywords in PROBLEM_TO_ALGO.items():
+        fam = ALGO_FAMILY.get(algo_name)
+        if fam is None:
+            continue
+        for kw in keywords:
+            if kw.lower() in low:
+                scores[fam] += 1
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    return ranked
 
 ALGO_FAMILY = {
     "chain_rule": "calculus",
@@ -389,10 +475,14 @@ class AluEnsemble:
             ms = (time.time() - t0) * 1000.0
             if rc != 0:
                 return AluResult(family, None, ms=ms, mode=self.mode)
+            vs = [float(v) for v in verdicts]
+            # Log-opinion combine when clones genuinely differ; identical
+            # (aliased) verdicts keep the bridge median exactly.
+            blended = combine_logopinion(vs, float(median.value))
             return AluResult(
                 family=family,
-                verdict=float(median.value),
-                verdicts=[float(v) for v in verdicts],
+                verdict=blended,
+                verdicts=vs,
                 confidence=float(conf.value),
                 ms=ms,
                 mode=self.mode,
@@ -538,6 +628,42 @@ class Graph3dCoord(ctypes.Structure):
     ]
 
 
+_SPECTRAL_CACHE: dict = {}
+
+
+def _spectral_x(family_idx: int, vec_norm: np.ndarray) -> Optional[int]:
+    """Spectral (Laplacian-eigenvector) x coordinate via Nyström extension.
+
+    Weights per family live in spectral/spectral_<family>.json
+    (scripts/spectral_axis_2m5.py): proj = (raw-center).w1 quantized
+    over the stored [lo,hi] range into [0,63].  None when unavailable
+    (caller keeps the C predicate-bit x).
+    """
+    if family_idx < 0 or family_idx >= len(FAMILIES):
+        return None
+    fam = FAMILIES[family_idx]
+    if fam not in _SPECTRAL_CACHE:
+        try:
+            with open(os.path.join(HERE, "spectral", f"spectral_{fam}.json")) as fh:
+                _SPECTRAL_CACHE[fam] = json.load(fh)
+        except Exception:  # noqa: BLE001
+            _SPECTRAL_CACHE[fam] = None
+    spec = _SPECTRAL_CACHE[fam]
+    if not spec:
+        return None
+    raw = np.asarray(vec_norm, dtype=np.float64) * SD + MU
+    center = np.array(spec["center"], dtype=np.float64)
+    w1 = np.array(spec["w1"], dtype=np.float64)
+    if len(center) != len(raw) or len(w1) != len(raw):
+        return None
+    proj = float(np.dot(raw - center, w1))
+    lo, hi = float(spec["lo"]), float(spec["hi"])
+    if hi <= lo:
+        return None
+    frac = min(max((proj - lo) / (hi - lo), 0.0), 1.0)
+    return int(frac * 63.999)
+
+
 class GraphMemory:
     def __init__(self, plugin_path: str = GRAPH3D_PLUGIN,
                  enabled: bool = True):
@@ -573,7 +699,8 @@ class GraphMemory:
         ptr = (ctypes.c_double * len(arr))(*arr.tolist())
         c = Graph3dCoord()
         self.lib.graph3d_encode(ptr, len(arr), ctypes.byref(c))
-        return int(c.x), int(c.y), int(c.z)
+        sx = _spectral_x(int(c.y), arr)
+        return (sx if sx is not None else int(c.x)), int(c.y), int(c.z)
 
     def remember(self, vec: np.ndarray, verdict: float) -> None:
         if not self.enabled or verdict < SOUND:
@@ -582,6 +709,9 @@ class GraphMemory:
         ptr = (ctypes.c_double * len(arr))(*arr.tolist())
         c = Graph3dCoord()
         self.lib.graph3d_encode(ptr, len(arr), ctypes.byref(c))
+        sx = _spectral_x(int(c.y), arr)
+        if sx is not None:
+            c.x = sx
         self.lib.graph3d_remember(ptr, len(arr), ctypes.byref(c), verdict)
 
     def count(self) -> int:
@@ -805,11 +935,22 @@ class LLM:
 # AFDE core
 # ---------------------------------------------------------------------------
 
+_VERIFY_CACHE: dict = {}
+
+
 def _verify_candidate(alus: AluEnsemble, canonical: Optional[str],
                       problem: str, candidate: str, family: str,
                       memory: Optional[GraphMemory] = None,
                       creates: Optional[CreateBridge] = None
                       ) -> tuple[AluResult, np.ndarray]:
+    # Residual memoization (focusing): identical (problem, candidate,
+    # family) queries recur across FDE iterations; the feature row and
+    # verdict are pure functions of the key, so cache them.  Creation
+    # consistency is part of the cached result.
+    key = (canonical, problem, candidate, family, creates is not None)
+    hit = _VERIFY_CACHE.get(key)
+    if hit is not None:
+        return hit
     vec = build_features(canonical, problem, candidate, family)
     result = alus.verify(family, vec)
     if creates is not None and creates.available and result.verdict is not None:
@@ -818,6 +959,9 @@ def _verify_candidate(alus: AluEnsemble, canonical: Optional[str],
         result.create_label = lab
     if memory is not None and result.verdict is not None:
         memory.remember(vec, result.verdict)
+    if len(_VERIFY_CACHE) > 1024:
+        _VERIFY_CACHE.clear()
+    _VERIFY_CACHE[key] = (result, vec)
     return result, vec
 
 
@@ -826,7 +970,8 @@ def _run_fde(llm: LLM, alus: AluEnsemble, problem: str,
              initial_family: str, initial_verdict: Optional[float],
              max_iters: int,
              memory: Optional[GraphMemory], trace: list[dict],
-             creates: Optional[CreateBridge] = None
+             creates: Optional[CreateBridge] = None,
+             ledger: Optional[dict] = None
              ) -> tuple[Optional[float], str, str]:
     """Full verify-revise loop.  Returns (best_verdict, best_answer, family).
 
@@ -836,12 +981,25 @@ def _run_fde(llm: LLM, alus: AluEnsemble, problem: str,
     The revision prompt contains no expected answer; each revision is
     re-judged by the ALU.  For unverifiable problems the verdict stays
     ~0.0 and the loop simply returns the initial candidate, unaccepted.
+
+    2M5 additions: D-optimal-lite family choice (no LLM planner call when
+    deterministic scoring has signal), HARQ-style evidence ledger across
+    iterations (discounted LLR accumulation with SPRT early-accept),
+    cycle detection (repeated (candidate,family) with no improvement
+    breaks instead of looping), and stall detection (two consecutive
+    <1e-3 improvements break -- contractive-tail stopping).
     """
     _, _, family_hint = canonical_info(canonical)
+    if ledger is None:
+        ledger = {"llr": 0.0}
+    shared = getattr(alus, "shared_clones", False)
 
     answer = f"Final answer: {initial_candidate}\n"
     best = (initial_verdict if initial_verdict is not None else -2.0,
             initial_candidate, initial_family)
+    visited: dict = {}
+    stall = 0
+    prev_best_v = best[0]
 
     for it in range(1, max_iters + 1):
         candidate = final_answer_text(answer)
@@ -850,9 +1008,23 @@ def _run_fde(llm: LLM, alus: AluEnsemble, problem: str,
             # ALU accept a row whose coord-58 family id was fabricated.
             families = [family_hint]
         else:
-            families = llm.plan_families(problem, candidate, None)
+            ranked = family_scores(problem)
+            if ranked and ranked[0][1] > 0:
+                families = [f for f, s in ranked if s > 0][:3]
+            else:
+                families = llm.plan_families(problem, candidate, None)
+
+        # Cycle detection: same candidate already judged at this family
+        # with no better verdict available -> revising is going in circles.
+        cyc_key = (candidate, families[0]) if families else None
+        if cyc_key is not None and cyc_key in visited:
+            trace.append({"stage": "fde_cycle", "candidate": candidate})
+            print(f"  cycle detected ({candidate[:40]!r} @{families[0]}); "
+                  f"stopping revision loop")
+            break
 
         best_iter = (-2.0, None, None)
+        best_result = None
         for family in families[:3]:
             result, _ = _verify_candidate(
                 alus, canonical, problem, candidate, family, memory, creates,
@@ -862,19 +1034,42 @@ def _run_fde(llm: LLM, alus: AluEnsemble, problem: str,
             trace.append({
                 "stage": f"fde_iter{it}", "family": family,
                 "verdict": result.verdict, "ms": result.ms,
+                "create_mse": result.create_mse,
             })
             print(f"    {family:16s} verdict={result.verdict:+.3f} "
                   f"({result.ms:.0f}ms)")
             if result.verdict > best_iter[0]:
                 best_iter = (result.verdict, family, candidate)
-            if result.verdict >= SOUND:
+                best_result = result
+            if result.verdict >= sound_threshold(family):
                 break
 
         v, fam, _ = best_iter
-        if fam is not None and v >= SOUND:
-            return v, candidate, fam
+        if fam is not None:
+            visited[(candidate, fam)] = v
+            # HARQ: soft-combine this iteration's evidence (discounted
+            # for cross-iteration correlation).
+            if best_result is not None and best_result.verdicts:
+                ledger["llr"] = ledger.get("llr", 0.0) + 0.5 * evidence_llr(
+                    best_result.verdicts, bool(shared))
+            if v >= sound_threshold(fam) and ledger.get("llr", 0.0) >= SPRT_A:
+                return v, candidate, fam
+            if v >= sound_threshold(fam) and fam == (family_hint or fam):
+                # canonical-family sound verdicts keep the classic exit
+                if family_hint is not None:
+                    return v, candidate, fam
         if v is not None and v > best[0]:
             best = (v, candidate, fam or initial_family)
+        # Stall detection (contractive tail): two tiny improvements -> stop.
+        if best[0] - prev_best_v < 1e-3:
+            stall += 1
+        else:
+            stall = 0
+        prev_best_v = best[0]
+        if stall >= 2:
+            trace.append({"stage": "fde_stall"})
+            print("  stall detected (improvement < 1e-3 twice); stopping")
+            break
         if it == max_iters:
             break
 
@@ -947,8 +1142,12 @@ def solve_one_afde(llm: LLM, alus: AluEnsemble, problem: str,
 
     # --- EXECUTE: one small ALU pass (1 family x 8 clones) ---
     if gate_family is None:
-        families = llm.plan_families(problem, candidate, None)
-        gate_family = families[0]
+        ranked = family_scores(problem)
+        if ranked and ranked[0][1] > 0:
+            gate_family = ranked[0][0]
+        else:
+            families = llm.plan_families(problem, candidate, None)
+            gate_family = families[0]
 
     gate_result, _ = _verify_candidate(
         alus, canonical, problem, candidate, gate_family, memory, creates,
@@ -966,36 +1165,53 @@ def solve_one_afde(llm: LLM, alus: AluEnsemble, problem: str,
         "verdict": verdict, "ms": gate_result.ms,
         "create_mse": gate_result.create_mse,
         "create_label": gate_result.create_label,
+        "llr": llr if 'llr' in dir() else None,
     })
 
-    # --- DECODE: asymmetric gate ---
+    # --- DECODE: evidence-theoretic asymmetric gate (2M5) ---
+    # SPRT over clone evidence (aliased clones count once), VoI in the
+    # undecided zone, conformal per-family sound threshold.
+    # Fast-path accept requires ALL of: CU confidence, sound verdict,
+    # and SPRT/VoI evidence acceptance.  Everything else routes to FDE,
+    # whose iterations soft-combine evidence (HARQ ledger).
+    sound_thr = sound_threshold(gate_family)
     conf_ok = confidence is not None and confidence >= theta
-    alu_ok = verdict is not None and verdict >= SOUND
+    llr = evidence_llr(gate_result.verdicts, bool(getattr(alus, "shared_clones", False))) \
+        if gate_result.verdicts else 0.0
+    ledger = {"llr": llr}
+    sprt_accept = llr >= SPRT_A
+    sprt_reject = llr <= SPRT_B
+    p_wrong = 1.0 / (1.0 + float(np.exp(np.clip(llr, -30.0, 30.0))))
+    voi_accept = (not sprt_reject) and (p_wrong * COST_ERR <= COST_REV)
+    alu_ok = verdict is not None and verdict >= sound_thr
     fde_triggered = False
     final_verdict = verdict
     final_answer = candidate
     final_family = gate_family
+    print(f"  evidence: LLR={llr:+.2f} (A={SPRT_A:.2f} B={SPRT_B:.2f}) "
+          f"P(wrong)~{p_wrong:.3f} sound_thr={sound_thr:.3f}")
 
-    if conf_ok and alu_ok:
+    if conf_ok and alu_ok and (sprt_accept or voi_accept):
         print(f"  GATE: ACCEPT (fast path: conf={confidence:.2f} >= "
-              f"theta={theta}, verdict={verdict:+.3f} >= +0.8)")
+              f"theta={theta}, verdict={verdict:+.3f} >= {sound_thr:.3f}, "
+              f"SPRT {'accept' if sprt_accept else 'VoI'})")
     elif not conf_ok:
         print(f"  GATE: TRIGGER FDE (conf={conf_str} < theta={theta})")
         fde_triggered = True
         final_verdict, final_answer, final_family = _run_fde(
             llm, alus, problem, canonical, candidate, gate_family, verdict,
-            max_iters, memory, trace, creates,
+            max_iters, memory, trace, creates, ledger,
         )
     else:
-        print(f"  GATE: TRIGGER FDE (ALU verdict={verdict:+.3f} < +0.8 "
-              f"despite conf={confidence:.2f} >= theta={theta})")
+        print(f"  GATE: TRIGGER FDE (evidence undecided/reject: "
+              f"LLR={llr:+.2f}, verdict={verdict!s} vs thr={sound_thr:.3f})")
         fde_triggered = True
         final_verdict, final_answer, final_family = _run_fde(
             llm, alus, problem, canonical, candidate, gate_family, verdict,
-            max_iters, memory, trace, creates,
+            max_iters, memory, trace, creates, ledger,
         )
 
-    accepted = final_verdict is not None and final_verdict >= SOUND
+    accepted = final_verdict is not None and final_verdict >= sound_threshold(final_family)
     verifiable = is_verifiable_problem(problem, canonical)
     if not verifiable:
         print("  NOTE: problem not verifiable by the ALU extractor "
@@ -1012,6 +1228,8 @@ def solve_one_afde(llm: LLM, alus: AluEnsemble, problem: str,
         "confidence": confidence,
         "gate_family": gate_family,
         "gate_verdict": verdict,
+        "gate_llr": llr,
+        "sound_threshold": sound_thr,
         "create_mse": gate_result.create_mse,
         "create_label": gate_result.create_label,
         "fde_triggered": fde_triggered,

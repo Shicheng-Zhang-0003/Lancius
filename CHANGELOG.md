@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+**2M5 new mathematics: evidence-theoretic gate + traversal.** The AFDE
+gate moves from fixed thresholds to SPRT (Wald) evidence accumulation
+over clone verdicts with a HARQ-style discounted ledger across FDE
+iterations, value-of-information triggering in the undecided zone, and
+conformal per-family acceptance thresholds (1% false-accept calibrated
+on held-out data). Family choice in the loop is deterministic
+D-optimal-lite scoring (no LLM planner call when signal exists); clone
+verdicts combine by log-opinion pooling when genuinely distinct;
+identical queries are memoized; revision loops stop on cycle/stall
+detection. Graph traversal becomes multigrid (coarse-to-fine strides)
++ deterministic hash-jump expander edges + heat-kernel random-walk
+endpoints. Graph memory x-coordinates gain a spectral (Laplacian
+eigenmap Nyström) axis — measured *below* predicate bits for label
+purity, retained for traversal geometry — and diagnostics
+(`tools/audit/sheaf_coherence_2m5.py`, `persistence_2m5.py`) find the
+sheaf condition vacuous at saturated verdicts but 4–6 disconnected
+solution basins per family.
+
 **Creation-model training (`train_create`).** Every trainer in the tree
 previously trained judgement models only (classifier head + cross-entropy
 + argmax metrics). The new `train_create` trainer trains CREATION models:
