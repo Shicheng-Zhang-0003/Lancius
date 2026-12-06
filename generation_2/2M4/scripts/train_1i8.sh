@@ -38,7 +38,10 @@ SAMPLES=5000
 THREADS=2
 
 build_plugins() {
-  if [ ! -f "${ALU_PLUGIN}" ]; then
+  # Rebuild whenever the .so is missing OR older than its source (the old
+  # existence-only check silently kept stale plugins after C edits).
+  if [ ! -f "${ALU_PLUGIN}" ] || \
+     [ "${REPO_DIR}/plugin/alu_verify_inprocess.c" -nt "${ALU_PLUGIN}" ]; then
     echo "=== Building in-process ALU bridge ==="
     gcc -Wall -Wextra -O3 -fPIC -std=c11 \
       -I"${REPO_ROOT}/include" -I"${REPO_DIR}/plugin" -shared \

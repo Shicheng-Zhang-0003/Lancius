@@ -10,12 +10,14 @@ counterpart of 2M3 and the training/validation counterpart of 2M1/2M2.
 | Component | Purpose |
 |-----------|---------|
 | `solve.py` | CU-controlled AFDE chatbot / solver (64-ALU ensemble) |
-| `plugin/alu_verify_inprocess.c` | In-process bridge: 64 independent `.lancius` graphs, ensemble API |
+| `plugin/alu_verify_inprocess.c` | In-process bridge: 64 clone slots (one graph shared per family when clone payloads alias), ensemble API |
 | `plugin/graph3d.c` | Graph-expansion layer: encode, decode, sample, traverse, memory |
 | `scripts/graph3d_train.py` | Label-preserving graph3d target generation + I7 fine-tune |
 | `scripts/prepare_models.sh` | Builds `models/alu_<fam>_clone<1..8>.lancius` |
 | `scripts/eval_2m4_all.py` | Per-family accuracy / MAE on the I7 corpus |
-| `scripts/stress_2m4.py` | 64-ALU integrity, AFDE gate tests, timings, memory |
+| `scripts/stress_2m4.py` | 64-ALU integrity, answer-soundness probes, AFDE gate tests, timings, memory |
+| `scripts/test_math_contract.py` | Feature-level regression tests for the verification contract (no models) |
+| `scripts/test_graph3d_consistency.py` | graph3d encode/decode + MU/SD table consistency tests |
 
 ## 64-ALU model tree
 
@@ -30,13 +32,31 @@ generation_2/2M4/models/
     alu_probability_clone1..8.lancius
 ```
 
-Each clone is a full, independently loaded Lancius graph. `VERIFYALL` /
-`lancius_verify_ensemble()` runs all 8 clones of a family and returns the
-**median** fluid verdict, matching the 2M2 CPU instruction.
+`VERIFYALL` / `lancius_verify_ensemble()` runs all 8 clones of a family and
+returns the **median** (mean of the two middle verdicts) fluid verdict,
+matching the 2M2 CPU instruction.
+
+**Honest clone status:** the shipped tree currently has **8 distinct trained
+payloads**, one per family, symlinked into 8 clone slots each — the clones
+are aliases, not independently trained models. The runtime detects aliasing
+(`clones_are_aliases` in `solve.py`) and shares one loaded graph per family
+(~690 MB, ~2 s) instead of loading identical weights 64 times (~5.5 GB);
+for aliased trees the verdicts are identical either way. Until distinct
+per-clone models exist, the 8-clone median is one model's verdict repeated
+8×, not an ensemble in any statistical sense. `prepare_models.sh` and the
+stress test report this loudly (`LANCIUS_REQUIRE_DISTINCT_CLONES=1` makes
+both fail unless all 64 payloads differ).
 
 Model sources are the retrained 1I8 graph3d models in
 `generation_2/2M4/models_trained/<family>/`. `prepare_models.sh` symlinks
 those into the canonical clone names (use `--copy` for a self-contained tree).
+
+**Family order (canonical):** `algebra, calculus, linear_algebra,
+number_theory, probability, combinatorics, geometry, logic` — the I7 corpus
+order (`generation_1/I7/gen_data_i7.py`), used for coord 58, the 2M2 ISA ids,
+the bridge routing index and graph3d `y` alike. (An earlier audit found
+alphabetical order in several places, mislabeling 6 of 8 families at
+coord 58; the trained nets ignore coord 58, which hid it.)
 
 ## AFDE cycle
 
@@ -58,33 +78,85 @@ The Control Unit stays in control. In chat, Qwen may emit
 `[VERIFY <family> <candidate>]`; the system executes the 8-clone ensemble
 mid-turn, replaces the tag with the verdict, and lets Qwen continue.
 
+The FDE revision loop runs on **any** problem (bounded by `--max-iters`),
+not only the hardcoded demo set. The revision prompt deliberately does
+**not** contain the expected answer — an earlier version leaked
+`Expected final value(s): ...` into it, so the demo converged because the
+CU was handed the answer. Each revision is re-derived from the problem
+alone and re-judged by the ALU.
+
+### Verification contract (what the ALU actually judges)
+
+The 65-dim row is built by `generation_2/2M1/feature_extractor.py` from
+**(problem, claimed final answer)** only:
+
+- The claimed answer is the last number in the final-answer segment of the
+  CU output. Working/intermediate numbers never count: for
+  `gcd(48, 18)`, `12` (first remainder) and `0` (last remainder) are wrong
+  answers (verdict −0.5), only `6` passes. Both quadratic roots are
+  acceptable (`x_plus`/`x_minus`); for slope problems the acceptable step
+  follows the wording (slope vs intercept).
+- Parameters come from explicit params, a `KNOWN_PROBLEMS` entry, or the
+  deterministic parser (`gcd`, `mod`, 2×2 determinant, linear, quadratic,
+  definite integral of a power, dot product, slope). **There is no random
+  fallback instance** — an earlier version verified free-form problems
+  against a fixed-seed random problem (correct answers failed, wrong ones
+  passed).
+- Unparseable problems and expression-answer algorithms (derivatives,
+  expansions, 2×2 systems, …) **fail closed**: the row is undecidable
+  (verdict ≈ 0.0, never accepted). A lone number cannot soundly verify an
+  expression answer, so the system says so instead of guessing.
+- Corpus accuracy (below) measures reproduction of the corpus label rule —
+  the labels are a deterministic function of the same semantic predicates
+  the nets see — not open-ended mathematical verification. The
+  answer-soundness probes in `stress_2m4.py` and `test_math_contract.py`
+  are the evidence for the live path.
+
 ## 3D graph layer
 
 ```
 language space (Qwen text)
         | graph3d_encode
         v
-graph space  x=64 problem buckets, y=8 families, z=5 verdict levels
+graph space  x=64 predicate-pattern buckets, y=8 families, z=5 verdict levels
         | graph3d_sample
         v
 ALU space    64 verifiers
 ```
 
-`graph3d_remember()` / `graph3d_recall()` persist verified answers to
-`/tmp/2m4_memory.txt` for the self-improvement loop.
+Coordinates are computed from the **z-scored** feature vector (coords are
+denormalized with the pinned corpus MU/SD, tables embedded in `graph3d.c`):
 
-**Honest limit:** `graph3d_decode()` currently reconstructs only the
-coordinate probe channels (family, overall/structural flags, step index). It
-does **not** regenerate a full answer vector, so traversal is a navigation
-and memory layer, not an answer generator. Generation still comes from the
-CU (Qwen) and the ALU candidate filter.
+- `y` = I7 family id recovered from coord 58.
+- `z` = feature-implied verdict level under the I6/I7 label contract
+  (undecidable / structure-invalid / final-wrong / step-wrong / all-right).
+- `x` packs the six semantic predicates into 6 bits. The sparse schema's
+  coords 0–49 are always zero, so the features carry **no problem identity**
+  to bucket by — x is a predicate-pattern bucket, not a problem bucket
+  (the previous implementation summed coords 0–49 and always produced 0).
+
+`graph3d_remember()` / `graph3d_recall()` persist verified answers to
+`/tmp/2m4_memory.txt` (override with `LANCIUS_GRAPH3D_MEMORY`) for the
+self-improvement loop. `graph3d_train.py` records
+`coord_family_mismatches` in its stats so a family-order regression in
+encode is caught at training time.
+
+**Honest limit:** `graph3d_decode()` reconstructs a z-scored predicate
+pattern whose label-oracle class equals the coordinate's z level — nothing
+more. The sparse features contain no answer value, so no coordinate can be
+decoded back into a candidate answer; traversal is a navigation/memory
+layer, not an answer generator. Generation still comes from the CU (Qwen)
+and the ALU candidate filter.
 
 ## Graph3d training
 
-The earlier 1I8 run collapsed because of two bugs: the family map was not
-alphabetical, and `graph3d.c` emitted `VERIFYALL R0, <integer>` instead of a
-family name. Every graph sample therefore returned `0.0`, and blending with
-`alpha = 0.5` halved every target.
+The earlier 1I8 run collapsed because `graph3d.c` emitted
+`VERIFYALL R0, <integer>` instead of a family name: every graph sample
+therefore returned `0.0`, and blending with `alpha = 0.5` halved every
+target. (A later audit additionally found the runtime family order was
+alphabetical while the corpus coord-58 ids use the I7 order above; that is
+now unified on the corpus order everywhere, and `graph3d_train.py` asserts
+encode recovers the right family id.)
 
 The current trainer fixes both and is label-preserving:
 
@@ -136,7 +208,8 @@ gcc -Wall -Wextra -O3 -fPIC -std=c11 -shared \
 ## Run
 
 ```bash
-# Interactive CU chatbot (loads all 64 ALUs, ~12 s / ~5.5 GB)
+# Interactive CU chatbot (alias trees auto-share one graph per family:
+# ~2 s / ~0.7 GB; distinct payloads load independently)
 python3 generation_2/2M4/solve.py --chat
 
 # One AFDE solve
@@ -145,7 +218,7 @@ python3 generation_2/2M4/solve.py --problem "What is the gcd of 48 and 18?"
 # Generative candidate filtering
 python3 generation_2/2M4/solve.py --problem "Solve x^2 - 5x + 6 = 0" --generate
 
-# Low-memory debug: one graph aliased across the 8 clone slots
+# Force one graph aliased across the 8 clone slots (debug)
 python3 generation_2/2M4/solve.py --chat --shared-clones
 
 # Calibrated demo
@@ -165,11 +238,15 @@ verification row.
 ## Validate
 
 ```bash
+# Feature-contract regression tests (fast, no models)
+python3 generation_2/2M4/scripts/test_math_contract.py
+python3 generation_2/2M4/scripts/test_graph3d_consistency.py
+
 # Per-family accuracy / MAE (shared clone graph, fast)
 python3 generation_2/2M4/scripts/eval_2m4_all.py \
     --models-dir generation_2/2M4/models --n 200
 
-# Full integrity + AFDE gate + memory + timing stress test (64 independent)
+# Full integrity + soundness + AFDE gate + memory + timing stress test
 python3 generation_2/2M4/scripts/stress_2m4.py --rows 100
 ```
 
@@ -185,10 +262,10 @@ calling the verifier; the raw corpus rows are not in model input space.
 | Hidden 2 | 2560 (tanh) |
 | Output width | 5 (veracity levels) |
 | Parameters | 10,771,461 per ALU |
-| ALU count | 8 families x 8 clones = 64 |
+| ALU count | 8 families x 8 clones = 64 slots (8 distinct payloads today) |
 | Export file | `alu_<family>_graph3d.lancius` (~86 MB) |
-| Load time | ~12.5 s for 64 independent graphs |
-| Ensemble latency | ~45 ms per 8-clone family pass |
+| Load time | ~2 s shared (aliased tree) / ~12.5 s for 64 independent graphs |
+| Ensemble latency | ~60 ms per 8-clone family pass (shared graph) |
 | Graph dims | 64 x 8 x 5 = 2560 cells |
 
 ## Files
@@ -205,7 +282,9 @@ generation_2/2M4/
 │   ├── graph3d_train.py        # graph3d target generation + fine-tune
 │   ├── prepare_models.sh       # build 64-ALU tree
 │   ├── eval_2m4_all.py         # corpus accuracy/MAE
-│   └── stress_2m4.py           # integrity + AFDE gate stress test
+│   ├── stress_2m4.py           # integrity + soundness + AFDE gate stress test
+│   ├── test_math_contract.py   # verification-contract regression tests
+│   └── test_graph3d_consistency.py  # graph3d encode/decode tests
 ├── models/                     # 64 clone symlinks (generated)
 ├── models_trained/             # retrained 1I8 models (generated)
 └── README.md
@@ -222,11 +301,22 @@ generation_2/2M4/
 
 ## Known limitations
 
-- `graph3d_decode()` is a coordinate probe, not a full generative decoder;
+- `graph3d_decode()` reconstructs a predicate pattern, not an answer;
   candidate generation still relies on Qwen.
-- The 65-dim feature extractor treats some numerically wrong answers as
-  structurally valid (for example `12` and `6` share a feature vector for
-  `gcd(48, 18)`). The ALU gate catches many but not all wrong answers.
-- The 8 clones of a family currently share the same trained payload; they are
-  independent graph instances, not independently seeded models.
-- A full 64-ALU load needs about 5.5 GB of RAM.
+- The 8 clones of a family currently share the same trained payload
+  (8 distinct payloads in 64 slots). The runtime shares one loaded graph
+  per family for aliased trees; the clone median has no ensemble diversity
+  until per-clone models are trained. A fully independent 64-graph load
+  needs about 5.5 GB of RAM.
+- Answer-only verification covers single-number answers (gcd, mod,
+  determinant, linear/quadratic roots, definite integrals of powers,
+  dot products, series sums, slopes). Expression answers (derivatives,
+  expansions, systems) and unparseable problems fail closed as
+  undecidable rather than being guessed at.
+- The deterministic parser covers the patterns listed in
+  `parse_params_from_problem()`; anything else is unverifiable by design,
+  not silently approximated.
+- Corpus accuracy is reproduction of a deterministic label rule over the
+  same predicates the nets receive (see "Verification contract"); treat
+  the soundness probes, not the corpus metric, as evidence about live
+  math verification.

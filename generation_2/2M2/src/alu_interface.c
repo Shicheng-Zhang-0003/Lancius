@@ -13,9 +13,12 @@
 #include <unistd.h>
 #include <math.h>
 
+/* Canonical I7 corpus order: index == feature coord-58 family id ==
+ * isa.c family id == 2M4 bridge routing index.  (Previously alphabetical,
+ * which disagreed with the I7 corpus coord-58 ids for 6 of 8 families.) */
 static const char *family_names[] = {
-    "algebra", "calculus", "combinatorics", "geometry",
-    "linear_algebra", "logic", "number_theory", "probability",
+    "algebra", "calculus", "linear_algebra", "number_theory",
+    "probability", "combinatorics", "geometry", "logic",
 };
 
 static const double levels[5] = {-1.0, -0.5, 0.0, 0.5, 1.0};
@@ -451,10 +454,16 @@ int alu_execute_ensemble(alu_array_t *alu, const double *feature_vec, int family
             }
         }
     }
-    double median = sorted[NUM_ALU_CLONES / 2];
+    /* True median of 8: average of the two middle values (was the upper-
+     * middle element).  best_clone is then the clone closest to it, since
+     * the averaged median need not equal any single clone verdict. */
+    double median = 0.5 * (sorted[NUM_ALU_CLONES / 2 - 1] +
+                           sorted[NUM_ALU_CLONES / 2]);
 
+    double best_dist = fabs(verdicts[0] - median);
     for (int c = 1; c <= NUM_ALU_CLONES; c++) {
-        if (verdicts[c-1] == median) { best_clone = c; break; }
+        double d = fabs(verdicts[c-1] - median);
+        if (d < best_dist) { best_dist = d; best_clone = c; }
     }
 
     fill_result(result, family, best_clone, median, total_us);

@@ -88,7 +88,8 @@ sys.path.insert(0, os.path.join(GEN2, "2M1"))
 sys.path.insert(0, os.path.join(GEN2, "2M2", "scripts"))
 
 from feature_extractor import (  # noqa: E402
-    KNOWN_PROBLEMS, extract_features, save_vector,
+    KNOWN_PROBLEMS, extract_features, match_algorithm,
+    parse_params_from_problem, save_vector,
 )
 from algos import ALGORITHMS  # noqa: E402
 
@@ -109,9 +110,11 @@ DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
 MAX_NEW_TOKENS = 512
 PLAN_TOKENS = 32
 
-# Alphabetical == feature coord 58 family id == 2M2 ISA family id.
-FAMILIES = ["algebra", "calculus", "combinatorics", "geometry",
-            "linear_algebra", "logic", "number_theory", "probability"]
+# Canonical I7 corpus order == feature coord-58 family id == 2M2 ISA family
+# id == in-process bridge routing index.  (Was alphabetical, contradicting
+# the I7 corpus for 6 of 8 families; see feature_extractor.I7_FAMILIES.)
+FAMILIES = ["algebra", "calculus", "linear_algebra", "number_theory",
+            "probability", "combinatorics", "geometry", "logic"]
 FAMILY_ID = {name: i for i, name in enumerate(FAMILIES)}
 
 LEVEL_VALUES = [-1.0, -0.5, 0.0, 0.5, 1.0]
@@ -237,19 +240,47 @@ class AluResult:
     mode: str = "inprocess"
 
 
+def clones_are_aliases(models_dir: str) -> bool:
+    """True iff every family's 8 clone files resolve to one real payload.
+
+    The shipped 2M4 model tree symlinks 8 clones to a single trained model
+    per family (see scripts/prepare_models.sh), so loading 64 independent
+    graphs would spend ~5.5 GB re-loading identical weights 8x.  When the
+    clones are aliases the bridge's shared mode (one graph aliased across
+    clone slots) is exactly equivalent and 8x cheaper; genuinely distinct
+    per-clone models are still loaded independently.
+    """
+    for fam in FAMILIES:
+        seen = set()
+        for c in range(1, 9):
+            path = os.path.join(models_dir, f"alu_{fam}_clone{c}.lancius")
+            if not os.path.exists(path):
+                return False
+            seen.add(os.path.realpath(path))
+        if len(seen) != 1:
+            return False
+    return True
+
+
 class AluEnsemble:
-    """8 families x 8 clones.  Loads all 64 models independently by default."""
+    """8 families x 8 clones.
+
+    shared_clones=None (default) auto-detects alias clone trees and shares
+    one loaded graph per family in that case; pass True/False to force.
+    """
 
     def __init__(self, models_dir: str = MODELS_DIR,
                  plugin_path: str = ALU_PLUGIN,
                  cpu_bin: str = CPU_BIN,
-                 shared_clones: bool = False,
+                 shared_clones: Optional[bool] = None,
                  verbose: bool = True):
         self.models_dir = models_dir
         self.cpu_bin = cpu_bin
         self.plugin_path = plugin_path
         self.lib = None
         self.mode = "inprocess"
+        if shared_clones is None:
+            shared_clones = clones_are_aliases(models_dir)
         self.shared_clones = shared_clones
         self.verbose = verbose
 
@@ -531,18 +562,21 @@ def is_math_problem(text: str) -> bool:
     ))
 
 
-def expected_final_values(canonical: Optional[str]) -> Optional[list[F]]:
-    algo_name, params, _ = canonical_info(canonical)
-    if algo_name is None or params is None:
-        return None
-    for algo in ALGORITHMS:
-        if algo.name == algo_name:
-            try:
-                steps = algo._steps(params)
-                return [F(steps[-1]["value"])]
-            except Exception:  # noqa: BLE001
-                return None
-    return None
+def is_verifiable_problem(problem: str,
+                          canonical: Optional[str]) -> bool:
+    """True iff the extractor can build features for THIS problem instance.
+
+    That is: a KNOWN_PROBLEMS canonical entry, or the deterministic parser
+    understands the problem's numbers.  Everything else fails closed in the
+    extractor (undecidable row, verdict ~0.0), and solve_one_afde reports
+    it as not verifiable instead of pretending the ALU judged it.
+    """
+    if canonical is not None:
+        return True
+    algo_name = match_algorithm(problem)
+    if algo_name is None:
+        return False
+    return parse_params_from_problem(problem, algo_name) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -590,17 +624,18 @@ class LLM:
         return seen or [family_hint or "algebra"]
 
     def revise(self, problem: str, previous: str, verdict: float,
-               family: str, expected: Optional[list[F]] = None) -> str:
+               family: str) -> str:
+        # NOTE: the expected answer is deliberately NOT included.  The old
+        # prompt leaked "Expected final value(s): ..." into the revision,
+        # so the "revise" step was handed the answer and the demo converged
+        # by construction rather than by verification.  The CU must re-derive
+        # the answer from the problem alone; the ALU then re-judges it.
         candidate = final_answer_text(previous)
-        ef = ""
-        if expected:
-            ef = f"Expected final value(s): {', '.join(str(v) for v in expected)}."
         prompt = (
             f"Problem: {problem}\n"
             f"Previous answer: {candidate}\n"
             f"Verifier ({family} family) verdict: {verdict:+.3f} "
             f"(+1 fully valid, 0 uncertain, -1 invalid).\n"
-            f"{ef}\n"
             f"The answer is probably wrong. Check each step and provide a "
             f"corrected answer. End with 'Final answer: ...' and "
             f"'Confidence: ...'."
@@ -664,12 +699,19 @@ def _verify_candidate(alus: AluEnsemble, canonical: Optional[str],
 def _run_fde(llm: LLM, alus: AluEnsemble, problem: str,
              canonical: Optional[str], initial_candidate: str,
              initial_family: str, initial_verdict: Optional[float],
-             expected: Optional[list[F]], max_iters: int,
+             max_iters: int,
              memory: Optional[GraphMemory], trace: list[dict]
              ) -> tuple[Optional[float], str, str]:
-    """Full verify-revise loop.  Returns (best_verdict, best_answer, family)."""
+    """Full verify-revise loop.  Returns (best_verdict, best_answer, family).
+
+    Revisions run for up to max_iters iterations on ANY problem (previously
+    the loop broke before the first revision unless the problem string was
+    a KNOWN_PROBLEMS key, so non-demo problems never actually revised).
+    The revision prompt contains no expected answer; each revision is
+    re-judged by the ALU.  For unverifiable problems the verdict stays
+    ~0.0 and the loop simply returns the initial candidate, unaccepted.
+    """
     _, _, family_hint = canonical_info(canonical)
-    calibrated = canonical is not None and canonical in KNOWN_PROBLEMS
 
     answer = f"Final answer: {initial_candidate}\n"
     best = (initial_verdict if initial_verdict is not None else -2.0,
@@ -707,11 +749,11 @@ def _run_fde(llm: LLM, alus: AluEnsemble, problem: str,
             return v, candidate, fam
         if v is not None and v > best[0]:
             best = (v, candidate, fam or initial_family)
-        if not calibrated or it == max_iters:
+        if it == max_iters:
             break
 
         answer = llm.revise(problem, answer, v if v is not None else -2.0,
-                            fam or initial_family, expected)
+                            fam or initial_family)
         print(f"  revision: {final_answer_text(answer)[:100]}")
 
     return best[0], best[1], best[2]
@@ -800,7 +842,7 @@ def solve_one_afde(llm: LLM, alus: AluEnsemble, problem: str,
         fde_triggered = True
         final_verdict, final_answer, final_family = _run_fde(
             llm, alus, problem, canonical, candidate, gate_family, verdict,
-            expected_final_values(canonical), max_iters, memory, trace,
+            max_iters, memory, trace,
         )
     else:
         print(f"  GATE: TRIGGER FDE (ALU verdict={verdict:+.3f} < +0.8 "
@@ -808,14 +850,20 @@ def solve_one_afde(llm: LLM, alus: AluEnsemble, problem: str,
         fde_triggered = True
         final_verdict, final_answer, final_family = _run_fde(
             llm, alus, problem, canonical, candidate, gate_family, verdict,
-            expected_final_values(canonical), max_iters, memory, trace,
+            max_iters, memory, trace,
         )
 
     accepted = final_verdict is not None and final_verdict >= SOUND
+    verifiable = is_verifiable_problem(problem, canonical)
+    if not verifiable:
+        print("  NOTE: problem not verifiable by the ALU extractor "
+              "(no deterministic parse); verdict is fail-closed "
+              "undecidable, answer is NOT ALU-accepted.")
     elapsed = time.time() - t_total
     return {
         "problem": problem,
         "canonical": canonical,
+        "verifiable": verifiable,
         "qwen_answer": answer,
         "final": final_answer,
         "final_family": final_family,
@@ -1093,7 +1141,10 @@ def main() -> int:
 
     alus = AluEnsemble(
         models_dir=args.models_dir, plugin_path=args.alu_plugin,
-        cpu_bin=args.cpu_bin, shared_clones=args.shared_clones,
+        cpu_bin=args.cpu_bin,
+        # --shared-clones forces sharing; otherwise auto-detect alias trees
+        # (store_true default False would otherwise force 64 loads).
+        shared_clones=True if args.shared_clones else None,
     )
     memory = GraphMemory(args.graph3d_plugin, enabled=not args.no_memory)
     llm = LLM(ollama)

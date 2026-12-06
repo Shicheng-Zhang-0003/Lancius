@@ -30,86 +30,142 @@
 #include <string.h>
 #include <unistd.h>
 
-/* ---- Feature → graph mapping ---- */
+/* ---- Feature → graph mapping ----
+ *
+ * INPUT SPACE: host feature vectors are in the pinned z-scored space
+ * ((raw - MU) / SD, clamped to [-8, 8]) that the trained verifiers and the
+ * corpus use.  The tables below are that pinned normalization, copied from
+ * generation_1/I7/corpus/mu_sd.txt (effective SD: 1.0 where the file has
+ * ~0).  scripts/test_graph3d_consistency.py asserts they still match.
+ * (Previously this layer read raw thresholds -- e.g. coord 58 > 0.5 -- off
+ * z-scored inputs, so family/x/z were all garbage, and decode emitted raw
+ * 0/1 predicates into a pipeline that expects z-scored inputs.)
+ */
+static const double GRAPH3D_MU[65] = {
+    0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+    0.81712568633615301, 0, 0, 0.37159025274717239, 0,
+    0.2639917529994078, 0, 0.55339713548330494, 1.8669951819384838, 0.18794826615585955,
+    0.18766313049708649, 0.65288754688288231, 0, 0, 0,
+};
+static const double GRAPH3D_SD[65] = {
+    1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1,
+    0.38656344765874706, 1, 1, 0.48322969363493057, 1,
+    0.44079485857624201, 1, 0.49714056958046504, 1.815511837726498, 0.3906708530267699,
+    0.39044292790284213, 0.47605188583565583, 1, 1, 1,
+};
+
+/* Denormalize one coordinate back to raw predicate space. */
+static double g3d_raw(const double *feat, size_t feat_dim, int i) {
+    if (i < 0 || (size_t)i >= feat_dim || i >= 65) return 0.0;
+    return feat[i] * GRAPH3D_SD[i] + GRAPH3D_MU[i];
+}
+
+static int g3d_flag(const double *feat, size_t feat_dim, int i) {
+    return g3d_raw(feat, feat_dim, i) >= 0.5;
+}
 
 int32_t graph3d_family_from_features(const double *feat, size_t feat_dim) {
-    if (feat_dim < 59) return 0;
-    /* Coord 58 = family ID (I7 extension), value in [0,7] */
-    double fam = feat[58];
+    /* Coord 58 = I7 family ID (canonical corpus order), in z-scored space. */
+    long fam = lround(g3d_raw(feat, feat_dim, 58));
     if (fam < 0) fam = 0;
     if (fam > 7) fam = 7;
     return (int32_t)fam;
 }
 
 int32_t graph3d_x_from_features(const double *feat, size_t feat_dim) {
-    /* Quantize problem variables from features into X bucket [0, 64).
-     * Uses coords 0-49 (semantic predicate measurements).
-     * Strategy: sum of active semantic predicates scaled into bucket range.
-     */
-    double sum = 0.0;
-    size_t n = feat_dim < 50 ? feat_dim : 50;
-    for (size_t i = 0; i < n; i++) {
-        double v = feat[i];
-        if (v > 0.0) sum += v;
-        else if (v < 0.0) sum -= v;
+    /* X bucket [0, 64): one bit per semantic predicate (coords 50, 53, 55,
+     * 57, 60, 61).  The sparse schema's coords 0-49 are always zero, so the
+     * features carry NO problem identity to bucket by (the previous version
+     * summed coords 0-49 and therefore always produced x = 0).  X is thus
+     * honestly a predicate-pattern bucket, not a problem bucket. */
+    static const int coords[6] = {50, 53, 55, 57, 60, 61};
+    int32_t bits = 0;
+    for (int k = 0; k < 6; k++) {
+        if (g3d_flag(feat, feat_dim, coords[k])) bits |= (1 << k);
     }
-    /* Clamp sum to [0, 64) */
-    if (sum < 0.0) sum = 0.0;
-    if (sum > 63.0) sum = 63.0;
-    return (int32_t)sum;
+    return bits; /* 0..63 */
 }
 
 void graph3d_encode(const double *feat, size_t feat_dim,
                     graph3d_coord_t *coord) {
     coord->x = graph3d_x_from_features(feat, feat_dim);
     coord->y = graph3d_family_from_features(feat, feat_dim);
-    /* Derive Z from overall row flag (coord 59) and structural validity (50) */
-    double overall = feat_dim > 59 ? feat[59] : 0.0;
-    double structural = feat_dim > 50 ? feat[50] : 0.0;
-    double verdict_est = (overall > 0.5) ? 1.0 :
-                         (structural > 0.5) ? 0.5 : 0.0;
-    /* Map to Z index: -1→0, -0.5→1, 0→2, +0.5→3, +1→4 */
-    if (verdict_est >= 0.75)      coord->z = GRAPH3D_Z_PLAIN_TRUE;
-    else if (verdict_est >= 0.25) coord->z = GRAPH3D_Z_MOSTLY_TRUE;
-    else if (verdict_est >= -0.25) coord->z = GRAPH3D_Z_UNDECIDABLE;
-    else if (verdict_est >= -0.75) coord->z = GRAPH3D_Z_MOSTLY_FALSE;
-    else                          coord->z = GRAPH3D_Z_PLAIN_FALSE;
+    /* Z = feature-implied verdict level under the I6/I7 sparse-label
+     * contract for an OVERALL row (verifier5.i6_label_from_features):
+     * undecidable → 0.0; structure invalid → -1; final wrong → -0.5;
+     * final right but a step wrong → +0.5; everything right → +1. */
+    int undecidable = g3d_flag(feat, feat_dim, 55);
+    int struct_ok   = g3d_flag(feat, feat_dim, 50);
+    int final_exact = g3d_flag(feat, feat_dim, 53);
+    int n_wrong     = g3d_flag(feat, feat_dim, 57);
+    if (undecidable)       coord->z = GRAPH3D_Z_UNDECIDABLE;
+    else if (!struct_ok)   coord->z = GRAPH3D_Z_PLAIN_FALSE;
+    else if (!final_exact) coord->z = GRAPH3D_Z_MOSTLY_FALSE;
+    else if (n_wrong)      coord->z = GRAPH3D_Z_MOSTLY_TRUE;
+    else                   coord->z = GRAPH3D_Z_PLAIN_TRUE;
 }
 
 void graph3d_decode(const graph3d_coord_t *coord,
                     double *feat, size_t feat_dim) {
-    /* Reconstruct a 65-dim feature vector from a 3D graph coordinate.
-     * Zero everything first, then set the semantic predicates based on Z.
-     * This is the key generative operation: given a coordinate (x, y, z)
-     * that produced verdict=+1, decode back into a feature vector that
-     * represents a candidate answer. */
-    size_t n = feat_dim < 65 ? feat_dim : 65;
-    for (size_t i = 0; i < n; i++) feat[i] = 0.0;
+    /* Reconstruct a z-scored 65-dim feature vector for a graph coordinate.
+     * Only the semantic predicates (coords 50, 53, 55, 57, 59, 61) plus the
+     * family id (58) are set; every other raw coordinate is 0.  The raw
+     * predicate pattern is chosen so the I6 label oracle maps it to exactly
+     * the coordinate's Z level (overall-row semantics).  X is NOT encoded
+     * into the vector: the sparse schema has no free coordinate left, and
+     * coord 60 is the is-final-step flag (0 for overall rows), not a bucket.
+     * NOTE: this reconstructs a predicate pattern, not an answer -- the
+     * sparse features carry no answer value to recover. */
+    double raw[65] = {0};
+    int z = coord->z;
+    if (z < 0) z = 0;
+    if (z > GRAPH3D_Z_RES - 1) z = GRAPH3D_Z_RES - 1;
+    int y = coord->y;
+    if (y < 0) y = 0;
+    if (y > GRAPH3D_Y_RES - 1) y = GRAPH3D_Y_RES - 1;
 
-    /* Set family ID at coord 58 */
-    if (feat_dim > 58) feat[58] = (double)coord->y;
-
-    /* Set overall row flag at coord 59 based on Z */
-    if (feat_dim > 59) {
-        double zval = GRAPH3D_Z_VALUES[coord->z];
-        feat[59] = (zval > 0.0) ? 1.0 : 0.0;
+    raw[58] = (double)y;   /* family id (I7 order) */
+    raw[59] = 1.0;         /* overall row */
+    raw[61] = 1.0;         /* local-exact fallback for overall rows */
+    switch (z) {
+        case GRAPH3D_Z_PLAIN_TRUE:                    /* +1.0 */
+            raw[50] = 1.0; raw[53] = 1.0; break;
+        case GRAPH3D_Z_MOSTLY_TRUE:                   /* +0.5 */
+            raw[50] = 1.0; raw[53] = 1.0; raw[57] = 1.0; break;
+        case GRAPH3D_Z_UNDECIDABLE:                   /*  0.0 */
+            raw[55] = 1.0; break;
+        case GRAPH3D_Z_MOSTLY_FALSE:                  /* -0.5 */
+            raw[50] = 1.0; raw[57] = 1.0; break;
+        default:                                      /* -1.0 */
+            raw[57] = 1.0; break;
     }
 
-    /* Set structural validity at coord 50 */
-    if (feat_dim > 50) {
-        double zval = GRAPH3D_Z_VALUES[coord->z];
-        feat[50] = (zval > -1.0) ? 1.0 : 0.0;
+    size_t m = feat_dim < 65 ? feat_dim : 65;
+    for (size_t i = 0; i < m; i++) {
+        double v = (raw[i] - GRAPH3D_MU[i]) / GRAPH3D_SD[i];
+        if (v > 8.0) v = 8.0;
+        if (v < -8.0) v = -8.0;
+        feat[i] = v;
     }
-
-    /* Set step-index float at coord 60 from X bucket */
-    if (feat_dim > 60) {
-        feat[60] = (double)coord->x / (double)(GRAPH3D_X_RES - 1);
-    }
-
-    /* Set is-final-step flag at coord 61 */
-    if (feat_dim > 61) {
-        feat[61] = 1.0;
-    }
+    for (size_t i = m; i < feat_dim; i++) feat[i] = 0.0;
 }
 
 /* ---- ALU sampling ---- */
@@ -125,10 +181,12 @@ static int write_feature_batch(const double *feat, size_t feat_dim,
     return 0;
 }
 
-/* Alphabetical, same order as the ISA / I7 family-id at coord 58. */
+/* Canonical I7 corpus order: coord->y IS the feature coord-58 family id,
+ * so this table must use the corpus order.  (It previously used alphabetical
+ * order, which routed 6 of 8 families to the wrong VERIFYALL family.) */
 static const char *GRAPH3D_FAMILY_NAMES[GRAPH3D_Y_RES] = {
-    "algebra", "calculus", "combinatorics", "geometry",
-    "linear_algebra", "logic", "number_theory", "probability"
+    "algebra", "calculus", "linear_algebra", "number_theory",
+    "probability", "combinatorics", "geometry", "logic"
 };
 
 static double run_verify_at_coord(const graph3d_coord_t *coord,
@@ -410,11 +468,16 @@ int graph3d_explore(const graph3d_coord_t *start,
 /* Record that a given (problem, answer) pair produced verdict=+1.
  * This builds a corpus of verified-correct answers that can be
  * used for retraining the ALU models (self-improvement loop). */
+static const char *g3d_memory_path(void) {
+    const char *p = getenv("LANCIUS_GRAPH3D_MEMORY");
+    return (p && *p) ? p : "/tmp/2m4_memory.txt";
+}
+
 void graph3d_remember(const double *problem_feat, size_t feat_dim,
                       const graph3d_coord_t *canonical,
                       double verdict) {
     /* Append to a memory file for later retraining */
-    FILE *fh = fopen("/tmp/2m4_memory.txt", "a");
+    FILE *fh = fopen(g3d_memory_path(), "a");
     if (!fh) return;
 
     fprintf(fh, "PROBLEM:");
@@ -432,7 +495,7 @@ void graph3d_remember(const double *problem_feat, size_t feat_dim,
 int graph3d_recall(graph3d_coord_t *out_coords,
                    double *out_verdicts,
                    int max_entries) {
-    FILE *fh = fopen("/tmp/2m4_memory.txt", "r");
+    FILE *fh = fopen(g3d_memory_path(), "r");
     if (!fh) return 0;
 
     int count = 0;

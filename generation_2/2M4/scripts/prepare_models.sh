@@ -18,6 +18,14 @@
 # Usage:
 #   ./generation_2/2M4/scripts/prepare_models.sh           # symlink (default)
 #   ./generation_2/2M4/scripts/prepare_models.sh --copy    # hard copy
+#   LANCIUS_REQUIRE_DISTINCT_CLONES=1 ...                  # fail unless every
+#                                                          # clone payload differs
+#
+# HONESTY NOTE: until per-clone models are actually trained, all 8 clones of
+# a family link to the SAME payload.  The runtime detects this aliasing and
+# shares one loaded graph per family; the "8-clone median" is then the single
+# model's verdict repeated 8 times, not an independent ensemble.  This script
+# says so loudly instead of printing "64 independent ALUs".
 # ===========================================================================
 
 set -euo pipefail
@@ -99,7 +107,17 @@ unique=$(find "${DST}" -maxdepth 1 -name 'alu_*_clone*.lancius' \
 
 echo ""
 echo "  ALU files: ${count} / 64"
-echo "  distinct model payloads: ${unique}"
+echo "  distinct model payloads: ${unique} (of 64 clone slots)"
+if [ "${unique}" -lt 64 ]; then
+    echo "  WARNING: clone slots alias ${unique} distinct payload(s); per-family" >&2
+    echo "  clones are NOT independent models yet.  The runtime shares one graph" >&2
+    echo "  per family for aliased trees, so the clone median carries no ensemble" >&2
+    echo "  diversity.  Train distinct per-clone models to make it a real ensemble." >&2
+    if [ "${LANCIUS_REQUIRE_DISTINCT_CLONES:-0}" = "1" ]; then
+        echo "  ERROR: LANCIUS_REQUIRE_DISTINCT_CLONES=1 but only ${unique} distinct payloads" >&2
+        exit 1
+    fi
+fi
 if [ "${missing}" -ne 0 ]; then
     echo "  ERROR: ${missing} families missing source models" >&2
     exit 1
@@ -113,4 +131,4 @@ read -r total_kb < <(du -skL "${DST}" | awk '{print $1}')
 echo "  apparent size: $((total_kb / 1024)) MB"
 echo "  manifest: ${MANIFEST}"
 echo ""
-echo "=== 64-ALU combined model tree ready ==="
+echo "=== 64-ALU combined model tree ready (${unique} distinct payload(s) aliased into 64 clone slots) ==="

@@ -39,9 +39,11 @@ LANCIUS_CLI = os.path.join(REPO, "build", "bin", "lancius")
 # I7 source files are named alu_<family>.lancius; clones keep that prefix.
 MODEL_PREFIX = "alu_"
 
+# Canonical I7 corpus order (generation_1/I7/gen_data_i7.py).  This order is
+# also the coord-58 family id and the routing index everywhere in 2M1/2M2/2M4.
 FAMILIES = [
-    "algebra", "calculus", "combinatorics", "geometry",
-    "linear_algebra", "logic", "number_theory", "probability",
+    "algebra", "calculus", "linear_algebra", "number_theory",
+    "probability", "combinatorics", "geometry", "logic",
 ]
 FAM_ID = {f: i for i, f in enumerate(FAMILIES)}
 

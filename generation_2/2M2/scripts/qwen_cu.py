@@ -34,9 +34,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 GEN2 = os.path.dirname(HERE)
 TEACHER_DIR = os.path.join(os.path.dirname(GEN2), "2M1", "teacher")
 
+# Canonical I7 corpus order (see feature_extractor.I7_FAMILIES).
 FAMILIES = [
-    "algebra", "calculus", "combinatorics", "geometry",
-    "linear_algebra", "logic", "number_theory", "probability",
+    "algebra", "calculus", "linear_algebra", "number_theory",
+    "probability", "combinatorics", "geometry", "logic",
 ]
 
 FLAG_P = 0x04

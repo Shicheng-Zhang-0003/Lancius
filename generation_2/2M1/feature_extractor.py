@@ -10,14 +10,25 @@ Uses the actual I7 verification machinery from tools/prm/verifier5.py:
 
 Pipeline:
     Qwen text answer
-        → extract final answer(s) from text
+        → extract the CLAIMED final answer from text (last number in the
+          final-answer segment; intermediate/working numbers do not count)
         → match problem to an Algorithm (ALGORITHMS)
-        → build expected parameters (params)
+        → build expected parameters (params) for THIS problem: explicit
+          params, a KNOWN_PROBLEMS entry, or the deterministic parser
+          parse_params_from_problem().  There is deliberately NO random
+          fallback instance: an unparseable problem fails closed below.
         → get canonical steps from algorithm
-        → build synthetic rep: all steps exact if any answer matches expected final, else all missing
+        → build synthetic rep (answer-only contract):
+            claimed == an acceptable final value  → all steps exact (+1 row)
+            claimed is a wrong number             → final step wrong (-0.5 row)
+            no number / unverifiable algorithm /
+            unparseable problem                   → all missing, structure
+                                                    unverified (0.0 undecidable row)
+          An intermediate step value (e.g. 48 mod 18 = 12) is NOT an
+          acceptable final answer and is judged wrong.
         → check(algo, params, steps, rep, struct)  → chk (real measurements)
         → row_features_i6(algo, chk, step_idx=-1)  → 64-dim sparse features
-        → set coord 58 = family_id               → 65-dim Lancius input
+        → set coord 58 = I7 family_id of the ALGORITHM's family
         → pinned z-score + clamp at 8            → matches train_i6.c
 """
 
@@ -42,8 +53,12 @@ import verifier5 as V  # noqa: E402
 FEAT_DIM = 65
 
 # I7 uses 8 families (vs verifier5's 4). Coord 58 holds the family ID.
-I7_FAMILIES = ["algebra", "calculus", "combinatorics", "geometry",
-               "linear_algebra", "logic", "number_theory", "probability"]
+# ORDER MATTERS: this must match generation_1/I7/gen_data_i7.py, which wrote
+# the corpus.  (It was previously alphabetical here, which silently mislabeled
+# 6 of 8 families in coord 58; the models happen to ignore coord 58, which is
+# why the bug was invisible in accuracy numbers.)
+I7_FAMILIES = ["algebra", "calculus", "linear_algebra", "number_theory",
+               "probability", "combinatorics", "geometry", "logic"]
 I7_FAM_ID = {f: i for i, f in enumerate(I7_FAMILIES)}
 
 # Map problem keywords → algorithm name for problems in ALGORITHMS.
@@ -58,7 +73,7 @@ PROBLEM_TO_ALGO = {
     # Linear algebra
     "gauss_2x2": ["gauss", "2x2 system", "linear system 2x2", "solve system"],
     "dot_product_3d": ["dot product", "3d dot", "vector dot"],
-    "matrix_det_2x2": ["determinant", "det of 2x2", "matrix determinant"],
+    "matrix_det_2x2": ["determinant", "det of", "det of 2x2", "matrix determinant"],
     # Number theory
     "euclid_gcd": ["gcd", "greatest common divisor", "euclid"],
     "mod_pow_fast": ["modular exponent", "mod pow", "power mod", "mod"],
@@ -204,37 +219,224 @@ def extract_final_answer(candidate: str) -> Optional[F]:
     return answers[-1] if answers else None
 
 
+def claimed_final_number(candidate: str) -> Optional[F]:
+    """Extract the number the candidate CLAIMS as its final answer.
+
+    The candidate is the CU's final-answer text (callers pass the substring
+    after "Final answer:"), but be liberal: if a "Final answer:" marker is
+    present, only the segment after it (up to any "Confidence:" field) is
+    considered.  Within that segment the LAST number is the claimed answer,
+    so working/intermediate numbers earlier in the text never count.  This
+    strictness is deliberate: "48 mod 18 = 12, answer 12" claims 12, and
+    "18 mod 12 = 6; Final answer: 6" claims 6.
+    """
+    text = candidate or ""
+    seg = text
+    m = re.search(r"final\s+answer\s*:\s*", text, re.IGNORECASE)
+    if m:
+        seg = text[m.end():]
+        seg = re.split(r"confidence\s*:", seg, flags=re.IGNORECASE)[0]
+        seg = seg.splitlines()[0] if seg.splitlines() else seg
+    numbers = extract_all_numbers(seg)
+    return numbers[-1] if numbers else None
+
+
+# Algorithms whose answer is a single number, mapped to the canonical step
+# name(s) that hold the acceptable final value(s).  Anything not listed here
+# (binomial_expand, chain_rule, difference_of_squares, gauss_2x2,
+# perfect_square_trinomial, power_rule, product_rule, quotient_rule,
+# substitution_system, sum_of_cubes) has an *expression* or *pair* answer:
+# a lone number extracted from the candidate text cannot soundly verify it,
+# so those algorithms are unverifiable in answer-only mode (undecidable row)
+# rather than guessed at.
+NUMERIC_FINAL_STEPS = {
+    "arithmetic": ("sum",),
+    "arithmetic_series": ("sum",),
+    "definite_integral": ("value",),
+    "dot_product_3d": ("dot",),
+    "euclid_gcd": ("gcd",),
+    "geometric_series": ("sum",),
+    "linear_solve": ("solution",),
+    "matrix_det_2x2": ("det",),
+    "mod_pow_fast": ("result",),
+    "quadratic_formula": ("x_plus", "x_minus"),
+    "slope_from_points": ("slope", "intercept"),  # narrowed by problem text
+}
+
+
+def acceptable_final_values(algo_name: Optional[str], steps: list[dict],
+                            problem: str) -> Optional[set]:
+    """Values that correctly answer THIS problem, or None if unverifiable.
+
+    Only the named final step(s) count.  Intermediate step values are never
+    acceptable: for gcd(48, 18) the steps are 12, 6, 0, 6 and only the
+    "gcd" step (= 6) is acceptable -- 12 (first remainder) and 0 (last
+    remainder) are wrong answers.
+    """
+    if algo_name == "slope_from_points":
+        want = "intercept" if "intercept" in (problem or "").lower() else "slope"
+        names = (want,)
+    else:
+        names = NUMERIC_FINAL_STEPS.get(algo_name or "")
+    if not names:
+        return None
+    by_name = {s["name"]: F(s["value"]) for s in steps}
+    vals = {by_name[n] for n in names if n in by_name}
+    return vals or None
+
+
 def build_synthetic_rep(
     steps: list[dict],
     candidate: str,
     expected_final: F,
+    acceptable: Optional[set] = None,
 ) -> list[Optional[F]]:
     """
-    Build a synthetic reported-values list for check().
+    Build a synthetic reported-values list for check() (answer-only mode).
 
-    Since Qwen 3B doesn't reliably output parseable step-by-step derivations,
-    we determine correctness from the final answer(s):
+    Qwen 3B does not reliably output parseable step-by-step derivations, so
+    correctness is decided from the CLAIMED final answer only:
 
-      - If ANY extracted number matches ANY expected step value → all steps exact
-      - If no match → all steps missing (undecidable)
+      - claimed ∈ acceptable finals  → every step exact  (overall +1 row)
+      - claimed is some other number → all steps exact except the final
+        slot holds a wrong value     (overall -0.5 row: right structure,
+        wrong result -- exactly the verifier5 "-0.5" defect class)
+      - no claimed number, or acceptable is None (expression-answer
+        algorithm)                   → every step missing (undecidable row)
 
-    This handles cases where Qwen answers an intermediate step (e.g. slope)
-    rather than the algorithm's final output (e.g. y-intercept), and also
-    handles multi-answer problems (e.g. quadratics with two roots).
+    `expected_final` is retained for signature compatibility; acceptability
+    is decided by `acceptable` (see acceptable_final_values).  When
+    `acceptable` is not supplied by the caller it defaults to the single
+    last-step value, i.e. {expected_final}.
     """
-    answers = extract_all_numbers(candidate)
-    if not answers:
+    if acceptable is None:
+        acceptable = {F(expected_final)}
+    claimed = claimed_final_number(candidate)
+    if claimed is None or not acceptable:
         return [None] * len(steps)
-
-    # Collect all expected step values
-    expected_values = {F(s["value"]) for s in steps}
-
-    if any(ans in expected_values for ans in answers):
-        # All steps correct
+    if claimed in acceptable:
         return [F(s["value"]) for s in steps]
-    else:
-        # All steps missing → undecidable
-        return [None] * len(steps)
+    # Wrong final answer.  Force the final slot to a value that is NOT the
+    # canonical final step value so check() records final_exact=0 even in
+    # the corner case claimed == last step value but the last step is not
+    # the acceptable answer (e.g. intercept offered as a slope).
+    rep = [F(s["value"]) for s in steps]
+    wrong = claimed
+    if steps and wrong == F(steps[-1]["value"]):
+        wrong = claimed + 1
+    rep[-1] = wrong
+    return rep
+
+
+def _frac(token: str) -> F:
+    token = token.strip().replace(",", "")
+    if "/" in token:
+        num, den = token.split("/", 1)
+        return F(int(num), int(den))
+    return F(token)
+
+
+def parse_params_from_problem(problem: str, algo_name: Optional[str]) -> Optional[dict]:
+    """Deterministically parse THIS problem's numbers into algorithm params.
+
+    Returns None when the text does not match a supported pattern; callers
+    must then fail closed (undecidable row), never substitute a random
+    instance.  Only exact, unambiguous patterns are accepted.
+    """
+    text = (problem or "").strip()
+    low = text.lower()
+    try:
+        if algo_name == "euclid_gcd":
+            m = re.search(r"gcd.*?(-?\d+)\s*(?:and|,|/)\s*(-?\d+)", low)
+            if not m:
+                m = re.search(r"greatest common divisor.*?(-?\d+)\s*(?:and|,)\s*(-?\d+)", low)
+            if m:
+                return {"x": F(int(m.group(1))), "y": F(int(m.group(2)))}
+        elif algo_name == "mod_pow_fast":
+            m = re.search(r"(-?\d+)\s*(?:\^|\*\*)\s*(\d+)\s*(?:mod|%|\(mod)\s*\(?\s*(-?\d+)", low)
+            if m:
+                return {"base": F(int(m.group(1))), "exp": int(m.group(2)),
+                        "mod": F(int(m.group(3)))}
+        elif algo_name == "matrix_det_2x2":
+            m = re.search(r"\[\[\s*(-?[\d/]+)\s*,\s*(-?[\d/]+)\s*\]\s*,\s*"
+                          r"\[\s*(-?[\d/]+)\s*,\s*(-?[\d/]+)\s*\]\]", text)
+            if m:
+                a, b, c, d = (_frac(g) for g in m.groups())
+                return {"a": a, "b": b, "c": c, "d": d}
+        elif algo_name == "linear_solve":
+            m = re.search(r"(-?\d+)\s*x\s*([+-])\s*(-?\d+)\s*=\s*(-?[\d/]+)", low)
+            if m and int(m.group(1)) != 0:
+                a = F(int(m.group(1)))
+                b = F(int(m.group(3))) * (1 if m.group(2) == "+" else -1)
+                c = _frac(m.group(4))
+                return {"a": a, "b": b, "c": c, "x": (c - b) / a}
+        elif algo_name == "quadratic_formula":
+            m = re.search(r"=\s*0\s*$", low)
+            lhs = low[:m.start()] if m else low
+            ma = re.search(r"(-?\d*)\s*x\s*(?:\^2|\*\*2)", lhs)
+            if ma:
+                atok = ma.group(1)
+                a = F(-1 if atok == "-" else (int(atok) if atok not in ("", "+") else 1))
+                rest = lhs[ma.end():]
+                mb = re.search(r"([+-]?)\s*(\d+)\s*x(?!\s*(?:\^|\*\*))", rest)
+                mc = re.search(r"([+-])\s*(\d+)\s*$", rest)
+                b = F(0)
+                if mb:
+                    b = F(int(mb.group(2))) * (-1 if mb.group(1) == "-" else 1)
+                c = F(0)
+                if mc:
+                    c = F(int(mc.group(2))) * (-1 if mc.group(1) == "-" else 1)
+                if a != 0:
+                    return {"a": a, "b": b, "c": c}
+        elif algo_name == "definite_integral":
+            m = re.search(r"integral of\s+(?:(\d+)\s*)?x(?:\s*(?:\^|\*\*)\s*(\d+))?"
+                          r"\s+from\s+(-?[\d/]+)\s+to\s+(-?[\d/]+)", low)
+            if m:
+                return {"a": F(int(m.group(1) or 1)),
+                        "n": F(int(m.group(2) or 1)),
+                        "lo": _frac(m.group(3)), "hi": _frac(m.group(4))}
+        elif algo_name == "dot_product_3d":
+            m = re.search(r"dot product of\s*\[([^\]]+)\]\s*and\s*\[([^\]]+)\]", low)
+            if m:
+                va = [_frac(t) for t in m.group(1).split(",")]
+                vb = [_frac(t) for t in m.group(2).split(",")]
+                if len(va) == 3 and len(vb) == 3:
+                    return {"a1": va[0], "a2": va[1], "a3": va[2],
+                            "b1": vb[0], "b2": vb[1], "b3": vb[2]}
+        elif algo_name == "slope_from_points":
+            m = re.search(r"slope from\s*\(([^)]+)\)\s*to\s*\(([^)]+)\)", low)
+            if m:
+                p1 = [_frac(t) for t in m.group(1).split(",")]
+                p2 = [_frac(t) for t in m.group(2).split(",")]
+                if len(p1) == 2 and len(p2) == 2 and p1[0] != p2[0]:
+                    return {"x1": p1[0], "y1": p1[1], "x2": p2[0], "y2": p2[1]}
+        elif algo_name == "arithmetic":
+            m = re.search(r"(-?[\d/]+)\s*([+-])\s*(-?[\d/]+)", text)
+            if m:
+                a = _frac(m.group(1))
+                b = _frac(m.group(3)) * (1 if m.group(2) == "+" else -1)
+                return {"a": a, "b": b, "c": a + b}
+    except (ValueError, ZeroDivisionError):
+        return None
+    return None
+
+
+class _FixedRng:
+    """Deterministic stub RNG used ONLY to learn an algorithm's step count
+    on the fail-closed path (params themselves are discarded and withheld
+    from check()).  It never supplies verification parameters."""
+
+    def randint(self, a, b):
+        return a
+
+    def choice(self, seq):
+        return seq[0]
+
+    def random(self):
+        return 0.0
+
+    def shuffle(self, seq):
+        return None
 
 
 def extract_features(
@@ -250,14 +452,17 @@ def extract_features(
 
     Pipeline:
         1. Match problem → algorithm (ALGORITHMS)
-        2. Build expected parameters (params)
+        2. Build expected parameters for THIS problem (explicit params,
+           KNOWN_PROBLEMS, or parse_params_from_problem; else fail closed)
         3. Get canonical steps from algorithm
-        4. Extract Qwen's final answer(s) from text
-        5. Build synthetic rep: all steps exact if any answer matches expected final, else all missing
-        6. Assert structure from params
+        4. Extract the claimed final answer from candidate text
+        5. Build synthetic rep under the answer-only contract (see
+           build_synthetic_rep): correct final → exact, wrong final →
+           final-wrong, no claim / unverifiable / unparseable → missing
+        6. Assert structure from params ({} when unverifiable)
         7. check(algo, params, steps, rep, struct) → real measurements
         8. row_features_i6(algo, chk, step_idx) → sparse features
-        9. Set coord 58 = family_id (I7 extension)
+        9. Set coord 58 = I7 family_id of the ALGORITHM's family
         10. Pinned z-score + clamp at 8
 
     Returns:
@@ -269,41 +474,83 @@ def extract_features(
     if algo_name is None:
         algo_name = match_algorithm(problem)
 
-    # --- Step 2: get algorithm + canonical steps ---
+    # --- Step 2: get algorithm ---
     algo = None
     for a in ALGORITHMS:
         if a.name == algo_name:
             algo = a
             break
 
+    # Coord 58 always carries the I7 corpus family id.  The algorithm's own
+    # family is authoritative when known; the caller-supplied family is only
+    # a fallback for the no-algorithm case.
+    fam_for_vec = (algo.family if algo is not None else family) or family
+    vec[58] = float(I7_FAM_ID.get(fam_for_vec, I7_FAM_ID.get(family, 0)))
+
     if algo is None:
-        # No matching algorithm: structurally invalid, undecidable.
-        # Only overall row + family ID are nonzero.
+        # No matching algorithm: fail closed as an undecidable overall row
+        # (coord 55 set by hand below via sparse pattern).  The trained
+        # verifier maps undecidable+struct-invalid rows to verdict 0.0,
+        # which the AFDE gate (>= +0.8) rejects.  Never fabricate params.
         vec[59] = 1.0  # overall row
-        vec[58] = float(I7_FAM_ID.get(family, 0))
+        vec[55] = 1.0  # undecidable
+        vec[61] = 1.0  # local-step fallback, matches row_features_i6(-1)
         return normalize(vec)
 
-    # --- Step 3: build parameters ---
+    # --- Step 3: build parameters for this problem ---
     if params is None:
-        params, _ = KNOWN_PROBLEMS.get(problem, (None, None))
-        if params is None:
-            import random
-            rng = random.Random(20261127)
-            params, _ = algo.build(rng)
+        known = KNOWN_PROBLEMS.get(problem)
+        if known is not None and known[0] == algo_name:
+            params = known[1]
+        else:
+            params = parse_params_from_problem(problem, algo_name)
+
+    if params is None:
+        # Unparseable problem: FAIL CLOSED.  (Previously this branch built a
+        # fixed-seed RANDOM instance of the algorithm and verified the user
+        # against somebody else's problem -- e.g. "gcd of 36 and 24" was
+        # checked against gcd(30, 315).)  Encode via the real check()
+        # machinery with every step missing and no asserted structure,
+        # which row_features_i6 turns into the undecidable pattern.
+        try:
+            probe_params, steps = algo.build(_FixedRng())
+        except Exception:  # noqa: BLE001
+            vec[59] = 1.0
+            vec[55] = 1.0
+            vec[61] = 1.0
+            return normalize(vec)
+        rep = [None] * len(steps)
+        chk = V.check(algo, probe_params, steps, rep, {})
+        sparse = V.row_features_i6(algo, chk, step_idx)
+        for i in range(FEAT_DIM):
+            vec[i] = float(sparse[i])
+        vec[58] = float(I7_FAM_ID.get(fam_for_vec, 0))
+        return normalize(vec)
 
     # --- Step 4: get canonical steps ---
-    steps = algo._steps(params)
+    try:
+        steps = algo._steps(params)
+    except Exception:  # noqa: BLE001  (e.g. non-perfect-square discriminant)
+        vec[59] = 1.0
+        vec[55] = 1.0
+        vec[61] = 1.0
+        return normalize(vec)
 
-    # --- Step 5: expected final answer ---
+    # --- Step 5: acceptable final answer values for this problem ---
     expected_final = F(steps[-1]["value"])
+    acceptable = acceptable_final_values(algo_name, steps, problem)
 
-    # --- Step 6: build synthetic rep (answer-based, not step-based) ---
-    rep = build_synthetic_rep(steps, candidate, expected_final)
+    # --- Step 6: build synthetic rep (answer-only contract) ---
+    rep = build_synthetic_rep(steps, candidate, expected_final, acceptable)
 
-    # --- Step 7: assert structure ---
-    struct = {k: params[k] for k in algo.structure_keys}
+    # --- Step 7: assert structure (withheld when unverifiable) ---
+    if acceptable is None:
+        rep = [None] * len(steps)
+        struct = {}
+    else:
+        struct = {k: params[k] for k in algo.structure_keys if k in params}
 
-    # --- Step 8: run real check machinery (the fix!) ---
+    # --- Step 8: run real check machinery ---
     chk = V.check(algo, params, steps, rep, struct)
 
     # --- Step 9: compute real sparse I6 features ---
@@ -311,8 +558,8 @@ def extract_features(
     for i in range(FEAT_DIM):
         vec[i] = float(sparse[i])
 
-    # --- Step 10: I7 extension — family ID at coord 58 ---
-    vec[58] = float(I7_FAM_ID.get(family, 0))
+    # --- Step 10: I7 extension — family ID at coord 58 (algorithm family) ---
+    vec[58] = float(I7_FAM_ID.get(fam_for_vec, I7_FAM_ID.get(family, 0)))
 
     # --- Step 11: pinned z-score + clamp at 8 ---
     return normalize(vec)
