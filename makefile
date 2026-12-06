@@ -117,6 +117,15 @@ $(eval $(call LINK,bench_kernels,examples/bench_kernels.c,-fopenmp -lpthread))
 $(BIN)/distill_prm800k: examples/distill_prm800k.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
+# Standalone tools/ pipeline binaries (C replacements for the Python
+# corpus tools; byte-identical outputs pinned by
+# tools/audit/test_prm_extract_equiv.py).
+$(BIN)/prm_extract_c: tools/prm/prm_extract.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+$(BIN)/make_synthetic_corpus_c: tools/make_synthetic_corpus.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
 # test_diamond_memory is its own sanitizer build: ASan by construction, not
 # reached through the combined gate flags.
 $(BIN)/test_diamond_memory: examples/test_diamond_memory.c $(LIB) | $(BIN)
@@ -150,7 +159,7 @@ BINS = $(addprefix $(BIN)/,lancius train_mnist train_cifar10 fuzz_lancius \
         audit_fault_injection audit_despot_probe train_verifier_head \
         distill_prm800k audit_train_lib trainlib_dump audit_sandbox \
         train_micromodel eval_verifier audit_sum_axis_nd audit_train_bwd \
-        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts)
+        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c)
 
 all: $(LIB) $(BINS)
 	@echo "build ready."

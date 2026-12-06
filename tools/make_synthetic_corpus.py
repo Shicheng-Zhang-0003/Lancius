@@ -11,6 +11,11 @@ Output layout (all little-endian native struct):
 The synthetic task: 2 classes, 10 features. Class 1 has a shifted mean on the
 first 3 features so the MLP can actually learn something (not pure noise).
 Small enough to train in seconds; large enough to show the full pipeline.
+
+Production path: tools/make_synthetic_corpus.c (build/bin/
+make_synthetic_corpus_c) reproduces CPython's seeded MT19937 + gauss()
+exactly and emits byte-identical files; this script is kept as the
+reference oracle, pinned by tools/audit/test_prm_extract_equiv.py.
 """
 import os
 import struct
