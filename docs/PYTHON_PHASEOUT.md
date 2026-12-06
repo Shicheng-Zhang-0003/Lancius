@@ -12,6 +12,7 @@ the dependency itself is Python-only. This file is the ledger.
 | Inference bridges | `alu_verify_inprocess.c`, `create_bridge.c`, `graph3d.c` | judge, creation, graph translation |
 | Sparse feature predicates | `generation_2/2M1/feature_accel.c` | exact rational equality, bit-exact vs Python |
 | Full `verifier5.check` per-step core | `lancius_check_full` (same file) | wired into `tools/prm/verifier5.py`; struct/coef metrics stay shared Python helpers (few keys) |
+| Full live feature extraction | `generation_2/2M1/feature_full.c` | claimed-answer parsing, keyword matching, problem parsing, all 21 base algorithms' step arithmetic (exact rationals), acceptable finals, normalization — bit-exact vs Python over 119 cases, ~3.5× faster; Python path kept as fallback (custom params / step_idx≠−1) |
 | Manual forward dot products | `examples/avx_dot.h` | AVX2/FMA asm + scalar fallback |
 | Corpus evaluation | `examples/eval_batch.c` | clone-1 fast path; 8.7× vs Python loop, identical metrics |
 | Teacher verdict batching | `examples/batch_verdicts.c` | used by `graph3d_train.py` target generation |
@@ -33,9 +34,11 @@ the dependency itself is Python-only. This file is the ledger.
 1. **Algorithm library** (`tools/prm/algos*.py`, `generation_1/I*/algos_*.py`,
    ~4.8k lines): exact-Fraction step definitions. Corpus generation is
    still Python-led (`make_candidate` defect injection per row), though
-   `check()` itself is now C-accelerated (~1.4×). A full C port is a
-   multi-thousand-line project; do it only if corpus regeneration
-   throughput becomes the bottleneck again.
+   `check()` itself is now C-accelerated (~1.4×) and the live extraction
+   path for the 21 base algorithms is fully in C (`feature_full.c`).
+   The ~190 extension algorithms have no C steps yet (live matching only
+   covers the base 20 anyway). A full port is a multi-thousand-line
+   project; do it only if corpus regeneration throughput bottlenecks.
 2. **AFDE/CU orchestration logic** inside the `solve.py` files beyond
    the bridges (evidence arithmetic, family scoring, chat loops):
    genuinely glue, but the *logic* portions could move into the C
