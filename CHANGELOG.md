@@ -16,10 +16,40 @@ normalization folded into the exported weights; round-trip verified at
 ~1e-15). Tested end-to-end in `tools/audit/test_train_create.py`
 (conditional test MSE 0.032 vs ~1 predict-mean baseline; autoencode
 reconstruction MSE 0.012 through a 3-wide bottleneck).
-Known boundary: autoregressive TOKEN creation remains unsupported because
-`LANCIUS_OP_EMBEDDING` backward is still stubbed in
-`src/math/lancius_autodiff.c` ("forward not yet implemented in trainer") —
-continuous creation is trainable today, sequence creation is not yet.
+Known boundary: autoregressive TOKEN creation still needs a shifted-
+sequence training loop on top of it (teacher forcing over token batches);
+`LANCIUS_OP_EMBEDDING` itself is now fully implemented — builder,
+forward kernel, scatter-add backward, autodiff wiring, serialization —
+and gradient-checked in `examples/audit_embedding_bwd.c` (maxdiff 3e-17
+vs hand derivation; save/load round-trip exact). Continuous creation is
+trainable today; the sequence trainer is the remaining piece.
+
+**Unified judgement+creation trainer (`train_unified`) and EMBEDDING.**
+`LANCIUS_OP_EMBEDDING` is now implemented end-to-end (builder, forward
+kernel with loud id validation, scatter-add backward, autodiff clone +
+VJP wiring, v1/v2 serialization) and gradient-checked
+(`examples/audit_embedding_bwd.c`, maxdiff 3e-17). `train_unified` trains
+a shared trunk with a judgement head (smeared ordinal CE) and a creation
+head (MSE reconstruction) under one joint loss, plus an on-policy loop:
+created vectors are relabeled by the exact sparse-label oracle in C and
+judge/oracle disagreements become next-epoch hard negatives — the
+generator's own distribution, labeled by ground truth, which no
+learned-judge-only stack can do. Both heads export (judge: normalized
+contract; create: folded raw-in/raw-out) and round-trip verify.
+
+**C replacements for hot Python paths; assembly dot kernel.**
+The live verification feature core (`verifier5.check` +
+`row_features_i6` sparse predicates) is ported to C
+(`generation_2/2M1/feature_accel.c`, exact rational equality via int64
+num/den + `__int128` cross-multiplication), bit-exact against the Python
+path over the contract battery and ~1.7× faster on the live
+`extract_features` path (plus a canonical-steps cache). `examples/avx_dot.h`
+adds an AVX2/FMA assembly dot product (runtime CPU-gated, scalar
+fallback) used by the trainers' manual forwards with transposed
+(contiguous) weights; `examples/audit_avx_dot.c` pins correctness
+across size boundaries. Honest bench note: on L1-resident data the asm
+kernel is at parity with GCC's auto-vectorized loop — the transpose is
+the reliable win, the asm is kept correct and available.
 
 ## V1.2-Stable (2026-12-02) — stable release of the 1.2 cycle; cross-compiler and cross-architecture hardening
 

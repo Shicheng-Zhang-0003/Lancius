@@ -703,6 +703,32 @@ lancius_node* lancius_cross_entropy_bwd(lancius_graph* g, const lancius_node* lo
     return n;
 }
 
+lancius_node* lancius_embedding(lancius_graph* g, const lancius_node* indices, const lancius_node* weight) {
+    if (!indices || !weight) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (indices->ndim != 2 || weight->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_EMBEDDING, 3, 2);
+    if (n) {
+        n->shape[0] = indices->shape[0];
+        n->shape[1] = indices->shape[1];
+        n->shape[2] = weight->shape[1];
+        n->inputs[0] = indices; n->inputs[1] = weight;
+    }
+    return n;
+}
+lancius_node* lancius_embedding_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* indices, const lancius_node* weight) {
+    if (!grad || !indices || !weight) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (grad->ndim != 3 || indices->ndim != 2 || weight->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (grad->shape[0] != indices->shape[0] || grad->shape[1] != indices->shape[1] ||
+        grad->shape[2] != weight->shape[1]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_EMBEDDING_BWD, 2, 3);
+    if (n) {
+        n->shape[0] = weight->shape[0];
+        n->shape[1] = weight->shape[1];
+        n->inputs[0] = grad; n->inputs[1] = indices; n->inputs[2] = weight;
+    }
+    return n;
+}
+
 lancius_node* lancius_conv2d_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_in, const lancius_node* fwd_w, uint32_t stride, uint32_t pad) {
     if (!grad || !fwd_in || !fwd_w) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
     if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }

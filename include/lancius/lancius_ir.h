@@ -50,7 +50,10 @@ typedef enum {
     LANCIUS_OP_LAYERNORM_BWD_BETA,
     LANCIUS_OP_RMSNORM_BWD,
     LANCIUS_OP_RMSNORM_BWD_GAMMA,
-    LANCIUS_OP_GELU_BWD
+    LANCIUS_OP_GELU_BWD,
+    /* Embedding backward (scatter-add into weight grad).  Appended;
+     * prior ids unchanged.  Training artifact, never persisted. */
+    LANCIUS_OP_EMBEDDING_BWD
 } lancius_opcode;
 
 typedef struct lancius_node {
@@ -214,6 +217,11 @@ lancius_node* lancius_tanh(lancius_graph* g, const lancius_node* a);
 lancius_node* lancius_tanh_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_y);
 lancius_node* lancius_mse(lancius_graph* g, const lancius_node* pred, const lancius_node* target);
 lancius_node* lancius_mse_bwd(lancius_graph* g, const lancius_node* pred, const lancius_node* target, const lancius_node* grad);
+/* Embedding lookup: indices [B,S] (double-encoded integer ids in
+ * [0,V)) x weight [V,D] -> [B,S,D].  Forward + scatter-add backward;
+ * this is the prerequisite for training sequence/creation models. */
+lancius_node* lancius_embedding(lancius_graph* g, const lancius_node* indices, const lancius_node* weight);
+lancius_node* lancius_embedding_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* indices, const lancius_node* weight);
 lancius_node* lancius_sum_axis0(lancius_graph* g, const lancius_node* a);
 lancius_node* lancius_sum_axis1(lancius_graph* g, const lancius_node* a);
 /* R3-1: reduce along one axis of a 1..4-D tensor (axis dim -> 1, rank kept).

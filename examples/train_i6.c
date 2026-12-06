@@ -78,6 +78,7 @@
 #include <lancius.h>
 #include <lancius/lancius_autodiff.h>
 #include <lancius/lancius_train.h>
+#include "avx_dot.h"
 
 #define CKPT_MAGIC 0x49364334u /* "I6C4": sparse semantic input schema */
 #define PI_2 3.14159265358979323846
@@ -379,8 +380,17 @@ static void apply_step(model* m, double lr){
         if (!isfinite(m->b3[i])) { fprintf(stderr,"FATAL: b3[%zu] diverged at step %zu\n",i,g_step); exit(2); }
 }
 
-/* ---- inference forward (OpenMP, deterministic per-row order) ---- */
+/* ---- inference forward (OpenMP, deterministic per-row order) ----
+ * Weights are transposed once per call (n>=4) so inner loops are
+ * contiguous lancius_dot reductions instead of stride-H1 gathers. */
 static void fwd_logits(const model* m,const double* X,size_t n,double* z){
+    double *W1T=NULL,*W2T=NULL,*W3T=NULL;
+    if (n >= 4) {
+        W1T = lancius_transpose_T(m->W1, FEAT, H1);
+        W2T = lancius_transpose_T(m->W2, H1, H2);
+        W3T = lancius_transpose_T(m->W3, H2, NCLASS);
+        if (!W1T||!W2T||!W3T) { free(W1T); free(W2T); free(W3T); W1T=W2T=W3T=NULL; }
+    }
     #pragma omp parallel
     {
         double* hid1=(double *)(void *)malloc(H1*sizeof(double));
@@ -388,24 +398,34 @@ static void fwd_logits(const model* m,const double* X,size_t n,double* z){
         if(!hid1||!hid2) die("fwd tmp");
         #pragma omp for schedule(static)
         for(size_t i=0;i<n;i++){
-            for(size_t j=0;j<H1;j++){
-                double s=m->b1[j];
-                for(size_t k=0;k<FEAT;k++) s+=X[i*FEAT+k]*m->W1[k*H1+j];
-                hid1[j]=tanh(s);
-            }
-            for(size_t j=0;j<H2;j++){
-                double s=m->b2[j];
-                for(size_t k=0;k<H1;k++) s+=hid1[k]*m->W2[k*H2+j];
-                hid2[j]=tanh(s);
-            }
-            for(size_t c=0;c<NCLASS;c++){
-                double s=m->b3[c];
-                for(size_t j=0;j<H2;j++) s+=hid2[j]*m->W3[j*NCLASS+c];
-                z[i*NCLASS+c]=s;
+            if (W1T) {
+                for(size_t j=0;j<H1;j++)
+                    hid1[j]=tanh(m->b1[j] + lancius_dot(X+i*FEAT, W1T+j*FEAT, FEAT));
+                for(size_t j=0;j<H2;j++)
+                    hid2[j]=tanh(m->b2[j] + lancius_dot(hid1, W2T+j*H1, H1));
+                for(size_t c=0;c<NCLASS;c++)
+                    z[i*NCLASS+c]=m->b3[c] + lancius_dot(hid2, W3T+c*H2, H2);
+            } else {
+                for(size_t j=0;j<H1;j++){
+                    double s=m->b1[j];
+                    for(size_t k=0;k<FEAT;k++) s+=X[i*FEAT+k]*m->W1[k*H1+j];
+                    hid1[j]=tanh(s);
+                }
+                for(size_t j=0;j<H2;j++){
+                    double s=m->b2[j];
+                    for(size_t k=0;k<H1;k++) s+=hid1[k]*m->W2[k*H2+j];
+                    hid2[j]=tanh(s);
+                }
+                for(size_t c=0;c<NCLASS;c++){
+                    double s=m->b3[c];
+                    for(size_t j=0;j<H2;j++) s+=hid2[j]*m->W3[j*NCLASS+c];
+                    z[i*NCLASS+c]=s;
+                }
             }
         }
         free(hid1); free(hid2);
     }
+    free(W1T); free(W2T); free(W3T);
 }
 
 /* ---- metrics (overall rows vs per-step rows split by S>0) ---- */

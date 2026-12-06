@@ -579,6 +579,61 @@ static void execute_node_math(lancius_node* n) {
             n->runtime_data[k] = dp;
         }
         return;
+    } else if (n->op == LANCIUS_OP_EMBEDDING) {
+        /* Forward: out[p,d] = W[id(p),d]; ids are double-encoded integers
+         * and must be in [0,V) -- corrupt ids fail loud, never clamp. */
+        if (!n->inputs || n->input_count < 2 || !n->inputs[0] || !n->inputs[1]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* idx = n->inputs[0]->runtime_data; double* W = n->inputs[1]->runtime_data;
+        if (!idx || !W || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        if (n->inputs[0]->ndim != 2 || n->inputs[1]->ndim != 2 || n->ndim != 3) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
+        size_t B = n->inputs[0]->shape[0], S = n->inputs[0]->shape[1];
+        size_t V = n->inputs[1]->shape[0], D = n->inputs[1]->shape[1];
+        if (B == 0 || S == 0 || V == 0 || D == 0 ||
+            n->shape[0] != B || n->shape[1] != S || n->shape[2] != D) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+        size_t pe = 0, we = 0, oe = 0;
+        if (!lancius_node_elements_checked(n->inputs[0], &pe) ||
+            !lancius_node_elements_checked(n->inputs[1], &we) ||
+            !lancius_node_elements_checked(n, &oe) ||
+            pe != B*S || we != V*D || oe != B*S*D) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        for (size_t p = 0; p < pe; p++) {
+            double dv = idx[p];
+            if (!isfinite(dv)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return; }
+            long id = lround(dv);
+            if ((double)id != dv || id < 0 || (size_t)id >= V) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return; }
+            memcpy(n->runtime_data + p*D, W + (size_t)id*D, D*sizeof(double));
+        }
+        return;
+    } else if (n->op == LANCIUS_OP_EMBEDDING_BWD) {
+        /* Backward: zero [V,D], scatter-add each position's grad row. */
+        if (!n->inputs || n->input_count < 3 || !n->inputs[0] || !n->inputs[1] || !n->inputs[2]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* gr = n->inputs[0]->runtime_data; double* idx = n->inputs[1]->runtime_data;
+        if (!gr || !idx || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        if (n->inputs[0]->ndim != 3 || n->inputs[1]->ndim != 2 || n->inputs[2]->ndim != 2 || n->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
+        size_t B = n->inputs[1]->shape[0], S = n->inputs[1]->shape[1];
+        size_t V = n->inputs[2]->shape[0], D = n->inputs[2]->shape[1];
+        if (B == 0 || S == 0 || V == 0 || D == 0 ||
+            n->inputs[0]->shape[0] != B || n->inputs[0]->shape[1] != S ||
+            n->inputs[0]->shape[2] != D ||
+            n->shape[0] != V || n->shape[1] != D) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+        size_t ge = 0, ie = 0, oe = 0;
+        if (!lancius_node_elements_checked(n->inputs[0], &ge) ||
+            !lancius_node_elements_checked(n->inputs[1], &ie) ||
+            !lancius_node_elements_checked(n, &oe) ||
+            ge != B*S*D || ie != B*S || oe != V*D) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        memset(n->runtime_data, 0, oe*sizeof(double));
+        for (size_t p = 0; p < ie; p++) {
+            double dv = idx[p];
+            if (!isfinite(dv)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return; }
+            long id = lround(dv);
+            if ((double)id != dv || id < 0 || (size_t)id >= V) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return; }
+            double* dst = n->runtime_data + (size_t)id*D;
+            const double* src = gr + p*D;
+            for (size_t d = 0; d < D; d++) {
+                dst[d] += src[d];
+                if (!isfinite(dst[d])) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return; }
+            }
+        }
+        return;
     }
     /* R3-1: N-dim reduction sorts after CONV2D, so like TANH/MSE it must
      * be handled before the vision-op router below (router rejects it). */

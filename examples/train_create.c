@@ -42,10 +42,13 @@
  * Data layout: corpus.hdr (FEAT=IN, OUT, NTRAIN, NVAL, NTEST) +
  * {train,val,test}.X.bin float64 (+ .Y.bin unless --autoencode).
  *
- * NOT covered here (framework gaps): autoregressive TOKEN creation
- * needs EMBEDDING backward, which lancius_autodiff.c still stubs
- * ("forward not yet implemented in trainer").  Continuous creation
- * (vectors/artifacts) is fully supported; sequence creation is not.
+ * NOT covered here: autoregressive TOKEN creation needs a shifted-
+ * sequence training loop (teacher forcing over token batches) on top
+ * of the EMBEDDING op -- whose forward kernel, scatter-add backward,
+ * autodiff wiring, and serialization now exist and are gradient-
+ * checked (examples/audit_embedding_bwd.c).  Continuous creation
+ * (this trainer) is fully supported today; the sequence trainer is
+ * the remaining piece.
  */
 
 #include <stdio.h>
@@ -61,6 +64,7 @@
 #include <lancius.h>
 #include <lancius/lancius_autodiff.h>
 #include <lancius/lancius_train.h>
+#include "avx_dot.h"
 
 #define CKPT_MAGIC 0x43385243u /* "CR8C": creation checkpoint */
 #define PI_2 3.14159265358979323846
@@ -302,6 +306,13 @@ static void apply_step(model* m, double lr){
 
 /* ---- forward (normalized space) + creation evaluation ---- */
 static void fwd_norm(const model* m, const double* X, size_t n, double* Y){
+    double *W1T=NULL,*W2T=NULL,*W3T=NULL;
+    if (n >= 4) {
+        W1T = lancius_transpose_T(m->W1, IN, H1);
+        W2T = lancius_transpose_T(m->W2, H1, H2);
+        W3T = lancius_transpose_T(m->W3, H2, OUT);
+        if (!W1T||!W2T||!W3T) { free(W1T); free(W2T); free(W3T); W1T=W2T=W3T=NULL; }
+    }
     #pragma omp parallel
     {
         double* hid1=(double *)(void *)malloc(H1*sizeof(double));
@@ -309,24 +320,34 @@ static void fwd_norm(const model* m, const double* X, size_t n, double* Y){
         if(!hid1||!hid2) die("fwd tmp");
         #pragma omp for schedule(static)
         for(size_t i=0;i<n;i++){
-            for(size_t j=0;j<H1;j++){
-                double s=m->b1[j];
-                for(size_t k=0;k<IN;k++) s+=X[i*IN+k]*m->W1[k*H1+j];
-                hid1[j]=tanh(s);
-            }
-            for(size_t j=0;j<H2;j++){
-                double s=m->b2[j];
-                for(size_t k=0;k<H1;k++) s+=hid1[k]*m->W2[k*H2+j];
-                hid2[j]=tanh(s);
-            }
-            for(size_t c=0;c<OUT;c++){
-                double s=m->b3[c];
-                for(size_t j=0;j<H2;j++) s+=hid2[j]*m->W3[j*OUT+c];
-                Y[i*OUT+c]=s;
+            if (W1T) {
+                for(size_t j=0;j<H1;j++)
+                    hid1[j]=tanh(m->b1[j] + lancius_dot(X+i*IN, W1T+j*IN, IN));
+                for(size_t j=0;j<H2;j++)
+                    hid2[j]=tanh(m->b2[j] + lancius_dot(hid1, W2T+j*H1, H1));
+                for(size_t c=0;c<OUT;c++)
+                    Y[i*OUT+c]=m->b3[c] + lancius_dot(hid2, W3T+c*H2, H2);
+            } else {
+                for(size_t j=0;j<H1;j++){
+                    double s=m->b1[j];
+                    for(size_t k=0;k<IN;k++) s+=X[i*IN+k]*m->W1[k*H1+j];
+                    hid1[j]=tanh(s);
+                }
+                for(size_t j=0;j<H2;j++){
+                    double s=m->b2[j];
+                    for(size_t k=0;k<H1;k++) s+=hid1[k]*m->W2[k*H2+j];
+                    hid2[j]=tanh(s);
+                }
+                for(size_t c=0;c<OUT;c++){
+                    double s=m->b3[c];
+                    for(size_t j=0;j<H2;j++) s+=hid2[j]*m->W3[j*OUT+c];
+                    Y[i*OUT+c]=s;
+                }
             }
         }
         free(hid1); free(hid2);
     }
+    free(W1T); free(W2T); free(W3T);
 }
 
 typedef struct { double mse, mae, within_tol; size_t n, elems; } cmet;

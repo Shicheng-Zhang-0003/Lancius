@@ -296,7 +296,7 @@ break;
             case LANCIUS_OP_GELU: n = lancius_gelu(tg->graph, in0); break;
             case LANCIUS_OP_GQA: n = NULL; break; /* GQA forward not yet implemented in trainer */
             case LANCIUS_OP_SWIGLU: n = lancius_swiglu(tg->graph, in0, in1); break;
-            case LANCIUS_OP_EMBEDDING: n = NULL; break; /* EMBEDDING forward not yet implemented in trainer */
+            case LANCIUS_OP_EMBEDDING: n = lancius_embedding(tg->graph, in0, in1); break;
             case LANCIUS_OP_KV_CACHE_READ: n = NULL; break; /* KV_CACHE_READ forward not yet implemented */
             case LANCIUS_OP_KV_CACHE_WRITE: n = NULL; break; /* KV_CACHE_WRITE forward not yet implemented */
             case LANCIUS_OP_ROPE: {
@@ -323,6 +323,7 @@ break;
             case LANCIUS_OP_RMSNORM_BWD:
             case LANCIUS_OP_RMSNORM_BWD_GAMMA:
             case LANCIUS_OP_GELU_BWD:
+            case LANCIUS_OP_EMBEDDING_BWD:
                 lancius_set_error(LANCIUS_ERROR_INVALID_MODEL);
                 autodiff_abort(tg, fwd_to_full, NULL);return NULL;
             case LANCIUS_OP_CONV2D_RELU_FUSED:
@@ -479,11 +480,11 @@ break;
         fwd_n->op == LANCIUS_OP_ROPE ||
         fwd_n->op == LANCIUS_OP_ATTENTION ||
         fwd_n->op == LANCIUS_OP_KV_CACHE_READ ||
-        fwd_n->op == LANCIUS_OP_KV_CACHE_WRITE ||
-        fwd_n->op == LANCIUS_OP_EMBEDDING
+        fwd_n->op == LANCIUS_OP_KV_CACHE_WRITE
     ) {
-            /* R3-2 scope: SWIGLU/attention/GQA/RoPE/embedding backward stays
-             * fail-loud (no wrong grads). GELU/LayerNorm/RMSNorm train via
+            /* R3-2 scope: SWIGLU/attention/GQA/RoPE backward stays
+             * fail-loud (no wrong grads). EMBEDDING trains via its
+             * scatter-add VJP above; GELU/LayerNorm/RMSNorm train via
              * the dedicated _BWD VJPs below. */
             lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
             autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
@@ -492,7 +493,8 @@ break;
                    fwd_n->op == LANCIUS_OP_LAYERNORM_BWD_GAMMA ||
                    fwd_n->op == LANCIUS_OP_LAYERNORM_BWD_BETA ||
                    fwd_n->op == LANCIUS_OP_RMSNORM_BWD ||
-                   fwd_n->op == LANCIUS_OP_RMSNORM_BWD_GAMMA) {
+                   fwd_n->op == LANCIUS_OP_RMSNORM_BWD_GAMMA ||
+                   fwd_n->op == LANCIUS_OP_EMBEDDING_BWD) {
             /* R3-2 _BWD nodes only exist in training graphs, never in the
              * forward graph being differentiated. Reaching here means the
              * caller passed a training graph as forward: fail loud. */
@@ -776,6 +778,16 @@ break;
             lancius_node* P = fwd_to_full[fwd_n->inputs[0]->id];
             lancius_node* T = fwd_to_full[fwd_n->inputs[1]->id];
             accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_mse_bwd(tg->graph, P, T, grad_out), fwd_to_full);
+        } else if (fwd_n->op == LANCIUS_OP_EMBEDDING) {
+            /* Grad flows only into the weight table (scatter-add);
+             * indices are integer ids, never differentiated. */
+            lancius_node* IDX = fwd_to_full[fwd_n->inputs[0]->id];
+            lancius_node* W = fwd_to_full[fwd_n->inputs[1]->id];
+            if (!IDX || !W) {
+                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
+            }
+            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_embedding_bwd(tg->graph, grad_out, IDX, W), fwd_to_full);
         } else if (fwd_n->op == LANCIUS_OP_FLATTEN) {
             if (!fwd_n->inputs || !fwd_n->inputs[0]) {
                 lancius_set_error(LANCIUS_ERROR_INTERNAL);
