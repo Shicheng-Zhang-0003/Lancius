@@ -79,6 +79,21 @@ def main() -> int:
         ("integral of 2x from 1 to 3", "8", "calculus"),
         ("slope from (1,2) to (3,6)", "0", "algebra"),
         ("What is the gcd of 48 and 18?", "6", "number_theory"),
+        ("Solve for x: 4x - 7 = 13", "5", "algebra"),
+        ("Solve for x: 4x - 7 = 13", "4", "algebra"),
+        ("Solve for x: x + 3 = 7", "4", "algebra"),
+        # CU prose shapes found by the 2M6 raw-creation stress: "final
+        # answer to the equation ... is:" is NOT a Python marker (no
+        # colon after "answer") so the whole text is scanned; the
+        # confidence cut applies only inside a real marker branch.
+        ("Solve for x: 4x - 7 = 13",
+         "Based on the ALU results, x = 5 is confirmed. Therefore, the "
+         "final answer to the equation 4x - 7 = 13 is:\n\n\\[ \\boxed{5} \\]",
+         "algebra"),
+        ("Solve for x: 4x - 7 = 13", "x = 5, confidence: 0.9", "algebra"),
+        ("Solve for x: 4x - 7 = 13",
+         "Updated: 4x = 20. Final answer: x = 5\nConfidence: 0.9 (was 4)",
+         "algebra"),
         ("What is the prime factorization of 97?", "97", "number_theory"),
         ("gcd of 48 and 18", "48 mod 18 = 12; 18 mod 12 = 6. Final answer: 6",
          "number_theory"),
