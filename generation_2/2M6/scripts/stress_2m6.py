@@ -13,6 +13,8 @@ Checks:
      verdict feedback, revise round; multi-candidate path (the
      2M3 family_name NameError regression).
   6. Param accounting (~30.2M/family slot).
+  7. Verified-answer session store (2M3 self-improvement data):
+     valid tag and best-candidate records; invalid verdicts store none.
 
 Usage: python3 generation_2/2M6/scripts/stress_2m6.py
 """
@@ -164,6 +166,29 @@ def main() -> int:
               f"calls={fake2.calls}")
     except NameError as exc:
         check("multi-candidate runs without NameError", False, str(exc))
+
+    print("\n[7] verified-answer session store (2M3 self-improvement data)")
+    msgs3 = [{"role": "system", "content": S.CU_SYSTEM},
+             {"role": "user", "content": "What is the gcd of 48 and 18?"}]
+    store: list = []
+    S.process_cu_turn(FakeLLM(["checking [VERIFY number_theory 6]",
+                               "Final answer: 6"]),
+                      alus, creates, graph, list(msgs3), 0.7, verified=store)
+    check("valid tag stored", len(store) == 1 and store[0]["answer"] == "6"
+          and store[0]["source"] == "tag", f"store={store}")
+    store = []
+    S.process_cu_turn(FakeLLM(["checking [VERIFY number_theory 12]",
+                               "Final answer: 6"]),
+                      alus, creates, graph, list(msgs3), 0.7, verified=store)
+    check("invalid tag stores nothing", store == [], f"store={store}")
+    store = []
+    S.process_cu_turn(FakeLLM(["Candidate 1: 12\nCandidate 2: 6",
+                               "Final answer: 6"]),
+                      alus, creates, graph, list(msgs3), 0.7,
+                      generate_multiple=True, max_candidates=2, verified=store)
+    check("best valid candidate stored", len(store) == 1
+          and store[0]["answer"] == "6" and store[0]["source"] == "generate",
+          f"store={store}")
 
     print("\n" + "=" * 72)
     if FAILURES:

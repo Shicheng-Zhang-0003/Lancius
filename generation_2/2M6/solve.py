@@ -20,11 +20,20 @@ context instead of the command line as its problem text.
 
 Usage:
     python3 generation_2/2M6/solve.py --chat
+    python3 generation_2/2M6/solve.py --chat --generate
     python3 generation_2/2M6/solve.py --problem "Solve for x: 2x + 3 = 7"
     python3 generation_2/2M6/solve.py --problem "gcd of 48 and 18" --generate
     python3 generation_2/2M6/solve.py --list-algos
 
-Chat commands: /help /quit /exit /threshold /verify /create /generate
+Full 2M3-style chatbot: conversational REPL where the CU verifies
+mid-turn via [VERIFY] tags (tag flow) or proposes multiple candidates
+the ALUs all judge (generative mode, in chat via --generate,
+/generate toggle or /generate <problem> one-shots). Judge-verified
+answers are appended to the session log (chat_verified.jsonl) as
+training data — the self-improvement store documented for 2M3.
+
+Chat commands: /help /quit /exit /threshold /verify /create
+               /generate [/candidates] [/rounds]
 """
 
 from __future__ import annotations
@@ -50,7 +59,8 @@ GEN2 = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(GEN2, "2M1"))
 
 from feature_extractor import (  # noqa: E402
-    KNOWN_PROBLEMS, MU, SD, extract_features, match_algorithm, save_vector,
+    KNOWN_PROBLEMS, MU, SD, claimed_final_number, extract_features,
+    match_algorithm, save_vector,
 )
 
 MODELS_DIR = os.path.join(HERE, "models")
@@ -619,13 +629,35 @@ def generate_multiple_answers(llm: OllamaClient, problem: str,
 # CU turn processing (2M3 conversational verify-revise loop)
 # ---------------------------------------------------------------------------
 
+def record_verified(store, problem, family, answer, verdict, source):
+    """Append a verified-correct answer to the session store (2M3's
+    documented self-improvement data: only answers the judge accepted
+    at/above the sound threshold on a verifiable row are stored)."""
+    if store is None:
+        return
+    # Store the extracted claimed value, not raw CU prose: the
+    # (problem -> claimed answer) pair is the supervised signal.
+    claimed = claimed_final_number(answer)
+    if claimed is not None:
+        answer = str(claimed)
+    store.append({
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "problem": problem,
+        "family": family,
+        "answer": answer,
+        "verdict": round(float(verdict), 4),
+        "source": source,
+    })
+
+
 def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
                     creates: Optional[CreateBridge],
                     graph: Optional[Graph3dBridge],
                     messages: list[dict], theta: float,
                     max_verify_rounds: int = 3,
                     generate_multiple: bool = False,
-                    max_candidates: int = 3) -> tuple[str, list[dict]]:
+                    max_candidates: int = 3,
+                    verified: Optional[list] = None) -> tuple[str, list[dict]]:
     if generate_multiple:
         answers = generate_multiple_answers(
             llm, messages[-1]["content"], max_candidates)
@@ -656,6 +688,11 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
         best_verdict_str = (f"{best_verdict:+.3f}"
                             if best_verdict is not None and best_verdict > -2 else "n/a")
         print(f"    Best candidate verdict: {best_verdict_str}")
+        if (best_candidate is not None and best_vec is not None
+                and best_verdict >= sound_threshold(best_family)
+                and not _is_missing(best_vec)):
+            record_verified(verified, problem_text, best_family,
+                            best_candidate, best_verdict, "generate")
         hint = ""
         if (best_candidate is not None and best_vec is not None
                 and best_verdict < sound_threshold(best_family)):
@@ -714,6 +751,9 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
                 status = "valid" if result.verdict >= thr else "invalid/uncertain"
                 if result.verdict < thr:
                     all_valid = False
+                elif not _is_missing(vec):
+                    record_verified(verified, problem_text, family,
+                                    candidate, result.verdict, "tag")
                 verdict_text = f"{status} ({v_str})"
                 if result.create_mse is not None:
                     verdict_text += (f" create_mse={result.create_mse:.4f} "
@@ -758,7 +798,9 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
 
 def chat_mode(llm: OllamaClient, alus: AluEnsemble,
               creates: Optional[CreateBridge],
-              graph: Optional[Graph3dBridge], theta: float) -> int:
+              graph: Optional[Graph3dBridge], theta: float,
+              generative: bool = False, max_candidates: int = 3,
+              max_rounds: int = 3, session_log: str = "") -> int:
     print("=" * 60)
     print("2M6 CU-Controlled Chatbot — Ollama + 2M5 dual ALUs + graph3d")
     print(f"  Model: {llm.model}")
@@ -766,6 +808,9 @@ def chat_mode(llm: OllamaClient, alus: AluEnsemble,
     print(f"  ALUs:  64 judgement clones (8x8) + 8 creation models, in-process")
     print(f"  Graph: {'enabled (2M4 translation)' if graph and graph.enabled else 'disabled'}")
     print(f"  CU:    Qwen ({llm.model}) controls when to verify")
+    print(f"  Mode:  {'GENERATIVE (multi-candidate)' if generative else 'tag (verify-revise)'}"
+          f"  candidates={max_candidates} rounds={max_rounds}")
+    print(f"  Log:   verified answers -> {session_log or '(none)'}")
     print("=" * 60)
     print()
     print("Commands:")
@@ -774,26 +819,54 @@ def chat_mode(llm: OllamaClient, alus: AluEnsemble,
     print("  /threshold <n>    Set verification threshold (default 0.7)")
     print("  /verify <fam> <ans>  Manually trigger ALU verification")
     print("  /create <fam> <ans>  Creation-model consistency check")
+    print("  /generate         Toggle generative (multi-candidate) mode")
+    print("  /generate <text>  One generative solve for <text>")
+    print("  /candidates <n>   Candidates per generative turn (1-6)")
+    print("  /rounds <n>       Verify-revise rounds per turn (1-5)")
     print()
     print("Talk to Qwen (the CU). Qwen can invoke ALU verification using")
     print("  [VERIFY <family> <answer>]")
     print("in its responses. The system will run the check and feed the")
-    print("verdict back to Qwen mid-conversation.")
+    print("verdict back to Qwen mid-conversation. In generative mode Qwen")
+    print("proposes several candidates, the ALUs verify all of them, and")
+    print("graph3d search hints at a valid pattern when all are invalid.")
+    print("Judge-verified answers are stored to the session log as")
+    print("training data for future self-improvement (2M3 design).")
     print()
 
     messages = [{"role": "system", "content": CU_SYSTEM}]
     last_problem: Optional[str] = None
+    verified: list = []
+    flushed = 0
+
+    def flush_records() -> int:
+        nonlocal flushed
+        new = len(verified) - flushed
+        if new <= 0:
+            return 0
+        if session_log:
+            try:
+                with open(session_log, "a") as fh:
+                    for rec in verified[flushed:]:
+                        fh.write(json.dumps(rec) + "\n")
+            except OSError as exc:
+                print(f"Qwen: (session log write failed: {exc})")
+                return 0
+        flushed = len(verified)
+        return new
     while True:
         try:
             user_input = input("You: ").strip()
         except (EOFError, KeyboardInterrupt):
+            flush_records()
             print("\nQwen: Goodbye.")
             return 0
 
         if not user_input:
             continue
         if user_input.lower() in ("quit", "exit", "/quit", "/exit"):
-            print("Qwen: Goodbye.")
+            flush_records()
+            print("\nQwen: Goodbye.")
             return 0
         if user_input in ("/help", "?"):
             print("\nQwen: I'm your CU (Control Unit). I can solve math problems")
@@ -853,16 +926,53 @@ def chat_mode(llm: OllamaClient, alus: AluEnsemble,
                 print(f"Qwen: Usage: /{'create' if is_create else 'verify'} <family> <answer>")
             continue
 
+        turn_generate = generative
+        if user_input.startswith("/generate"):
+            rest = user_input[len("/generate"):].strip()
+            if not rest:
+                generative = not generative
+                print(f"Qwen: Generative mode "
+                      f"{'ON (multi-candidate)' if generative else 'OFF (tag flow)'}")
+                continue
+            turn_generate = True
+            user_input = rest
+        if user_input.startswith("/candidates"):
+            parts = user_input.split()
+            if len(parts) == 2:
+                try:
+                    max_candidates = max(1, min(6, int(parts[1])))
+                    print(f"Qwen: Candidates per generative turn = {max_candidates}")
+                except ValueError:
+                    print("Qwen: Invalid candidate count.")
+            continue
+        if user_input.startswith("/rounds"):
+            parts = user_input.split()
+            if len(parts) == 2:
+                try:
+                    max_rounds = max(1, min(5, int(parts[1])))
+                    print(f"Qwen: Verify-revise rounds per turn = {max_rounds}")
+                except ValueError:
+                    print("Qwen: Invalid round count.")
+            continue
+
         last_problem = user_input
         print(f"\nQwen: (thinking...)")
         messages.append({"role": "user", "content": user_input})
         try:
             response, messages = process_cu_turn(
-                llm, alus, creates, graph, messages, theta)
+                llm, alus, creates, graph, messages, theta,
+                max_verify_rounds=max_rounds,
+                generate_multiple=turn_generate,
+                max_candidates=max_candidates,
+                verified=verified)
         except Exception as exc:  # noqa: BLE001
             print(f"Qwen: Error: {exc}")
             messages.pop()
             continue
+        n_new = flush_records()
+        if n_new:
+            print(f"Qwen: (stored {n_new} verified answer(s)"
+                  + (f" -> {session_log}" if session_log else "") + ")")
         print(f"\nQwen: {response}\n")
     return 0
 
@@ -889,7 +999,17 @@ def main() -> int:
     ap.add_argument("--problem", action="append", default=None,
                     help="single problem to solve (non-chat mode)")
     ap.add_argument("--generate", action="store_true",
-                    help="generative mode: Qwen proposes multiple candidates, ALUs verify all")
+                    help="generative mode: Qwen proposes multiple candidates, ALUs verify all "
+                         "(in chat: every turn is generative unless toggled with /generate)")
+    ap.add_argument("--max-candidates", type=int, default=3,
+                    help="candidates per generative turn (default 3)")
+    ap.add_argument("--max-rounds", type=int, default=3,
+                    help="verify-revise rounds per tag-flow turn (default 3)")
+    ap.add_argument("--session-log",
+                    default=os.path.join(HERE, "chat_verified.jsonl"),
+                    help="append judge-verified answers here as training data "
+                         "(default: chat_verified.jsonl beside solve.py; "
+                         "empty string disables)")
     ap.add_argument("--ollama-host", default=DEFAULT_OLLAMA_HOST)
     ap.add_argument("--ollama-port", type=int, default=DEFAULT_OLLAMA_PORT)
     ap.add_argument("--ollama-model", default=DEFAULT_OLLAMA_MODEL)
@@ -938,7 +1058,11 @@ def main() -> int:
 
     try:
         if args.chat or not args.problem:
-            return chat_mode(llm, alus, creates, graph, args.threshold)
+            return chat_mode(llm, alus, creates, graph, args.threshold,
+                             generative=args.generate,
+                             max_candidates=args.max_candidates,
+                             max_rounds=args.max_rounds,
+                             session_log=args.session_log)
 
         problem = args.problem[0]
         print(f"Problem: {problem}")
@@ -949,13 +1073,26 @@ def main() -> int:
             {"role": "system", "content": CU_SYSTEM},
             {"role": "user", "content": problem},
         ]
+        verified: list = []
         try:
             response, _ = process_cu_turn(
                 llm, alus, creates, graph, messages, args.threshold,
-                generate_multiple=args.generate)
+                max_verify_rounds=args.max_rounds,
+                generate_multiple=args.generate,
+                max_candidates=args.max_candidates,
+                verified=verified)
         except Exception as exc:  # noqa: BLE001
             print(f"Qwen: Error: {exc}", file=sys.stderr)
             return 1
+        if verified and args.session_log:
+            try:
+                with open(args.session_log, "a") as fh:
+                    for rec in verified:
+                        fh.write(json.dumps(rec) + "\n")
+                print(f"Qwen: (stored {len(verified)} verified answer(s)"
+                      f" -> {args.session_log})")
+            except OSError as exc:
+                print(f"Qwen: (session log write failed: {exc})", file=sys.stderr)
         print(f"\nQwen: {response}\n")
         return 0
     finally:

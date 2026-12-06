@@ -177,3 +177,4 @@ generation_2/2M6/scripts/__pycache__/
 generation_2/2M5/training_create_*.log
 generation_2/2M5/__pycache__/
 generation_2/2M5/scripts/__pycache__/
+generation_2/2M6/chat_verified.jsonl
