@@ -171,6 +171,102 @@ def load_musd() -> tuple[np.ndarray, np.ndarray]:
 
 MU, SD = load_musd()
 
+# --- C accelerator for the sparse predicate core (optional, exact) ---
+# The Python verifier5.check()+row_features_i6() path computes relative
+# errors/logs/signs for every step and keeps 7 bits.  feature_accel.so
+# computes those bits directly in C with exact rational equality.
+# Falls back to the Python path silently if absent/unusable; disable
+# with LANCiUS_NO_ACCEL=1 (used by equivalence/benchmark tests).
+import ctypes as _ctypes  # noqa: E402
+
+_ACCEL = None
+if not os.environ.get("LANCiUS_NO_ACCEL"):
+    try:
+        _lib = _ctypes.CDLL(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "feature_accel.so"))
+        _lib.lancius_sparse_predicates.argtypes = [
+            _ctypes.POINTER(_ctypes.c_longlong), _ctypes.POINTER(_ctypes.c_longlong),
+            _ctypes.c_size_t,
+            _ctypes.POINTER(_ctypes.c_longlong), _ctypes.POINTER(_ctypes.c_longlong),
+            _ctypes.POINTER(_ctypes.c_ubyte),
+            _ctypes.c_int, _ctypes.c_long, _ctypes.POINTER(_ctypes.c_double),
+        ]
+        _lib.lancius_sparse_predicates.restype = _ctypes.c_int
+        _ACCEL = _lib
+    except Exception:  # noqa: BLE001
+        _ACCEL = None
+
+
+_STEPS_CACHE: dict = {}
+_PROBE_CACHE: dict = {}
+
+
+def _steps_for(algo, params):
+    """Canonical steps with memoization (steps are pure functions of
+    params; callers never mutate the returned list)."""
+    try:
+        key = (algo.name, tuple(sorted((k, repr(v)) for k, v in params.items())))
+    except Exception:  # noqa: BLE001
+        return algo._steps(params)
+    hit = _STEPS_CACHE.get(key)
+    if hit is None:
+        hit = algo._steps(params)
+        if len(_STEPS_CACHE) > 512:
+            _STEPS_CACHE.clear()
+        _STEPS_CACHE[key] = hit
+    return hit
+
+
+def _sparse_row(algo, params, steps, rep, struct, step_idx):
+    """Sparse I6 row via C accel when available, else verifier5 (exact)."""
+    if _ACCEL is not None:
+        try:
+            n = len(steps)
+            sn = (_ctypes.c_longlong * n)()
+            sdv = (_ctypes.c_longlong * n)()
+            rn = (_ctypes.c_longlong * n)()
+            rd = (_ctypes.c_longlong * n)()
+            rp = (_ctypes.c_ubyte * n)()
+            ok = True
+            for i, s in enumerate(steps):
+                v = F(s["value"])
+                if abs(v.numerator) > 2**62 or v.denominator > 2**62:
+                    ok = False
+                    break
+                sn[i] = v.numerator
+                sdv[i] = v.denominator
+            if ok:
+                for i in range(n):
+                    g = rep[i] if i < len(rep) else None
+                    if g is None:
+                        rp[i] = 0
+                        rn[i] = 0
+                        rd[i] = 1
+                    else:
+                        gv = F(g)
+                        if abs(gv.numerator) > 2**62 or gv.denominator > 2**62:
+                            ok = False
+                            break
+                        rp[i] = 1
+                        rn[i] = gv.numerator
+                        rd[i] = gv.denominator
+            if ok:
+                struct_ok = 1
+                for k in algo.structure_keys:
+                    if k not in struct or V._struct_val(struct[k]) != V._struct_val(params[k]):
+                        struct_ok = 0
+                        break
+                out = ( _ctypes.c_double * FEAT_DIM)()
+                rc = _ACCEL.lancius_sparse_predicates(
+                    sn, sdv, n, rn, rd, rp, struct_ok,
+                    _ctypes.c_long(step_idx), out)
+                if rc == 0:
+                    return [float(out[i]) for i in range(FEAT_DIM)]
+        except Exception:  # noqa: BLE001 - accel is an optimization only
+            pass
+    chk = V.check(algo, params, steps, rep, struct)
+    return V.row_features_i6(algo, chk, step_idx)
+
 
 def normalize(vec: np.ndarray) -> np.ndarray:
     """Pinned z-score followed by the training clamp at 8 (matches train_i6.c)."""
@@ -513,23 +609,26 @@ def extract_features(
         # machinery with every step missing and no asserted structure,
         # which row_features_i6 turns into the undecidable pattern.
         try:
-            probe_params, steps = algo.build(_FixedRng())
+            if algo.name in _PROBE_CACHE:
+                probe_params, steps = _PROBE_CACHE[algo.name]
+            else:
+                probe_params, steps = algo.build(_FixedRng())
+                _PROBE_CACHE[algo.name] = (probe_params, steps)
         except Exception:  # noqa: BLE001
             vec[59] = 1.0
             vec[55] = 1.0
             vec[61] = 1.0
             return normalize(vec)
         rep = [None] * len(steps)
-        chk = V.check(algo, probe_params, steps, rep, {})
-        sparse = V.row_features_i6(algo, chk, step_idx)
+        sparse = _sparse_row(algo, probe_params, steps, rep, {}, step_idx)
         for i in range(FEAT_DIM):
             vec[i] = float(sparse[i])
         vec[58] = float(I7_FAM_ID.get(fam_for_vec, 0))
         return normalize(vec)
 
-    # --- Step 4: get canonical steps ---
+    # --- Step 4: get canonical steps (cached; pure function of params) ---
     try:
-        steps = algo._steps(params)
+        steps = _steps_for(algo, params)
     except Exception:  # noqa: BLE001  (e.g. non-perfect-square discriminant)
         vec[59] = 1.0
         vec[55] = 1.0
@@ -550,11 +649,8 @@ def extract_features(
     else:
         struct = {k: params[k] for k in algo.structure_keys if k in params}
 
-    # --- Step 8: run real check machinery ---
-    chk = V.check(algo, params, steps, rep, struct)
-
-    # --- Step 9: compute real sparse I6 features ---
-    sparse = V.row_features_i6(algo, chk, step_idx)
+    # --- Step 8/9: sparse predicates (C-accelerated when available) ---
+    sparse = _sparse_row(algo, params, steps, rep, struct, step_idx)
     for i in range(FEAT_DIM):
         vec[i] = float(sparse[i])
 

@@ -504,6 +504,10 @@ break;
                 n = lancius_cross_entropy(g, in0, in1);
                 break;
 
+            case LANCIUS_MODEL_OP_EMBEDDING:
+                n = lancius_embedding(g, in0, in1);
+                break;
+
             case LANCIUS_MODEL_OP_PERMUTE:
                 n = lancius_permute(g, in0, rn.axes[0], rn.axes[1], rn.axes[2], rn.axes[3]);
                 break;
