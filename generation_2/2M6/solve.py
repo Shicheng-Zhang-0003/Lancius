@@ -97,6 +97,7 @@ ALGO_FAMILY = {
     "sum_of_cubes": "algebra",
     "slope_from_points": "algebra",
     "substitution_system": "algebra",
+    "poly_vector_zero": "algebra",
     "dot_product_3d": "linear_algebra",
     "gauss_2x2": "linear_algebra",
     "matrix_det_2x2": "linear_algebra",

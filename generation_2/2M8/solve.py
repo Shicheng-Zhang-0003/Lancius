@@ -91,6 +91,7 @@ ALGO_FAMILY = {
     "sum_of_cubes": "algebra",
     "slope_from_points": "algebra",
     "substitution_system": "algebra",
+    "poly_vector_zero": "algebra",
     "dot_product_3d": "linear_algebra",
     "gauss_2x2": "linear_algebra",
     "matrix_det_2x2": "linear_algebra",
@@ -683,7 +684,11 @@ def fde_turn(llm: OllamaClient, alus: AluEnsemble,
              every round — never skipped, never CU-optional.
     DECODE:  accept iff verdict >= conformal sound threshold on a
              verifiable row (coord55 clear). Unverifiable rows fail
-             closed after the single forced check (no revision chase).
+             closed (never accepted) but first get ONE forced
+             self-check revision round: the CU must substitute the
+             prescribed values into every component/condition and fix
+             any failure before the draft is released as UNVERIFIABLE.
+             (Transcript hole: <t-5, 1> shipped unchallenged.)
     WRITEBACK: forced revision prompt (verdict + creation label +
              graph hint when available); loops to EXECUTE.
 
@@ -708,6 +713,7 @@ def fde_turn(llm: OllamaClient, alus: AluEnsemble,
         return draft, messages, result
 
     visited: set = set()
+    self_checked = False
     best_v = -2.0
     best_cand: Optional[str] = None
     last_draft = ""
@@ -762,6 +768,26 @@ def fde_turn(llm: OllamaClient, alus: AluEnsemble,
                 best_v, best_cand = v, cand
             missing = _is_missing(vec)
             if missing:
+                if not self_checked and rnd < max_rounds:
+                    self_checked = True
+                    print(f"    FDE execute r{rnd}: unverifiable — "
+                          f"forced self-check round")
+                    messages.append({"role": "assistant",
+                                     "content": last_draft})
+                    messages.append({"role": "user", "content": (
+                        "\n\n[FDE] These candidates could not be "
+                        "ALU-verified (no verifier covers this problem "
+                        "type), so none is accepted. Re-check every "
+                        "candidate yourself: substitute the prescribed "
+                        "values into EVERY component/condition and fix "
+                        "any failure. Then propose fresh candidates."
+                    )})
+                    gen_context = (f"{problem}\n\n[Previous candidates "
+                                   f"were unverifiable. Substitute the "
+                                   f"prescribed values into every "
+                                   f"component/condition, fix failures, "
+                                   f"propose fresh candidates.]")
+                    continue
                 return finish(
                     f"Final answer: {cand}\n[FDE: UNVERIFIABLE "
                     f"(forced check verdict {v:+.3f}; no verifier covers "
@@ -824,6 +850,23 @@ def fde_turn(llm: OllamaClient, alus: AluEnsemble,
             best_v, best_cand = v, str(claimed)
         missing = _is_missing(vec)
         if missing:
+            if not self_checked and rnd < max_rounds:
+                self_checked = True
+                print(f"    FDE execute r{rnd}: unverifiable — "
+                      f"forced self-check round")
+                messages.append({"role": "assistant", "content": draft})
+                messages.append({"role": "user", "content": (
+                    "\n\n[FDE] Your answer could not be ALU-verified "
+                    "(no verifier covers this problem type), so it is "
+                    "NOT accepted yet. Before keeping it, re-check it "
+                    "yourself: substitute the prescribed values into "
+                    "EVERY component/condition of the problem and "
+                    "verify each step; fix anything that fails. Then "
+                    "resubmit ending with 'Final answer: <value>' "
+                    "(keep the same answer only if the full check "
+                    "passes)."
+                )})
+                continue
             return finish(
                 draft + f"\n[FDE: UNVERIFIABLE (forced check verdict "
                         f"{v:+.3f}; no verifier covers this problem "
