@@ -197,6 +197,31 @@ int lancius_create_run(int family, const double *in65, double *out65) {
     return rc;
 }
 
+/* Exact sparse-label oracle (verifier5.i6_label_from_features semantics)
+ * on a RAW 65-dim row.  Pure predicate logic -- in C so callers never
+ * need a Python reimplementation. */
+int lancius_oracle_label(const double *raw65) {
+    if (!raw65) return 2;
+    double r50 = raw65[50], r53 = raw65[53], r55 = raw65[55];
+    double r57 = raw65[57], r59 = raw65[59], r60 = raw65[60], r61 = raw65[61];
+    int struct_ok = r50 >= 0.5;
+    int final_exact = r53 >= 0.5;
+    int undecidable = r55 >= 0.5;
+    int n_wrong = r57 > 0.5;
+    int overall = r59 >= 0.5;
+    if (undecidable) return 2;
+    if (!struct_ok) return 0;
+    if (overall) {
+        if (!final_exact) return 1;
+        return n_wrong ? 3 : 4;
+    }
+    int local_exact = r61 >= 0.5;
+    int is_final = r60 >= 0.5;
+    if (!final_exact) return (is_final && !local_exact) ? 1 : 4;
+    if (n_wrong && !local_exact) return 3;
+    return 4;
+}
+
 void lancius_create_cleanup(void) {
     pthread_mutex_lock(&g_mutex);
     for (int f = 0; f < CREATE_FAMILIES; f++) {
