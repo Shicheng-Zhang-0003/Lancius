@@ -104,6 +104,8 @@ static void rseed(uint64_t s){ rng_state = s*6364136223846793005ULL + 1442695040
 static size_t IN = 0, OUT = 0, H1 = 128, H2 = 64, BATCH = 32;
 static double LR = 0.01, LR_MIN_FRAC = 0.01, MOM = 0.9, WD = 1e-4;
 static double CLIP = 5.0, WARMUP_FRAC = 0.03, TOL = 0.01;
+static int EARLY_STOP_PATIENCE = 0;      /* epochs without relative improvement */
+static double EARLY_STOP_MIN_DELTA = 1e-3; /* relative val-MSE improvement floor */
 static int EPOCHS = 20;
 static unsigned SEED = 20261026u;
 static size_t g_step = 0;
@@ -632,6 +634,8 @@ int main(int argc, char** argv){
         else if (!strcmp(argv[i], "--clip") && i+1 < argc) CLIP=strtod(argv[++i],NULL);
         else if (!strcmp(argv[i], "--warmup-frac") && i+1 < argc) WARMUP_FRAC=strtod(argv[++i],NULL);
         else if (!strcmp(argv[i], "--tol") && i+1 < argc) TOL=strtod(argv[++i],NULL);
+        else if (!strcmp(argv[i], "--early-stop-patience") && i+1 < argc) EARLY_STOP_PATIENCE=atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--early-stop-min-delta") && i+1 < argc) EARLY_STOP_MIN_DELTA=strtod(argv[++i],NULL);
         else if (!strcmp(argv[i], "--autoencode")) AUTOENCODE=1;
         else if (!strcmp(argv[i], "--inpaint")) INPAINT=1;
         else if (!strcmp(argv[i], "--inpaint-coords") && i+1 < argc) {
@@ -677,6 +681,7 @@ int main(int argc, char** argv){
         "usage: train_create <dir> [H1 H2 EPOCHS BATCH]\n"
         "  [--seed N] [--lr L] [--lr-min frac] [--wd f] [--mom f] [--clip f]\n"
         "  [--warmup-frac f] [--tol f] [--autoencode] [--inpaint] [--inpaint-coords \"53,57,61\"] [--no-normalize]\n"
+        "  [--early-stop-patience N] [--early-stop-min-delta f]\n"
         "  [--resume PATH] [--save-dir D]\n"
         "  [--export-lancius PATH] [--lancius-rows N] [--verify-lancius]\n"
         "\n"
@@ -695,6 +700,9 @@ int main(int argc, char** argv){
     if (!isfinite(WARMUP_FRAC) || WARMUP_FRAC < 0.0 || WARMUP_FRAC >= 1.0)
         die("--warmup-frac must be in [0,1)");
     if (!isfinite(TOL) || TOL < 0.0) die("--tol must be finite and >= 0");
+    if (EARLY_STOP_PATIENCE < 0) die("--early-stop-patience must be >= 0");
+    if (!isfinite(EARLY_STOP_MIN_DELTA) || EARLY_STOP_MIN_DELTA < 0.0)
+        die("--early-stop-min-delta must be finite and >= 0");
 
     if (INPAINT && NMASK == 0) { MASKC[0]=53; MASKC[1]=57; MASKC[2]=61; NMASK=3; }
     read_hdr(dir, &IN, &OUT, &ntrain, &nval, &ntest);
@@ -762,6 +770,7 @@ int main(int argc, char** argv){
         die("resume checkpoint has invalid step or best");
     double best_mse = has_ckpt ? ckpt_best : INFINITY;
     int saved_best_this_run = 0;
+    int epochs_since_improvement = 0;
     size_t* idx=(size_t*)xcalloc(tr.n,sizeof(size_t),"idx");
     for (size_t i = 0; i < tr.n; i++) idx[i]=i;
     size_t steps_per_epoch = tr.n / BATCH;
@@ -820,7 +829,7 @@ int main(int argc, char** argv){
                ep+1, EPOCHS, epoch_mse, vm.mse, vm.mae, vm.within_tol);
 
         int improved = 0;
-        if (vm.mse < best_mse) {
+        if (vm.mse < best_mse * (1.0 - EARLY_STOP_MIN_DELTA)) {
             improved = 1;
             best_mse = vm.mse;
             if (save_state(path_best, &m, muX, sdX, muY, sdY, (long)g_step, best_mse) == 0)
@@ -829,9 +838,21 @@ int main(int argc, char** argv){
                 fprintf(stderr, "WARN: failed to save best.bin\n");
             printf("  -> new best (val MSE=%.6g)\n", best_mse);
         }
-        (void)improved;
         if (save_state(path_last, &m, muX, sdX, muY, sdY, (long)g_step, best_mse) != 0)
             fprintf(stderr, "WARN: failed to save last.bin\n");
+        /* Plateau early stopping: train until val MSE stops improving
+         * by at least the relative floor for --early-stop-patience
+         * consecutive epochs (the accuracy limit of this run). */
+        if (EARLY_STOP_PATIENCE > 0) {
+            if (improved) epochs_since_improvement = 0;
+            else epochs_since_improvement++;
+            if (epochs_since_improvement >= EARLY_STOP_PATIENCE) {
+                printf("early stopping at epoch %d/%d: val MSE plateau "
+                       "(no >%.3g relative improvement for %d epochs)\n",
+                       ep+1, EPOCHS, EARLY_STOP_MIN_DELTA, EARLY_STOP_PATIENCE);
+                break;
+            }
+        }
     }
 
     if (saved_best_this_run && fsize(path_best) >= 0) {
