@@ -7,8 +7,13 @@
  * A compact trunk makes algorithm-held-out experiments fast and repeatable.
  *
  * Loss: framework's fused softmax cross-entropy (lancius_cross_entropy),
- * exact VJP ((sum(y)*softmax)-y)/R; normalized targets reduce to
- * (softmax-y)/R. No MSE-on-logits, no lr_eff = LR*NCLASS/2 fudge.
+ * exact VJP ((sum(y)*softmax)-y)/R.  Targets in the batch buffer are
+ * scaled by 1/rows, so the graph objective is meanCE/BATCH (a consistent
+ * 1/BATCH scaling of the usual mean-CE objective: effective step is
+ * lr/BATCH for full batches, and the clip threshold is in scaled-gradient
+ * units).  Partial batches zero-pad TARGETS (never duplicate the last
+ * row's target), so a padded batch's loss/gradient equal the mean over
+ * its real rows, scaled the same way.  No MSE-on-logits.
  *
  * Initialization: fresh Glorot weights. --init-from is rejected because I6's
  * sparse semantic input schema and train-only normalizer are incompatible
@@ -86,12 +91,19 @@ static double gauss_(void){
     double u2 = u01();
     return sqrt(-2.0*log(u1))*cos(2.0*PI_2*u2);
 }
+/* Seed the RNG.  AUDIT FIX: train_i6 previously never applied --seed
+ * (rng_state stayed at its zero-initialized static value), so every fresh
+ * run produced identical initialization/shuffles regardless of --seed.
+ * Sibling trainers (i3/i4/i5/verifier) all seed via rseed(). */
+static void rseed(uint64_t s){ rng_state = s*6364136223846793005ULL + 1442695040888963407ULL; }
 
 /* ---- configuration (compact trunk, algorithm-held-out CE training) ---- */
 static size_t FEAT = 65, NCLASS = 5, H1 = 128, H2 = 64, BATCH = 256;
 /* I6 coordinate 57 is the binary any_wrong predicate. */
 static double LR = 0.0008, LR_MIN_FRAC = 0.01, MOM = 0.9, WD = 1e-4;
-static double CLIP = 5.0, EVAL_FRAC = 0.5, WARMUP_FRAC = 0.03, VALFRAC = 0.15;
+static double CLIP = 5.0, WARMUP_FRAC = 0.03, VALFRAC = 0.15;
+/* NOTE: --eval-frac is accepted for script compatibility but has no effect
+ * (validation runs once per epoch).  It used to set a dead variable. */
 static int    EPOCHS = 20;
 static unsigned SEED = 20261026u;
 static size_t g_step = 0;
@@ -130,6 +142,7 @@ static void read_hdr(const char* dir, size_t *feat, size_t *nclass,
     while (fgets(line, sizeof line, f)) {
         char k[64]; long v;
         if (sscanf(line, "%63s %ld", k, &v) != 2) continue;
+        if (v < 0) die2("corpus.hdr has a negative count", line);
         if      (!strcmp(k, "FEAT"))   { *feat = (size_t)v;   seen |= 1; }
         else if (!strcmp(k, "NCLASS")) { *nclass = (size_t)v; seen |= 2; }
         else if (!strcmp(k, "NTRAIN")) { *ntrain = (size_t)v; seen |= 4; }
@@ -328,6 +341,14 @@ static void apply_step(model* m, double lr){
         if (!isfinite(m->W2[i])) { fprintf(stderr,"FATAL: W2[%zu] diverged at step %zu\n",i,g_step); exit(2); }
     for (size_t i = 0; i < (size_t)H2*NCLASS; i++)
         if (!isfinite(m->W3[i])) { fprintf(stderr,"FATAL: W3[%zu] diverged at step %zu\n",i,g_step); exit(2); }
+    /* Biases were previously unchecked (a NaN bias surfaced later as a
+     * confusing non-finite-loss death). */
+    for (size_t i = 0; i < H1; i++)
+        if (!isfinite(m->b1[i])) { fprintf(stderr,"FATAL: b1[%zu] diverged at step %zu\n",i,g_step); exit(2); }
+    for (size_t i = 0; i < H2; i++)
+        if (!isfinite(m->b2[i])) { fprintf(stderr,"FATAL: b2[%zu] diverged at step %zu\n",i,g_step); exit(2); }
+    for (size_t i = 0; i < NCLASS; i++)
+        if (!isfinite(m->b3[i])) { fprintf(stderr,"FATAL: b3[%zu] diverged at step %zu\n",i,g_step); exit(2); }
 }
 
 /* ---- inference forward (OpenMP, deterministic per-row order) ---- */
@@ -469,7 +490,12 @@ static int load_state(const char* path, model* m, double* mu, double* sd,
     if (fread(&magic,sizeof magic,1,f)!=1 || magic!=CKPT_MAGIC) { fclose(f); return -1; }
     if (fread(dims,sizeof dims,1,f)!=1) { fclose(f); return -1; }
     if (dims[0]!=FEAT||dims[1]!=NCLASS||dims[2]!=H1||dims[3]!=H2||dims[4]!=BATCH)
-        { fprintf(stderr,"FATAL: checkpoint dims mismatch\n"); exit(2); }
+        { fprintf(stderr,"FATAL: checkpoint dims mismatch: ckpt FEAT=%zu NCLASS=%zu "
+                          "H1=%zu H2=%zu BATCH=%zu vs requested FEAT=%zu NCLASS=%zu "
+                          "H1=%zu H2=%zu BATCH=%zu (BATCH is stored in the checkpoint "
+                          "because the training graph is built at fixed batch size)\n",
+                          dims[0],dims[1],dims[2],dims[3],dims[4],
+                          FEAT,NCLASS,H1,H2,BATCH); exit(2); }
     long st; double bs; uint64_t rs;
     if (fread(&st,sizeof st,1,f)!=1 || fread(&bs,sizeof bs,1,f)!=1 ||
         fread(&rs,sizeof rs,1,f)!=1) { fclose(f); return -1; }
@@ -695,7 +721,7 @@ int main(int argc, char** argv){
         else if (!strcmp(argv[i], "--mom") && i+1 < argc) MOM=strtod(argv[++i],NULL);
         else if (!strcmp(argv[i], "--clip") && i+1 < argc) CLIP=strtod(argv[++i],NULL);
         else if (!strcmp(argv[i], "--warmup-frac") && i+1 < argc) WARMUP_FRAC=strtod(argv[++i],NULL);
-        else if (!strcmp(argv[i], "--eval-frac") && i+1 < argc) EVAL_FRAC=strtod(argv[++i],NULL);
+        else if (!strcmp(argv[i], "--eval-frac") && i+1 < argc) { (void)strtod(argv[++i],NULL); /* compat no-op */ }
         else if (!strcmp(argv[i], "--pos-repeat") && i+1 < argc) POS_REPEAT=(size_t)strtoul(argv[++i],NULL,10);
         else if (!strcmp(argv[i], "--overall-repeat") && i+1 < argc) OVERALL_REPEAT=(size_t)strtoul(argv[++i],NULL,10);
         else if (!strcmp(argv[i], "--hard-negative-frac") && i+1 < argc) HARD_NEG_FRAC=strtod(argv[++i],NULL);
@@ -706,7 +732,6 @@ int main(int argc, char** argv){
             int ncores = atoi(argv[++i]);
             if (ncores > 0) omp_set_num_threads(ncores);
         }
-        else if (!strcmp(argv[i], "--early-stop-min-delta") && i+1 < argc) EARLY_STOP_MIN_DELTA=strtod(argv[++i],NULL);
         else if (!strcmp(argv[i], "--export-lancius") && i+1 < argc) export_path=argv[++i];
         else if (!strcmp(argv[i], "--lancius-rows") && i+1 < argc) lancius_rows=(size_t)strtoul(argv[++i],NULL,10);
         else if (!strcmp(argv[i], "--verify-lancius")) do_verify_rt=1;
@@ -754,10 +779,31 @@ int main(int argc, char** argv){
     if (NCLASS < 2 || NCLASS > NCMAX) die("train_i6 expects 2 <= NCLASS <= 8");
     if (FEAT == 0) die("FEAT must be > 0");
     if (BATCH == 0 || EPOCHS <= 0) die("BATCH and EPOCHS must be positive");
+    /* Hyperparameter validation (previously --lr nan / --mom 2 / --clip 0
+     * were accepted and failed obscurely mid-training or not at all). */
+    if (!isfinite(LR) || LR <= 0.0) die("--lr must be finite and > 0");
+    if (!isfinite(LR_MIN_FRAC) || LR_MIN_FRAC < 0.0 || LR_MIN_FRAC > 1.0)
+        die("--lr-min must be a fraction in [0,1] (1 = constant LR)");
+    if (!isfinite(MOM) || MOM < 0.0 || MOM >= 1.0) die("--mom must be in [0,1)");
+    if (!isfinite(WD) || WD < 0.0) die("--wd must be finite and >= 0");
+    if (!isfinite(CLIP) || CLIP <= 0.0) die("--clip must be finite and > 0");
+    if (!isfinite(WARMUP_FRAC) || WARMUP_FRAC < 0.0 || WARMUP_FRAC > 1.0)
+        die("--warmup-frac must be in [0,1]");
+    if (!isfinite(HARD_NEG_FRAC) || HARD_NEG_FRAC < 0.0 || HARD_NEG_FRAC > 1.0)
+        die("--hard-negative-frac must be in [0,1]");
+    if (!isfinite(EARLY_STOP_MIN_DELTA) || EARLY_STOP_MIN_DELTA < 0.0)
+        die("--early-stop-min-delta must be finite and >= 0");
 
     read_hdr(dir, &hdr_feat, &hdr_nclass, &ntrain, &nval, &ntest);
     if (!feat_cli)  FEAT = hdr_feat;
     if (!nclass_cli) NCLASS = hdr_nclass;
+    /* Re-validate AFTER the header override (the pre-header checks only
+     * covered CLI values; a hostile/corrupt corpus.hdr could otherwise set
+     * NCLASS > NCMAX and walk LEVEL[] out of bounds in the class-histogram
+     * warning loop below). */
+    if (FEAT == 0) die("corpus FEAT must be > 0");
+    if (NCLASS < 2 || NCLASS > NCMAX) die("corpus NCLASS out of supported range [2,8]");
+    if (ntrain == 0) die("corpus NTRAIN is 0");
     if (hdr_feat != 0 && feat_cli && hdr_feat != FEAT) {
         fprintf(stderr, "WARN: --feat %zu differs from corpus.hdr FEAT=%zu\n", FEAT, hdr_feat);
     }
@@ -813,17 +859,20 @@ int main(int argc, char** argv){
             int nm=0, ns=0;
             char line[256];
             while (fgets(line,sizeof line,f)) {
-                if (line[0]=='M'&&line[1]=='U'&&line[2]==' ' && nm<65)
+                if (line[0]=='M'&&line[1]=='U'&&line[2]==' ' && (size_t)nm<FEAT)
                     mu[nm++]=strtod(line+3,NULL);
-                else if (line[0]=='S'&&line[1]=='D'&&line[2]==' ' && ns<65)
+                else if (line[0]=='S'&&line[1]=='D'&&line[2]==' ' && (size_t)ns<FEAT)
                     sd[ns++]=strtod(line+3,NULL);
             }
             fclose(f);
-            if (nm==65 && ns==65) {
-                for(size_t k=0;k<65;k++) if(!(sd[k]>1e-12)) sd[k]=1.0;
+            /* Was hard-coded to 65: with FEAT != 65 the pinned stats were
+             * silently rejected (or, FEAT>65, partially applied leaving
+             * sd[k]==0 -> division by zero in zscore_apply). */
+            if ((size_t)nm==FEAT && (size_t)ns==FEAT) {
+                for(size_t k=0;k<FEAT;k++) if(!(sd[k]>1e-12)) sd[k]=1.0;
                 mu_sd_loaded = 1;
-                printf("using pinned MU/SD from %s\n  mu[0]=%.6g sd[0]=%.6g mu[32]=%.6g sd[32]=%.6g\n",
-                       mu_sd_path, mu[0], sd[0], mu[32], sd[32]);
+                printf("using pinned MU/SD from %s\n  mu[0]=%.6g sd[0]=%.6g\n",
+                       mu_sd_path, mu[0], sd[0]);
             } else {
                 fprintf(stderr, "WARN: --mu-sd %s has %d MU / %d SD lines, "
                         "falling back to train fit\n", mu_sd_path, nm, ns);
@@ -834,8 +883,8 @@ int main(int argc, char** argv){
     }
     if (!mu_sd_loaded) {
         zscore_fit(&tr, mu, sd);
-        printf("fitted MU/SD from train rows\n  mu[0]=%.6g sd[0]=%.6g mu[32]=%.6g sd[32]=%.6g\n",
-               mu[0], sd[0], mu[32], sd[32]);
+        printf("fitted MU/SD from train rows\n  mu[0]=%.6g sd[0]=%.6g\n",
+               mu[0], sd[0]);
     }
     zscore_apply(&tr, mu, sd);
     zscore_apply(&va, mu, sd);
@@ -870,9 +919,22 @@ int main(int argc, char** argv){
     size_t* idx=(size_t*)xcalloc(nfit,sizeof(size_t),"idx");
     size_t nidx=0;
 
+    /* Seed BEFORE initialization (audit fix: --seed was previously parsed
+     * but never applied, so all fresh runs were identical).  A resumed
+     * checkpoint below overwrites rng_state with its saved value. */
+    rseed((uint64_t)SEED ^ 0x5EEDu);
     model m; minit(&m);
 
     /* Load checkpoint if resuming. */
+    /* Create the save directory if needed (AUDIT FIX: previously a missing
+     * save-dir made every save_state fail with a WARN, training ran to
+     * completion, and only the final export died -- or worse, an auto-resume
+     * source was silently absent).  Single level only; parents must exist. */
+    if (mkdir(save_dir, 0777) != 0) {
+        struct stat st;
+        if (stat(save_dir, &st) != 0 || !S_ISDIR(st.st_mode))
+            die2("cannot create --save-dir", save_dir);
+    }
     long ckpt_step=0; double ckpt_best=INFINITY;
     int has_ckpt = 0;
     char ckpt_last[1024]; snprintf(ckpt_last,sizeof ckpt_last,"%s/last.bin",save_dir);
@@ -880,10 +942,20 @@ int main(int argc, char** argv){
         if (load_state(resume_path, &m, mu, sd, &ckpt_step, &ckpt_best) != 0)
             die("resume: cannot load checkpoint");
         has_ckpt = 1;
+        printf("resuming from %s (step=%ld best_score=%.6g)\n",
+               resume_path, ckpt_step, ckpt_best);
     } else if (fsize(ckpt_last) >= 0) {
-        /* Auto-resume from save_dir/last.bin if present. */
-        if (load_state(ckpt_last, &m, mu, sd, &ckpt_step, &ckpt_best) == 0)
+        /* Auto-resume from save_dir/last.bin if present.  AUDIT NOTE: this
+         * silently restoring weights/mu/sd/rng/step from a previous run in
+         * the same save-dir was previously invisible in the logs; it now
+         * announces itself.  Point --save-dir at a fresh directory (or pass
+         * an explicit --resume) to train from scratch. */
+        if (load_state(ckpt_last, &m, mu, sd, &ckpt_step, &ckpt_best) == 0) {
             has_ckpt = 1;
+            printf("auto-resuming from %s (step=%ld best_score=%.6g); "
+                   "use a fresh --save-dir to train from scratch\n",
+                   ckpt_last, ckpt_step, ckpt_best);
+        }
         else
             fprintf(stderr, "WARN: ignoring incompatible or unreadable %s\n", ckpt_last);
     }
@@ -896,6 +968,7 @@ int main(int argc, char** argv){
     if (has_ckpt && (ckpt_step < 0 || !isfinite(ckpt_best)))
         die("resume checkpoint has invalid step or best score");
     double best_score = has_ckpt ? ckpt_best : INFINITY;
+    int saved_best_this_run = 0;  /* best.bin was written by THIS run */
     int epochs_since_improvement = 0;
     if (nfit == 0) die("training split is empty");
     size_t steps_per_epoch = nfit / BATCH + (nfit % BATCH != 0);
@@ -927,21 +1000,31 @@ int main(int argc, char** argv){
         for (size_t s = 0; s < nidx; s += BATCH) {
             size_t rows = nidx - s;
             if (rows > BATCH) rows = BATCH;
-            /* Fill batch buffers. Pad partial batches by repeating the last
-             * row (its loss weight is 1/rows for all copies, so the mean over
-             * the batch equals the mean over unique rows). */
+            /* Fill batch buffers.  Real rows get target onehot/rows;
+             * padded rows get ZERO targets (their X copy is irrelevant:
+             * zero targets contribute exactly 0 to the CE forward and to
+             * its VJP (sum(y)*p - y == 0)).
+             *
+             * AUDIT FIX: previously padded rows duplicated the last row's
+             * X AND its 1/rows target (BATCH-rows+1 copies), so the final
+             * batch of each epoch trained mostly on one random row with
+             * up to BATCH/rows-times its intended gradient weight.  The
+             * old comment claimed the mean over the batch equalled the
+             * mean over real rows; it did not. */
             size_t ri_last = idx[s + rows - 1];
             for (size_t i = 0; i < BATCH; i++) {
-                size_t copy = i % rows;
-                size_t ri = idx[s + copy];
-                if (i >= rows) ri = ri_last;   /* pad: repeat last row */
-                double row_weight = 1.0 / (double)rows;
+                int padded = (i >= rows);
+                size_t ri = padded ? ri_last : idx[s + i];
+                double row_weight = padded ? 0.0 : 1.0 / (double)rows;
                 memcpy(m.Xb + i*FEAT, tr.X + ri*FEAT, FEAT*sizeof(double));
                 for(size_t c=0;c<NCLASS;c++)
                     m.Tb[i*NCLASS+c] = (tr.L[ri]==(int)c)?row_weight:0.0;
             }
             double loss = step_model(&m);
-            epoch_loss_sum += loss * (double)rows;
+            /* Graph loss = meanCE(unique rows)/BATCH (targets pre-scaled
+             * 1/rows, CE divides by graph rows BATCH).  Rescale so the
+             * reported train loss is the plain mean CE over real rows. */
+            epoch_loss_sum += loss * (double)BATCH * (double)rows;
             epoch_rows += rows;
             epoch_steps++;
 
@@ -1001,8 +1084,10 @@ int main(int argc, char** argv){
         if (improved) {
             if (save_state(path_best, &m, mu, sd, (long)g_step, best_score) != 0)
                 fprintf(stderr, "WARN: failed to save best.bin\n");
-            if (improved) printf("  -> new best (worst normalized val error=%.6g)\n",
-                                 best_score);
+            else
+                saved_best_this_run = 1;
+            printf("  -> new best (worst normalized val error=%.6g)\n",
+                   best_score);
         }
         if (save_state(path_last, &m, mu, sd, (long)g_step, best_score) != 0)
             fprintf(stderr, "WARN: failed to save last.bin\n");
@@ -1030,9 +1115,15 @@ int main(int argc, char** argv){
         }
     }
 
-    /* Final test evaluation with the best state loaded (if we saved one). */
+    /* Final test evaluation with the best state loaded (if we saved one).
+     * AUDIT FIX: only load best.bin if THIS run wrote it.  Previously a
+     * stale best.bin from an unrelated earlier run in save_dir was loaded
+     * unconditionally -- e.g. a zero-epoch resumed fine-tune would silently
+     * export the stale model instead of the resumed one. */
     char path_best[1024]; snprintf(path_best,sizeof path_best,"%s/best.bin",save_dir);
-    if (fsize(path_best) >= 0) {
+    if (!saved_best_this_run) {
+        printf("no best.bin saved this run; evaluating current state\n");
+    } else if (fsize(path_best) >= 0) {
         long st; double bs;
         if (load_state(path_best, &m, mu, sd, &st, &bs) == 0) {
             printf("loaded best.bin (step=%ld score=%.6f) for final eval\n", st, bs);
@@ -1067,13 +1158,23 @@ int main(int argc, char** argv){
     }
     for(size_t i=0;i<(size_t)H2*NCLASS;i++) m.W3[i] *= calibration_scale;
     for(size_t i=0;i<NCLASS;i++) m.b3[i] *= calibration_scale;
+    /* Scale the momentum buffers too (AUDIT FIX: previously the saved
+     * checkpoint paired calibrated weights with uncalibrated momentum, so
+     * a resumed run's first steps were inconsistent with its weights). */
+    for(size_t i=0;i<(size_t)H2*NCLASS;i++) m.mW3[i] *= calibration_scale;
+    for(size_t i=0;i<NCLASS;i++) m.mb3[i] *= calibration_scale;
     /* Save calibrated state as best.bin so resume continues from the
-     * calibrated model and the exported .lancius matches best.bin. */
+     * calibrated model and the exported .lancius matches best.bin.
+     * Store the calibrated score (same normalized units as the epoch-loop
+     * score: raw worst MAE/MSE divided by the 1e-3 target). */
+    best_score = calibration_score / 1e-3;
     {
         char path_best_cal[1024];
         snprintf(path_best_cal,sizeof path_best_cal,"%s/best.bin",save_dir);
         if (save_state(path_best_cal, &m, mu, sd, (long)g_step, best_score) != 0)
             fprintf(stderr, "WARN: failed to save calibrated best.bin\n");
+        else
+            saved_best_this_run = 1;
     }
     eval_split(&cmo, &cms, &m, va.X, va.L, va.S, va.n, 1.0);
     printf("VALIDATION calibration: logit_scale=%.6g overall MAE=%.9g MSE=%.9g "
