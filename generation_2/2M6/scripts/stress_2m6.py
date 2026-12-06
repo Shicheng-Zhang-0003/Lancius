@@ -15,6 +15,8 @@ Checks:
   6. Param accounting (~30.2M/family slot).
   7. Verified-answer session store (2M3 self-improvement data):
      valid tag and best-candidate records; invalid verdicts store none.
+  8. Small-CU compensations: no-tag nudge round; unverifiable rows get
+     a keep-answer follow-up (no hint, nothing stored).
 
 Usage: python3 generation_2/2M6/scripts/stress_2m6.py
 """
@@ -63,9 +65,11 @@ class FakeLLM:
     def __init__(self, responses: list[str]):
         self.responses = list(responses)
         self.calls = 0
+        self.prompts: list[str] = []
 
     def generate(self, messages, max_tokens: int = 512, temperature: float = 0.0):
         self.calls += 1
+        self.prompts.append(messages[-1]["content"] if messages else "")
         if self.responses:
             return self.responses.pop(0)
         return "Final answer: 6"
@@ -189,6 +193,28 @@ def main() -> int:
     check("best valid candidate stored", len(store) == 1
           and store[0]["answer"] == "6" and store[0]["source"] == "generate",
           f"store={store}")
+
+    print("\n[8] no-tag nudge + unverifiable-aware follow-up")
+    fake_n = FakeLLM(["2 + 2 = 4, so the answer is 4.",
+                      "[VERIFY algebra 4]", "Final answer: 4"])
+    msgs_n = [{"role": "system", "content": S.CU_SYSTEM},
+              {"role": "user", "content": "What is 2 + 2?"}]
+    store = []
+    resp_n, _ = S.process_cu_turn(fake_n, alus, creates, graph, msgs_n, 0.7,
+                                  verified=store)
+    check("nudge elicits tag then verifies", fake_n.calls == 3
+          and len(store) == 1 and "Final answer: 4" in resp_n,
+          f"calls={fake_n.calls} store={store}")
+    fake_u = FakeLLM(["The distance is 5. [VERIFY geometry 5]",
+                      "Final answer: 5"])
+    msgs_u = [{"role": "system", "content": S.CU_SYSTEM},
+              {"role": "user", "content":
+               "What is the distance between (0,0) and (3,4)?"}]
+    store = []
+    S.process_cu_turn(fake_u, alus, creates, graph, msgs_u, 0.7, verified=store)
+    check("unverifiable row: keep-answer follow-up, nothing stored",
+          any("unverifiable is not invalid" in p for p in fake_u.prompts)
+          and store == [], f"prompts={fake_u.prompts[-1][:80]!r}")
 
     print("\n" + "=" * 72)
     if FAILURES:
