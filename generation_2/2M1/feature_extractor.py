@@ -217,6 +217,38 @@ def _steps_for(algo, params):
     return hit
 
 
+# --- Full C extraction path (feature_full.c) ---
+# lancius_extract_features mirrors this module's whole pipeline for
+# step_idx=-1 (KNOWN table / parser / steps / acceptable finals /
+# normalization) in C.  Used when params come from KNOWN_PROBLEMS or
+# are absent; explicit custom params and step_idx != -1 keep the
+# Python path below.  Disable with LANCiUS_NO_FULLC=1.
+_FULLC = None
+if not os.environ.get("LANCiUS_NO_FULLC"):
+    try:
+        _flib = _ctypes.CDLL(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "feature_full.so"))
+        _flib.lancius_extract_features.argtypes = [
+            _ctypes.c_char_p, _ctypes.c_char_p, _ctypes.c_int,
+            _ctypes.POINTER(_ctypes.c_double),
+            _ctypes.POINTER(_ctypes.c_double),
+            _ctypes.POINTER(_ctypes.c_double),
+        ]
+        _flib.lancius_extract_features.restype = _ctypes.c_int
+        _FULLC = _flib
+    except Exception:  # noqa: BLE001
+        _FULLC = None
+
+
+def _params_are_known(problem, algo_name, params) -> bool:
+    entry = KNOWN_PROBLEMS.get(problem) if problem else None
+    if entry is None:
+        return False
+    if algo_name is not None and entry[0] != algo_name:
+        return False
+    return entry[1] == params
+
+
 def _sparse_row(algo, params, steps, rep, struct, step_idx):
     """Sparse I6 row via C accel when available, else verifier5 (exact)."""
     if _ACCEL is not None:
@@ -564,6 +596,22 @@ def extract_features(
     Returns:
         65-dim np.ndarray (float64) ready for lancius --input.
     """
+    # Full C path (step_idx=-1 only; KNOWN/absent params only).
+    if (_FULLC is not None and step_idx == -1
+            and (params is None or _params_are_known(problem, algo_name, params))):
+        try:
+            out = (_ctypes.c_double * FEAT_DIM)()
+            rc = _FULLC.lancius_extract_features(
+                problem.encode("utf-8"), candidate.encode("utf-8"),
+                _ctypes.c_int(I7_FAM_ID.get(family, 0)),
+                MU.ctypes.data_as(_ctypes.POINTER(_ctypes.c_double)),
+                SD.ctypes.data_as(_ctypes.POINTER(_ctypes.c_double)),
+                out)
+            if rc == 0:
+                return np.array([out[i] for i in range(FEAT_DIM)],
+                                dtype=np.float64)
+        except Exception:  # noqa: BLE001 - fall through to Python path
+            pass
     vec = np.zeros(FEAT_DIM, dtype=np.float64)
 
     # --- Step 1: match algorithm ---
