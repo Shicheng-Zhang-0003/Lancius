@@ -179,7 +179,7 @@ python3 generation_2/2M4/scripts/graph3d_train.py \
     --graph3d-plugin generation_2/2M4/plugin/graph3d.so \
     --alu-plugin generation_2/2M4/plugin/alu_verify_inprocess.so \
     --output generation_2/2M4/models_trained/algebra/alu_algebra_graph3d.lancius \
-    --n-samples 5000 --epochs 3 --lr 1e-4 --lr-min 1.0 --warmup-frac 0 \
+    --n-samples 5000 --epochs 3 --lr 3.90625e-7 --lr-min 1.0 --warmup-frac 0 \
     --resume-from generation_1/I7/models_verified/algebra/best.bin
 ```
 
