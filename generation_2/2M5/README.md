@@ -64,11 +64,19 @@ generation_2/2M5/
 EPOCHS=3 PARALLEL=3 ./generation_2/2M5/scripts/prepare_2m5.sh train
 ```
 
-Creation training (`train_create --inpaint`, 65→4096→4608→65, batch 256,
-lr 0.02 mean-CE-style MSE units, 3 epochs on a 12k stride subsample of
-each family's I7 train split) — see `training_create_<family>.log`
-(`FINAL test creations` line per family) and
+Creation training (`train_create --inpaint`, 65→4096→4608→65, batch 256):
+initial 3-epoch runs on a 12k stride subsample (lr 0.02), then
+**to-limit training** warm-started from those checkpoints on 25k-row
+subsamples with cosine LR and plateau early stopping
+(`--early-stop-patience 4 --early-stop-min-delta 0.001`): families
+plateaued at epochs 6–17 (probability ran 17 epochs without triggering;
+all promoted on held-out MSE). Final test creation MSE per family:
+0.0037–0.0063 (MAE 0.0092–0.0193, within-0.01 tolerance 75–98%) —
+see `training_create_<family>.log` / limit-training logs and
 `scripts/stress_2m5.py` for masked-MSE / oracle-agreement numbers.
+Note the limit is in full-row reconstruction: masked-predicate MSE
+remains prior-limited (0.09–0.17) because the sparse context carries
+no problem parameters, unchanged by longer training.
 
 ## Run / validate
 

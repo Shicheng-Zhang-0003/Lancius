@@ -166,8 +166,11 @@ generation_2/2M4/training/
 generation_2/2M4/__pycache__/
 generation_2/2M4/scripts/__pycache__/
 generation_2/2M5/models/
+generation_2/2M5/models_limit/
 generation_2/2M5/training_create/
+generation_2/2M5/training_limit/
 generation_2/2M5/corpus_create/
+generation_2/2M5/corpus_full/
 generation_2/2M5/training_create_*.log
 generation_2/2M5/__pycache__/
 generation_2/2M5/scripts/__pycache__/
