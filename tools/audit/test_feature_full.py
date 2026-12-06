@@ -94,6 +94,23 @@ def main() -> int:
         ("Solve for x: 4x - 7 = 13",
          "Updated: 4x = 20. Final answer: x = 5\nConfidence: 0.9 (was 4)",
          "algebra"),
+        # poly_vector_zero (2M8 coverage): common-root acceptance,
+        # wrong roots, non-square discriminant fail-closed, probe row
+        # for unparseable creation prompts, 3-component rejection.
+        ("for the vector <t^2 - 4, t^2 - 3t + 2>, for what integer t "
+         "is the entire vector 0?", "2", "algebra"),
+        ("for the vector <t^2 - 4, t^2 - 3t + 2>, for what integer t "
+         "is the entire vector 0?", "-2", "algebra"),
+        ("for a vector <t^2 - 4, t^2 - t - 2>. for which integer t is "
+         "the vector 0?", "2", "algebra"),
+        ("vector <t - 5, t^2 - 25> zero at t = 5", "5", "algebra"),
+        ("vector <t^2 + 1, t - 1> zero vector at which integer t?",
+         "3", "algebra"),
+        ("vector <x^2 - 9, x^2 - 4> zero vector at which integer x?",
+         "3", "algebra"),
+        ("create a new vector which zeroes at t = 5", "5", "algebra"),
+        ("vector <t^2 - 4, t^2 - 3t + 2, t - 2> zero at which t?",
+         "2", "algebra"),
         ("What is the prime factorization of 97?", "97", "number_theory"),
         ("gcd of 48 and 18", "48 mod 18 = 12; 18 mod 12 = 6. Final answer: 6",
          "number_theory"),

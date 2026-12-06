@@ -12,8 +12,9 @@ Checks:
   4. Exhaustion: always-wrong drafts -> NOT ACCEPTED after max
      rounds, nothing stored; repeated claim -> cycle break.
   5. No-claim draft -> forced "Final answer:" demand -> accepted.
-  6. Unverifiable problem -> single forced check, fail-closed
-     UNVERIFIABLE status, nothing stored, answer preserved.
+  6. Unverifiable problem -> forced check + forced self-check round,
+     fail-closed UNVERIFIABLE status, nothing stored. A wrong creation
+     draft (<t-5, 1>) is challenged and revised by the self-check.
   7. Conversational turn -> plain reply, no FDE cycles burned.
   8. Generative: all candidates forced through ALUs; best accepted;
      all-wrong round -> forced fresh-candidate round -> accepted.
@@ -138,15 +139,30 @@ def main() -> int:
     check("recovered round 2 and accepted", res["status"] == "accepted"
           and res["rounds"] == 2 and len(store) == 1, f"res={res}")
 
-    print("\n[6] unverifiable problem fails closed")
+    print("\n[6] unverifiable problem fails closed (after self-check)")
     store = []
-    fake = FakeLLM(["The distance is 5.\nFinal answer: 5"])
+    fake = FakeLLM(["The distance is 5.\nFinal answer: 5",
+                    "Rechecked: sqrt(9+16) = 5.\nFinal answer: 5"])
     text, _m, res = turn(fake, "What is the distance between (0,0) and (3,4)?",
                          store)
-    check("UNVERIFIABLE after one forced check, nothing stored",
-          res["status"] == "unverifiable" and res["rounds"] == 1
-          and fake.calls == 1 and store == []
-          and "UNVERIFIABLE" in text, f"res={res}")
+    check("UNVERIFIABLE after forced self-check round, nothing stored",
+          res["status"] == "unverifiable" and res["rounds"] == 2
+          and fake.calls == 2 and store == []
+          and "UNVERIFIABLE" in text
+          and "substitute" in fake.prompts[1].lower(), f"res={res}")
+
+    print("\n[6b] creation draft challenged by forced self-check")
+    store = []
+    fake = FakeLLM([
+        "Use <t - 5, 1>.\nFinal answer: <t - 5, 1>",
+        "Component 1 is not zero at t=5. Use <t - 5, t^2 - 25>; both "
+        "vanish at t=5.\nFinal answer: <t - 5, t^2 - 25>",
+    ])
+    text, _m, res = turn(fake, "now, CREATE a new vector which zeroes at t = 5",
+                         store)
+    check("wrong construction revised under self-check, still UNVERIFIABLE",
+          res["status"] == "unverifiable" and res["rounds"] == 2
+          and "t^2 - 25" in text and store == [], f"res={res}")
 
     print("\n[7] conversational turn bypasses the cycle")
     store = []
