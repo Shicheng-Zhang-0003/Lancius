@@ -32,7 +32,7 @@ CPU_BIN="${REPO_DIR}/../../generation_2/2M2/bin/cpu"
 # Training hyperparameters
 EPOCHS=40
 BATCH=256
-LR=0.002
+LR=7.8125e-6  # mean-CE units == historical 0.002 at batch 256 (old 1/rows scaling)
 SEED=20261127
 N_SAMPLES=5000
 BLEND_ALPHA=0.5

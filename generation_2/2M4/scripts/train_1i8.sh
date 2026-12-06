@@ -33,7 +33,9 @@ H1=4096
 H2=2560
 EPOCHS=3
 BATCH=256
-LR=1e-4
+# Mean-CE LR (batch-invariant): 3.90625e-7 == historical 1e-4 at batch 256
+# under train_i6's old 1/rows target scaling.
+LR=3.90625e-7
 SAMPLES=5000
 THREADS=2
 

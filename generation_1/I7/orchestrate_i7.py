@@ -123,7 +123,8 @@ def main():
     ap = argparse.ArgumentParser(description="Orchestrate I7 family training")
     ap.add_argument("--cores", type=int, default=2)
     ap.add_argument("--epochs", type=int, default=80)
-    ap.add_argument("--lr", type=float, default=0.002)
+    ap.add_argument("--lr", type=float, default=7.8125e-6,
+                    help="Mean-CE LR (batch-invariant; == historical 0.002 at batch 256)")
     ap.add_argument("--parallel", action="store_true",
                     help="run all 8 family trainers at once")
     ap.add_argument("--skip-eval", action="store_true",
