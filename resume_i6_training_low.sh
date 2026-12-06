@@ -13,7 +13,7 @@ cd "$REPO"
 
 CORES=4
 EPOCHS=20
-LR=0.0008
+LR=3.125e-6  # mean-CE units == historical 0.0008 at batch 256 (old 1/rows scaling)
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -54,11 +54,11 @@ echo "============================================================"
 
 # OMP_NUM_THREADS limits OpenMP parallelism; nice lowers CPU scheduling priority.
 # train_i6 auto-resumes from save_dir/last.bin when --resume is passed.
+# NOTE: --init-from removed (train_i6 rejects it by design; weights come from --resume).
 export OMP_NUM_THREADS=$CORES
 
 nohup nice -n 19 build/bin/train_i6 "$CORPUS" 4096 2560 "$EPOCHS" 256 \
     --seed 20261026 --lr "$LR" \
-    --init-from "$INIT" \
     --mu-sd "$MUSD" \
     --export-lancius generation_1/I6/models/i6_alu_00.lancius \
     --verify-lancius --save-dir generation_1/I6/models \

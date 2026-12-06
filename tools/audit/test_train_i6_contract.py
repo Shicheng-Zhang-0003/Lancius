@@ -68,9 +68,10 @@ def write_split(d: str, tag: str, n: int, feat: int, rng: random.Random) -> None
 
 
 def run_train(corpus: str, save_dir: str, seed: int, epochs: int = 3,
-              extra: list[str] | None = None) -> subprocess.CompletedProcess:
+              extra: list[str] | None = None,
+              batch: int = 64) -> subprocess.CompletedProcess:
     os.makedirs(save_dir, exist_ok=True)
-    cmd = [BIN, corpus, "16", "8", str(epochs), "64",
+    cmd = [BIN, corpus, "16", "8", str(epochs), str(batch),
            "--seed", str(seed), "--save-dir", save_dir,
            "--export-lancius", os.path.join(save_dir, "model.lancius"),
            "--verify-lancius"]
@@ -142,6 +143,45 @@ def main() -> int:
               and "no best.bin saved this run" in r5.stdout,
               (r5.stdout or "")[-200:] if r5.returncode else "")
 
+        # Resume at a DIFFERENT batch size (BATCH is no longer part of
+        # checkpoint identity; weights are batch-independent).
+        r6_dir = os.path.join(td, "run6")
+        r6 = run_train(corpus, r6_dir, seed=777, batch=32,
+                       extra=["--resume", os.path.join(r1_dir, "best.bin")])
+        check("resume with different batch size works",
+              r6.returncode == 0 and "resuming with BATCH=32" in (r6.stdout + r6.stderr))
+
+        # Legacy trailer-less checkpoint (truncate the 24-byte trailer)
+        # must still load (defaults: scale=1).
+        legacy = os.path.join(td, "legacy.bin")
+        with open(os.path.join(r1_dir, "best.bin"), "rb") as fh:
+            data = fh.read()
+        with open(legacy, "wb") as fh:
+            fh.write(data[:-24])
+        r7_dir = os.path.join(td, "run7")
+        r7 = run_train(corpus, r7_dir, seed=888,
+                       extra=["--resume", legacy])
+        check("legacy trailer-less checkpoint resumes",
+              r7.returncode == 0 and "resuming from" in r7.stdout)
+
+        # --reset-step restarts counters (replaces byte-patching).
+        r8_dir = os.path.join(td, "run8")
+        r8 = run_train(corpus, r8_dir, seed=999,
+                       extra=["--resume", os.path.join(r1_dir, "best.bin"),
+                              "--reset-step"])
+        check("--reset-step announces and runs",
+              r8.returncode == 0 and "--reset-step" in r8.stdout)
+
+        # Thread-count determinism: same seed, 1 vs 4 OpenMP threads.
+        t1_dir = os.path.join(td, "thr1")
+        t4_dir = os.path.join(td, "thr4")
+        rt1 = run_train(corpus, t1_dir, seed=4242, extra=["--cores", "1"])
+        rt4 = run_train(corpus, t4_dir, seed=4242, extra=["--cores", "4"])
+        check("bitwise deterministic across thread counts",
+              rt1.returncode == 0 and rt4.returncode == 0
+              and digest(os.path.join(t1_dir, "best.bin"))
+              == digest(os.path.join(t4_dir, "best.bin")))
+
         bad = subprocess.run(
             [BIN, corpus, "16", "8", "1", "64", "--lr", "nan",
              "--save-dir", os.path.join(td, "bad1")],
@@ -154,6 +194,12 @@ def main() -> int:
             capture_output=True, text=True, timeout=60)
         check("--mom out of range rejected up front",
               bad2.returncode != 0 and "mom" in (bad2.stderr or "").lower())
+        bad3 = subprocess.run(
+            [BIN, corpus, "16", "8", "1", "64", "--label-smear", "1.5",
+             "--save-dir", os.path.join(td, "bad3")],
+            capture_output=True, text=True, timeout=60)
+        check("--label-smear out of range rejected up front",
+              bad3.returncode != 0 and "label-smear" in (bad3.stderr or "").lower())
 
     print(f"\n{CHECKS - len(FAILURES)}/{CHECKS} checks passed")
     if FAILURES:

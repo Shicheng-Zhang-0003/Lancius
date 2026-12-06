@@ -300,29 +300,18 @@ def target_to_class(target: float) -> int:
 
 
 def reset_checkpoint_step(src: str, dst: str) -> None:
-    """Copy a train_i6 checkpoint and reset its global step / best score.
+    """Copy a train_i6 checkpoint for --resume.
 
-    A base I7 checkpoint has already completed tens of thousands of steps.
-    train_i6 derives the starting epoch from the checkpoint step, so without
-    this patch a short fine-tune would skip every epoch.  The base files are
-    read-only here; the patched copy is temporary.
+    (Previously this patched step/best bytes at fixed offsets 44/52 so the
+    fine-tune would not skip epochs.  train_i6 now provides --reset-step
+    for exactly this, so the copy is verbatim -- no binary layout coupling.)
     """
-    import struct
+    import shutil
 
-    with open(src, "rb") as fh:
-        data = bytearray(fh.read())
-
-    # magic(4) + dims(5*8) = 44; then step(long), best(double), rng(u64)
-    if len(data) < 68:
-        raise RuntimeError(f"checkpoint too short: {src}")
-    step = struct.unpack_from("<q", data, 44)[0]
-    struct.pack_into("<q", data, 44, 0)
-    # Finite, very large: train_i6 rejects non-finite best scores.
-    struct.pack_into("<d", data, 52, 1e30)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    with open(dst, "wb") as fh:
-        fh.write(data)
-    print(f"[2M4/1I8] resume checkpoint patched: step {step} -> 0")
+    shutil.copyfile(src, dst)
+    print(f"[2M4/1I8] resume checkpoint copied verbatim; "
+          f"train_i6 --reset-step restarts counters")
 
 
 def write_augmented_corpus(out_dir: str, family: str,
@@ -410,7 +399,10 @@ def main():
     ap.add_argument("--h1", type=int, default=4096)
     ap.add_argument("--h2", type=int, default=2560)
     ap.add_argument("--batch", type=int, default=256)
-    ap.add_argument("--lr", type=float, default=0.002)
+    ap.add_argument("--lr", type=float, default=7.8125e-6,
+                    help="Mean-CE LR (batch-invariant). 7.8125e-6 == the "
+                         "historical 0.002 at batch 256 under the old "
+                         "1/rows target scaling.")
     ap.add_argument("--seed", type=int, default=20261127)
     ap.add_argument("--threads", type=int, default=3)
     ap.add_argument("--eval-frac", type=float, default=0.2)
@@ -522,7 +514,7 @@ def main():
             tempfile.mkdtemp(prefix="1i8_resume_"), "init.bin"
         )
         reset_checkpoint_step(args.resume_from, resume_path)
-        cmd.extend(["--resume", resume_path])
+        cmd.extend(["--resume", resume_path, "--reset-step"])
 
     print(f"[2M4/1I8] Training {args.h1} -> {args.h2} -> 5, "
           f"{args.epochs} epochs, batch {args.batch}")

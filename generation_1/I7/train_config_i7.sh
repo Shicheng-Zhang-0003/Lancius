@@ -22,7 +22,7 @@ I7_H2=2560
 I7_EPOCHS=80
 I7_BATCH=256
 I7_SEED=20261127
-I7_LR=0.002
+I7_LR=7.8125e-6  # mean-CE units == historical 0.002 at batch 256 (old 1/rows scaling)
 I7_LR_MIN=0.01
 I7_MOM=0.9
 I7_WD=1e-4

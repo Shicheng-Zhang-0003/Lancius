@@ -160,7 +160,8 @@ def main():
     parser = argparse.ArgumentParser(description="Orchestrate I6 multi-expert training + evaluation")
     parser.add_argument("--cores", type=int, default=2, help="OpenMP threads per trainer")
     parser.add_argument("--epochs", type=int, default=80, help="Epochs per trainer")
-    parser.add_argument("--lr", type=float, default=0.003, help="Learning rate")
+    parser.add_argument("--lr", type=float, default=1.171875e-5,
+                        help="Mean-CE LR (batch-invariant; == historical 0.003 at batch 256)")
     parser.add_argument("--per-algo", type=int, default=1000, help="Runs per algo in eval")
     parser.add_argument("--parallel", action="store_true",
                         help="run all four trainers at once (default: sequential)")

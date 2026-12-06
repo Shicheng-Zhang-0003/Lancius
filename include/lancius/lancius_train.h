@@ -18,6 +18,11 @@
 
 void lancius_sgd_step(double *w, const double *g, size_t n, double lr);
 
+/* SGDM convention (PyTorch-compatible): m = momentum*m + g; w -= lr*m.
+ * Note there is NO (1-momentum) EMA factor, so the effective step is
+ * amplified by ~1/(1-momentum) vs an EMA-convention optimizer at the
+ * same lr.  Callers wanting decoupled weight decay shrink w first:
+ * w *= (1-lr*wd), then call this (what train_i6 does). */
 void lancius_sgdm_step(double *w, double *m, const double *g, size_t n,
                        double lr, double momentum);
 
