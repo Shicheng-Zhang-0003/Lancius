@@ -22,6 +22,14 @@ The 16 features are a byte-exact reimplementation of
 `verify_featurizer.py` runs both over the same completions and requires exact
 IEEE-754 equality of all 16 lanes. Reusing the C semantics matters because the
 C distiller is the artifact already in the gate.
+
+PRODUCTION PATH
+---------------
+The production extractor is tools/prm/prm_extract.c (build/bin/prm_extract_c,
+~20x faster, byte-identical .X/.T/.G bins and meta JSON on both corpora).
+This Python original is retained as the reference oracle (imported by
+bench_complexity.py) and is pinned against the C tool by
+tools/audit/test_prm_extract_equiv.py.
 """
 import argparse
 import json

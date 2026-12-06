@@ -17,6 +17,8 @@ the dependency itself is Python-only. This file is the ledger.
 | Corpus evaluation | `examples/eval_batch.c` | clone-1 fast path; 8.7× vs Python loop, identical metrics |
 | Teacher verdict batching | `examples/batch_verdicts.c` | used by `graph3d_train.py` target generation |
 | Embedding op + backward | `src/ir`, `src/runtime`, `src/math` | builder/kernel/scatter-add/autodiff/serialization |
+| PRM800K corpus extraction | `tools/prm/prm_extract.c` | every-completion featurization + X/T/G bins + meta JSON; byte-identical to `prm_extract.py` on both corpora (53,760 rows), ~20× faster; Python kept as reference oracle |
+| Synthetic corpus generation | `tools/make_synthetic_corpus.c` | CPython-compatible MT19937 + gauss(), byte-identical corpus tree; Python kept as reference oracle |
 
 ## Hard-requirement Python (stays)
 
@@ -28,6 +30,8 @@ the dependency itself is Python-only. This file is the ledger.
 | Audit oracles (`tools/audit/*oracle*.py`) | *reference* implementations in NumPy/PyTorch by design — replacing them with C would defeat their purpose |
 | Test harnesses (`stress_*.py`, `test_*.py`) | subprocess/file/assertion orchestration around C binaries |
 | Dataset acquisition (`tools/data/*`, `fire_data_acquire.py`, `data_text/ruletaker*`) | external dataset APIs / NLP tooling |
+| `tools/` report harnesses (`bench_complexity.py`, `bench_gen1.py`, `run_tests.py`, `report_steps.py`, `sweep_configs.py`) | experiment/report drivers over the Python algo library, subprocess orchestration around C trainers; they move only with the algo-library port (item 1 below) |
+| `tools/data/vectors_to_lancius.py`, `tools/data/text_tokenizer.py` | 48-line validation stub (writes no graph by design) and a stdlib encoder used only by `audit_text_pipeline.py`; neither is a pipeline step |
 
 ## Remaining replaceable Python (ranked)
 
