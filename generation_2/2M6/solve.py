@@ -565,10 +565,16 @@ def _verify(alus: AluEnsemble, creates: Optional[CreateBridge],
     return result, vec
 
 
+def _is_missing(vec: np.ndarray) -> bool:
+    """True when coord 55 marks the row unverifiable (fail-closed).
+    Unverifiable is not invalid: no guided-revision hint should fire."""
+    return float(vec[55] * SD[55] + MU[55]) > 0.5
+
+
 def _guided_hint(graph: Optional[Graph3dBridge], alus: AluEnsemble,
                  family: str, vec: np.ndarray) -> str:
     """Graph-guided revision hint (pattern-level; no answer leak)."""
-    if graph is None or not graph.enabled:
+    if graph is None or not graph.enabled or _is_missing(vec):
         return ""
     try:
         gv, _created, lab, best_v = graph.guided_revision(alus, family, vec)
@@ -679,12 +685,14 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
         tags = list(VERIFY_RE.finditer(response))
         if not tags:
             break
+        all_valid = True
 
         for match in tags:
             family = match.group(1).strip().lower()
             candidate = match.group(2).strip()
 
             if family not in FAMILY_ID:
+                all_valid = False
                 verdict_text = f"unknown family '{family}'"
                 print(f"    ALU: unknown family '{family}'")
                 response = response.replace(
@@ -699,10 +707,13 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
                                   candidate, family)
             thr = sound_threshold(family)
             if result.verdict is None:
+                all_valid = False
                 verdict_text = "verification failed"
             else:
                 v_str = f"{result.verdict:+.3f}"
                 status = "valid" if result.verdict >= thr else "invalid/uncertain"
+                if result.verdict < thr:
+                    all_valid = False
                 verdict_text = f"{status} ({v_str})"
                 if result.create_mse is not None:
                     verdict_text += (f" create_mse={result.create_mse:.4f} "
@@ -716,12 +727,24 @@ def process_cu_turn(llm: OllamaClient, alus: AluEnsemble,
                 match.group(0), f"[ALU result: {verdict_text}]", 1)
 
         messages[-1] = {"role": "assistant", "content": response}
-        followup = (
-            "\n\n[ALU results inserted above.] Based on these verdicts, "
-            "either confirm your final answer or revise it. If a verdict was "
-            "invalid or uncertain, provide a corrected answer and re-verify "
-            "if needed. Continue your response naturally."
-        )
+        if all_valid:
+            # Raw-creation stress finding: a blanket "confirm or revise"
+            # prompt talked the CU out of a verified-correct answer
+            # (det [[4,1],[2,5]]: 18 -> 1 after a +1.000 verdict).
+            followup = (
+                "\n\n[ALU results inserted above.] Every answer above was "
+                "verified VALID. Confirm your final answer exactly as "
+                "stated — do not change the answer or the derivation, and "
+                "do not introduce new candidate answers. End with "
+                "'Final answer: ...' restating the verified answer."
+            )
+        else:
+            followup = (
+                "\n\n[ALU results inserted above.] Based on these verdicts, "
+                "either confirm your final answer or revise it. If a verdict was "
+                "invalid or uncertain, provide a corrected answer and re-verify "
+                "if needed. Continue your response naturally."
+            )
         messages.append({"role": "user", "content": followup})
         response = llm.generate(messages, max_tokens=512)
         messages.append({"role": "assistant", "content": response})

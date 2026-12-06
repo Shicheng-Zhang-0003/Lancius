@@ -37,7 +37,8 @@ generation_2/2M6/
 │   └── graph3d.c/.h/.so             # 2M4 translation (+2M5 multigrid traversal)
 ├── scripts/
 │   ├── prepare_2m6.sh       # build plugins, link 2M5 models, copy conformal.json
-│   └── stress_2m6.py        # dual + graph + CU-flow tests (19 checks)
+│   ├── stress_2m6.py        # dual + graph + CU-flow tests (19 checks)
+│   └── stress_creation_2m6.py  # raw creation on unseen problems, live CU (measurement)
 ├── conformal.json           # copied from 2M5 (sound thresholds)
 ├── models/                  # symlinks to 2M5 dual models (gitignored)
 └── README.md
@@ -50,7 +51,37 @@ generation_2/2M6/
 python3 generation_2/2M6/solve.py --chat
 python3 generation_2/2M6/solve.py --problem "What is the gcd of 48 and 18?" --generate
 python3 generation_2/2M6/scripts/stress_2m6.py    # 19/19 PASS
+python3 generation_2/2M6/scripts/stress_creation_2m6.py   # raw creation, ~20 min live
 ```
+
+## Raw creation stress (2026-12-06)
+
+`stress_creation_2m6.py` feeds fresh-parameter problems (not in
+KNOWN_PROBLEMS) to the live CU and scores the created final answers
+against independently computed ground truth, in both modes:
+
+- **Soundness: 0 false accepts / 36 runs; 0 false rejects on verifiable
+  rows.** The judge saturated +1.000 on correct finals and −0.500 on
+  wrong finals it was shown.
+- **Tag mode:** first-shot 13/14 (92.9%); final 12/14 before the
+  confirm-only fix below — both failures reproduced twice
+  (det [[4,1],[2,5]]: CU revised a verified 18 into 1;
+  integral of 3x 2→5: CU arithmetic failed twice, 2 then −1/2).
+- **Generate mode:** final 13/14 (92.9%); only gcd(126,84) missed
+  (CU revised to 63 after a −0.500 best verdict; judge correctly
+  rejected it). Across modes, every primary problem was solved by at
+  least one mode at least once.
+- **Secondary (out-of-domain) probes:** judge fail-closed (missing)
+  on all 8 — no false accepts. CU first-shot 7/8 correct, but with no
+  verifiable verdict the creation is unjudgeable (series/arithmetic
+  parser gaps; probability/combinatorics/geometry/logic have no base
+  algorithm). Guided hints no longer fire on unverifiable rows.
+
+Fixes landed from this stress: confirm-only follow-up after an
+all-valid verdict round; hint gating on missing rows; and two
+`feature_full.c` parity bugs (linear "Solve for x:" prefix parsing;
+claimed-final marker semantics on CU prose), now bit-exact over
+125 equivalence cases.
 
 Chat commands: `/help`, `/quit`, `/threshold`, `/verify <fam> <ans>`,
 `/create <fam> <ans>`. The CU may also emit `[VERIFY <family> <answer>]`
@@ -67,4 +98,10 @@ reporting and, when available, graph3d guided-revision hints.
 - Graph traversal sampling goes through the CPU subprocess per sample
   (~1–2 s each); it is a deliberate, bounded search (early exit at +1),
   not a hot path.
+- Revision is CU prose, not a contract: after an invalid verdict the
+  CU can still land wrong (integral-of-3x case), and on unverifiable
+  rows it may garble a first-shot-correct answer (probability probe).
+  The judge never false-accepts either way; final-answer quality is
+  bounded by the CU's arithmetic, with verification as a filter
+  and (in generate mode) a candidate selector.
 - Judgement clones remain aliases (2M4 convention); see 2M5 README.
