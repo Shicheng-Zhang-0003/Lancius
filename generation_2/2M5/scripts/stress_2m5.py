@@ -192,6 +192,17 @@ def main() -> int:
             r["fde_triggered"] and r["accepted"] and r["final"].strip() == "6",
             f"final={r['final']!r} revisions={llm.revisions}")
 
+    # Cycle detection: revision returns the same wrong candidate ->
+    # loop must break via (candidate,family) revisit, not max_iters.
+    llm = FakeLLM("12", 0.95, revision="12")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        r = solve_one_afde(llm, alus, "What is the gcd of 48 and 18?",
+                           DEFAULT_THETA, 3, memory=None, creates=None)
+    res.add("gate/cycle detection stops loop",
+            r["fde_triggered"] and not r["accepted"] and llm.revisions == 1,
+            f"revisions={llm.revisions} (max_iters=3)")
+
     print("\n" + "=" * 72)
     failed = [n for n, ok, _ in res.items if not ok]
     if failed:
