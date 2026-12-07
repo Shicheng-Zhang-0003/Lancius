@@ -492,6 +492,36 @@ class Graph3dBridge:
             print(f"[2M6] graph3d unavailable ({exc})", file=sys.stderr)
             self.enabled = False
 
+
+    def set_inprocess_verifier(self, alus) -> bool:
+        """Register the in-process judge ensemble as the plugin's
+        VERIFYALL backend, replacing per-sample CPU subprocess calls
+        (~1-2 s/sample) with ~60 ms judge calls. Returns False when
+        the plugin predates the callback API (subprocess fallback)."""
+        if not self.enabled or self.lib is None:
+            return False
+        fn = getattr(self.lib, "graph3d_set_verify_callback", None)
+        if fn is None:
+            return False
+        CB = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.POINTER(ctypes.c_double),
+                              ctypes.c_size_t, ctypes.c_char_p, ctypes.c_void_p)
+
+        def _cb(feat_ptr, dim, fam_bytes, _ctx):
+            try:
+                arr = np.ctypeslib.as_array(feat_ptr, shape=(dim,)).copy()
+                fam = fam_bytes.decode() if fam_bytes else "algebra"
+                r = alus.verify(fam, arr)
+                return float(r.verdict) if r.verdict is not None else 0.0
+            except Exception:  # noqa: BLE001 - callback must not raise into C
+                return 0.0
+
+        self._verify_cb = CB(_cb)  # keep alive for the plugin's lifetime
+        fn.argtypes = [CB, ctypes.c_void_p]
+        fn.restype = None
+        fn(self._verify_cb, None)
+        self.inprocess = True
+        return True
+
     def _ptr(self, vec: np.ndarray):
         arr = np.ascontiguousarray(vec, dtype=np.float64)
         return (ctypes.c_double * len(arr))(*arr.tolist())
@@ -1124,6 +1154,9 @@ def main() -> int:
                               cpu_bin=args.cpu_bin,
                               models_dir=args.models_dir)
 
+    if graph is not None and graph.enabled and not args.no_graph3d:
+        if graph.set_inprocess_verifier(alus):
+            print("[graph3d] in-process VERIFYALL callback registered")
     try:
         if args.chat or not args.problem:
             return chat_mode(llm, alus, creates, graph, args.threshold,

@@ -175,12 +175,26 @@ def sound_threshold(family: Optional[str] = None) -> float:
     return SOUND
 
 
-def evidence_llr(verdicts: list[float], shared: bool) -> float:
-    """Log-likelihood-ratio evidence from clone fluid verdicts.
+def evidence_llr(verdicts: list[float], shared: bool,
+                 probs: Optional[list] = None) -> float:
+    """Log-likelihood-ratio evidence from clone verdicts.
 
     Aliased clones are ONE independent observation (n_eff=1); distinct
     clones are combined as mean-logit * sqrt(n_eff) (conservative).
+
+    When per-clone class probabilities are available (bridge
+    lancius_verify_ensemble_probs), evidence is the exact-class
+    (label 4) log-odds — the multinomial posterior's accept coordinate
+    — with unit weight (no calibration constant). The scalar-verdict
+    path keeps the legacy LLR_WEIGHT calibration for compatibility.
     """
+    if probs:
+        eff = probs[:1] if shared else probs
+        logits = []
+        for pr in eff:
+            p4 = min(max(float(pr[4]), 1e-4), 1.0 - 1e-4)
+            logits.append(float(np.log(p4 / (1.0 - p4))))
+        return float(np.mean(logits)) * float(np.sqrt(len(logits)))
     if not verdicts:
         return 0.0
     vs = verdicts[:1] if shared else list(verdicts)
@@ -342,6 +356,7 @@ class AluResult:
     family: str
     verdict: Optional[float]
     verdicts: list[float] = field(default_factory=list)
+    probs: list = field(default_factory=list)  # per-clone [5] class probs (when bridge supports)
     confidence: float = 0.0
     ms: float = 0.0
     mode: str = "inprocess"
@@ -417,6 +432,13 @@ class AluEnsemble:
             ctypes.POINTER(ctypes.c_float),
         ]
         lib.lancius_verify_ensemble.restype = ctypes.c_int
+        if hasattr(lib, "lancius_verify_ensemble_probs"):
+            lib.lancius_verify_ensemble_probs.argtypes = [
+                ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            lib.lancius_verify_ensemble_probs.restype = ctypes.c_int
         lib.lancius_verify_cleanup.argtypes = []
         lib.lancius_verify_cleanup.restype = None
 
@@ -468,10 +490,21 @@ class AluEnsemble:
             median = ctypes.c_double(0.0)
             verdicts = (ctypes.c_double * 8)()
             conf = ctypes.c_float(0.0)
-            rc = self.lib.lancius_verify_ensemble(
-                fam_idx, ptr, len(vec), ctypes.byref(median),
-                verdicts, ctypes.byref(conf),
-            )
+            probs_list = []
+            if hasattr(self.lib, "lancius_verify_ensemble_probs"):
+                probs_buf = (ctypes.c_double * 40)()
+                rc = self.lib.lancius_verify_ensemble_probs(
+                    fam_idx, ptr, len(vec), probs_buf,
+                    verdicts, ctypes.byref(median),
+                )
+                if rc == 0:
+                    probs_list = [[float(probs_buf[c * 5 + k]) for k in range(5)]
+                                  for c in range(8)]
+            else:
+                rc = self.lib.lancius_verify_ensemble(
+                    fam_idx, ptr, len(vec), ctypes.byref(median),
+                    verdicts, ctypes.byref(conf),
+                )
             ms = (time.time() - t0) * 1000.0
             if rc != 0:
                 return AluResult(family, None, ms=ms, mode=self.mode)
@@ -483,6 +516,7 @@ class AluEnsemble:
                 family=family,
                 verdict=blended,
                 verdicts=vs,
+                probs=probs_list,
                 confidence=float(conf.value),
                 ms=ms,
                 mode=self.mode,
@@ -639,6 +673,11 @@ def _spectral_x(family_idx: int, vec_norm: np.ndarray) -> Optional[int]:
     over the stored [lo,hi] range into [0,63].  None when unavailable
     (caller keeps the C predicate-bit x).
     """
+    # Measured (2M5 README): spectral purity is BELOW predicate bits;
+    # the spectral x is therefore opt-in only (LANCIUS_SPECTRAL=1) and
+    # the C predicate-bit x is used otherwise.
+    if not os.environ.get("LANCIUS_SPECTRAL"):
+        return None
     if family_idx < 0 or family_idx >= len(FAMILIES):
         return None
     fam = FAMILIES[family_idx]
@@ -1050,8 +1089,7 @@ def _run_fde(llm: LLM, alus: AluEnsemble, problem: str,
             # HARQ: soft-combine this iteration's evidence (discounted
             # for cross-iteration correlation).
             if best_result is not None and best_result.verdicts:
-                ledger["llr"] = ledger.get("llr", 0.0) + 0.5 * evidence_llr(
-                    best_result.verdicts, bool(shared))
+                ledger["llr"] = ledger.get("llr", 0.0) + 0.5 * evidence_llr(best_result.verdicts, bool(shared), probs=getattr(best_result, "probs", None) or None)
             if v >= sound_threshold(fam) and ledger.get("llr", 0.0) >= SPRT_A:
                 return v, candidate, fam
             if v >= sound_threshold(fam) and fam == (family_hint or fam):
@@ -1176,7 +1214,8 @@ def solve_one_afde(llm: LLM, alus: AluEnsemble, problem: str,
     # whose iterations soft-combine evidence (HARQ ledger).
     sound_thr = sound_threshold(gate_family)
     conf_ok = confidence is not None and confidence >= theta
-    llr = evidence_llr(gate_result.verdicts, bool(getattr(alus, "shared_clones", False))) \
+    llr = evidence_llr(gate_result.verdicts, bool(getattr(alus, "shared_clones", False)),
+                       probs=getattr(gate_result, "probs", None) or None) \
         if gate_result.verdicts else 0.0
     ledger = {"llr": llr}
     sprt_accept = llr >= SPRT_A

@@ -88,26 +88,30 @@ static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Logits -> fluid verdict                                             */
 /* ------------------------------------------------------------------ */
 
-static double verdict_from_logits(const double logits[NCLASS]) {
+static void probs_from_logits(const double logits[NCLASS], double probs[NCLASS]) {
     double max_logit = logits[0];
-    for (int i = 1; i < NCLASS; i++) {
+    for (int i = 1; i < NCLASS; i++)
         if (logits[i] > max_logit) max_logit = logits[i];
-    }
-
     double exp_sum = 0.0;
-    double probs[NCLASS];
     for (int i = 0; i < NCLASS; i++) {
         probs[i] = exp(logits[i] - max_logit);
         exp_sum += probs[i];
     }
+    for (int i = 0; i < NCLASS; i++) probs[i] /= exp_sum;
+}
 
+static double verdict_from_probs(const double probs[NCLASS]) {
     double verdict = 0.0;
-    for (int i = 0; i < NCLASS; i++) {
-        verdict += (probs[i] / exp_sum) * LEVELS[i];
-    }
+    for (int i = 0; i < NCLASS; i++) verdict += probs[i] * LEVELS[i];
     if (verdict > 1.0 - 1e-6) verdict = 1.0 - 1e-6;
     if (verdict < -1.0 + 1e-6) verdict = -1.0 + 1e-6;
     return verdict;
+}
+
+static double verdict_from_logits(const double logits[NCLASS]) {
+    double probs[NCLASS];
+    probs_from_logits(logits, probs);
+    return verdict_from_probs(probs);
 }
 
 static lancius_node *find_output_node(lancius_graph *g) {
@@ -361,7 +365,8 @@ int lancius_verify_init_shared(const char *models_dir) {
 /* ------------------------------------------------------------------ */
 
 static int execute_locked(alu_model_t *m, const double *feature_vec,
-                          int feature_dim, double *verdict_out) {
+                          int feature_dim, double *verdict_out,
+                          double *probs_out) {
     if (!m->loaded) return -1;
 
     size_t n = (size_t)feature_dim;
@@ -397,7 +402,12 @@ static int execute_locked(alu_model_t *m, const double *feature_vec,
     }
     if (!have_logits) return -1;
 
-    *verdict_out = verdict_from_logits(logits);
+    {
+        double probs[NCLASS];
+        probs_from_logits(logits, probs);
+        *verdict_out = verdict_from_probs(probs);
+        if (probs_out) memcpy(probs_out, probs, sizeof(probs));
+    }
     return 0;
 }
 
@@ -411,7 +421,7 @@ int lancius_verify_one(int family, int clone,
     pthread_mutex_lock(&g_mutex);
     double v = 0.0;
     int rc = execute_locked(&g_models[family][clone - 1],
-                            feature_vec, feature_dim, &v);
+                            feature_vec, feature_dim, &v, NULL);
     pthread_mutex_unlock(&g_mutex);
 
     if (rc != 0) return -1;
@@ -435,7 +445,7 @@ int lancius_verify_ensemble(int family, const double *feature_vec,
     for (int c = 0; c < VERIFY_CLONES; c++) {
         double v = 0.0;
         if (execute_locked(&g_models[family][c],
-                           feature_vec, feature_dim, &v) == 0) {
+                           feature_vec, feature_dim, &v, NULL) == 0) {
             verdicts[c] = v;
             ok++;
         } else {
@@ -468,6 +478,56 @@ int lancius_verify_ensemble(int family, const double *feature_vec,
         for (int c = 0; c < VERIFY_CLONES; c++) mean_abs += fabs(verdicts[c]);
         *confidence_out = (float)(mean_abs / VERIFY_CLONES);
     }
+    return 0;
+}
+
+int lancius_verify_one_probs(int family, int clone,
+                               const double *feature_vec, int feature_dim,
+                               double *probs_out /*[NCLASS]*/,
+                               double *verdict_out) {
+    if (family < 0 || family >= VERIFY_FAMILIES) return -1;
+    if (clone < 1 || clone > VERIFY_CLONES) return -1;
+    if (!feature_vec || !probs_out) return -1;
+    pthread_mutex_lock(&g_mutex);
+    double v = 0.0;
+    int rc = execute_locked(&g_models[family][clone - 1],
+                            feature_vec, feature_dim, &v, probs_out);
+    pthread_mutex_unlock(&g_mutex);
+    if (rc != 0) return -1;
+    if (verdict_out) *verdict_out = v;
+    return 0;
+}
+
+/* Ensemble variant that also returns per-clone class probabilities
+ * ([8][NCLASS] row-major when probs_out != NULL). The median rule is
+ * identical to lancius_verify_ensemble. */
+int lancius_verify_ensemble_probs(int family, const double *feature_vec,
+                                  int feature_dim, double *probs_out,
+                                  double *verdicts_out, double *median_out) {
+    if (family < 0 || family >= VERIFY_FAMILIES) return -1;
+    if (!feature_vec || !median_out) return -1;
+    double verdicts[VERIFY_CLONES];
+    int ok = 0;
+    pthread_mutex_lock(&g_mutex);
+    for (int c = 0; c < VERIFY_CLONES; c++) {
+        double v = 0.0;
+        double* po = probs_out ? probs_out + c * NCLASS : NULL;
+        if (execute_locked(&g_models[family][c], feature_vec, feature_dim, &v, po) == 0) {
+            verdicts[c] = v; ok++;
+        } else {
+            verdicts[c] = 0.0;
+            if (po) memset(po, 0, NCLASS * sizeof(double));
+        }
+        if (verdicts_out) verdicts_out[c] = verdicts[c];
+    }
+    pthread_mutex_unlock(&g_mutex);
+    if (ok == 0) return -1;
+    double sorted[VERIFY_CLONES];
+    memcpy(sorted, verdicts, sizeof(sorted));
+    for (int i = 0; i < VERIFY_CLONES - 1; i++)
+        for (int j = i + 1; j < VERIFY_CLONES; j++)
+            if (sorted[i] > sorted[j]) { double tmp = sorted[i]; sorted[i] = sorted[j]; sorted[j] = tmp; }
+    *median_out = 0.5 * (sorted[VERIFY_CLONES / 2 - 1] + sorted[VERIFY_CLONES / 2]);
     return 0;
 }
 

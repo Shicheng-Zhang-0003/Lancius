@@ -129,6 +129,9 @@ $(BIN)/prm_extract_c: tools/prm/prm_extract.c | $(BIN)
 $(BIN)/make_synthetic_corpus_c: tools/make_synthetic_corpus.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
+$(BIN)/compact_corpus: tools/prm/compact_corpus.c | $(BIN)
+	$(CC) $(CFLAGS) -Wno-format-truncation -o $@ $< $(LDFLAGS)
+
 # test_diamond_memory is its own sanitizer build: ASan by construction, not
 # reached through the combined gate flags.
 $(BIN)/test_diamond_memory: examples/test_diamond_memory.c $(LIB) | $(BIN)
@@ -162,7 +165,7 @@ BINS = $(addprefix $(BIN)/,lancius train_mnist train_cifar10 fuzz_lancius \
         audit_fault_injection audit_despot_probe train_verifier_head \
         distill_prm800k audit_train_lib audit_train_framework train_seq_copy trainlib_dump audit_sandbox \
         train_micromodel eval_verifier audit_sum_axis_nd audit_train_bwd \
-        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c)
+        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c compact_corpus)
 
 all: $(LIB) $(BINS)
 	@echo "build ready."
