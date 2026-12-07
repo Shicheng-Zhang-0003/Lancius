@@ -111,6 +111,11 @@ def main() -> int:
         ("create a new vector which zeroes at t = 5", "5", "algebra"),
         ("vector <t^2 - 4, t^2 - 3t + 2, t - 2> zero at which t?",
          "2", "algebra"),
+        # grammar-first claimed parsing (labelled / percent / unit forms
+        # consume the whole segment; trailing prose falls back)
+        ("Solve for x: 4x - 7 = 13", "Final answer: 50%", "algebra"),
+        ("Solve for x: 4x - 7 = 13", "x = 5 m", "algebra"),
+        ("Solve for x: 4x - 7 = 13", "Final answer: 5 approximately", "algebra"),
         ("What is the prime factorization of 97?", "97", "number_theory"),
         ("gcd of 48 and 18", "48 mod 18 = 12; 18 mod 12 = 6. Final answer: 6",
          "number_theory"),

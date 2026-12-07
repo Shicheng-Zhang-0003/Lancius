@@ -61,45 +61,12 @@ static int accum_grad(lancius_graph* g, lancius_node** grad_map, uint32_t fwd_in
                 return 0;
             }
         }
-    } else if (new_grad->ndim == 2 && full_input->ndim == 2) {
-        if (new_grad->shape[0] == 1 && new_grad->shape[1] == 1 && (full_input->shape[0] > 1 || full_input->shape[1] > 1)) {
-            new_grad = lancius_broadcast(g, new_grad, full_input->shape[0], full_input->shape[1]);
-            if (!new_grad) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return 0; }
-        }
-        else if ((new_grad->shape[0] > 1 || new_grad->shape[1] > 1) && full_input->shape[0] == 1 && full_input->shape[1] == 1) {
-            new_grad = lancius_sum(g, new_grad);
-            if (!new_grad) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return 0; }
-        }
-        else if (new_grad->shape[0] > 1 && new_grad->shape[1] == full_input->shape[1] && full_input->shape[0] == 1) {
-            new_grad = lancius_sum_axis0(g, new_grad);
-            if (!new_grad) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return 0; }
-        }
-        else if (new_grad->shape[1] > 1 && new_grad->shape[0] == full_input->shape[0] && full_input->shape[1] == 1) {
-            new_grad = lancius_sum_axis1(g, new_grad);
-            if (!new_grad) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return 0; }
-        }
-        else {
-            /* Despot truth: 2D shapes differ but match no reduction rule.
-             * Verify broadcast compat; if incompatible or unreducible, fail loud
-             * instead of inserting a wrong-shaped gradient. */
-            bool compat = true;
-            {
-                uint8_t nd = 2;
-                for (uint8_t i = 0; i < nd; i++) {
-                    size_t da = full_input->shape[i], db = new_grad->shape[i];
-                    /* grad_out is output-shaped (>= input under broadcast), so
-                     * input dim must be 1 or equal grad dim. */
-                    if (!(da == 1 || da == db)) { compat = false; break; }
-                }
-            }
-            if (!compat || new_grad->shape[0] != full_input->shape[0] || new_grad->shape[1] != full_input->shape[1]) {
-                lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH);
-                return 0;
-            }
-        }
     } else {
-        /* Despot truth: N-dim (non-2D) gradient path. Exact match handled above;
-         * scalar-input reduction handled above. Remaining cases: */
+        /* Unified gradient path (all ranks): exact match and scalar-input
+         * reduction handled above; remaining broadcast-compatible cases
+         * reduce per-axis via SUM_AXIS_ND (the former 2-D special cases
+         * were subsumed by this generic path and have been removed). */
+
         if (has_grad_elems && grad_elems == 1) {
             /* Scalar grad_out (SUM output [1,1]) broadcast to N-dim input.
              * Exact math: d_input[i] = grad_out[0] for all i. */
@@ -212,6 +179,10 @@ lancius_training_graph* lancius_ir_autodiff(lancius_graph* fwd_g, lancius_node* 
     for(uint32_t i=0; i<fwd_g->node_count; i++) {
         lancius_node* old = fwd_g->nodes[i];
         if (!old) continue;
+        if (lancius_op_is_backward(old->op)) {
+            lancius_set_error(LANCIUS_ERROR_INVALID_MODEL);
+            autodiff_abort(tg, fwd_to_full, NULL);return NULL;
+        }
         lancius_node* n = NULL;
         const lancius_node* in0 = (old->input_count > 0 && old->inputs && old->inputs[0]) ? fwd_to_full[old->inputs[0]->id] : NULL;
         const lancius_node* in1 = (old->input_count > 1 && old->inputs && old->inputs[1]) ? fwd_to_full[old->inputs[1]->id] : NULL;
@@ -325,37 +296,6 @@ break;
             case LANCIUS_OP_NOP: n = NULL; break; /* NOP: no forward clone, no backward */
             /* Despot truth: _BWD nodes must never appear in the forward graph.
              * Fail loud instead of silently cloning them. */
-            case LANCIUS_OP_RELU_BWD:
-            case LANCIUS_OP_SOFTMAX_BWD:
-            case LANCIUS_OP_CROSS_ENTROPY_BWD:
-            case LANCIUS_OP_TANH_BWD:
-            case LANCIUS_OP_MSE_BWD:
-            case LANCIUS_OP_CONV2D_BWD:
-            case LANCIUS_OP_CONV2D_BWD_W:
-            case LANCIUS_OP_MAXPOOL2D_BWD:
-            case LANCIUS_OP_LAYERNORM_BWD:
-            case LANCIUS_OP_LAYERNORM_BWD_GAMMA:
-            case LANCIUS_OP_LAYERNORM_BWD_BETA:
-            case LANCIUS_OP_RMSNORM_BWD:
-            case LANCIUS_OP_RMSNORM_BWD_GAMMA:
-            case LANCIUS_OP_GELU_BWD:
-            case LANCIUS_OP_EXP_BWD:
-            case LANCIUS_OP_LOG_BWD:
-            case LANCIUS_OP_SIGMOID_BWD:
-            case LANCIUS_OP_SLICE_BWD:
-            case LANCIUS_OP_DROPOUT_BWD:
-            case LANCIUS_OP_SWIGLU_BWD_GATE:
-            case LANCIUS_OP_SWIGLU_BWD_UP:
-            case LANCIUS_OP_ROPE_BWD:
-            case LANCIUS_OP_ATTENTION_BWD_Q:
-            case LANCIUS_OP_ATTENTION_BWD_K:
-            case LANCIUS_OP_ATTENTION_BWD_V:
-            case LANCIUS_OP_GQA_BWD_Q:
-            case LANCIUS_OP_GQA_BWD_K:
-            case LANCIUS_OP_GQA_BWD_V:
-            case LANCIUS_OP_EMBEDDING_BWD:
-                lancius_set_error(LANCIUS_ERROR_INVALID_MODEL);
-                autodiff_abort(tg, fwd_to_full, NULL);return NULL;
             case LANCIUS_OP_CONV2D_RELU_FUSED:
                 // V10S FIX: Manually allocate to preserve the FUSED opcode!
                 // Despot truth: rt attach checked (was NULL), output NOT aliased
@@ -514,13 +454,7 @@ break;
              * the dedicated _BWD VJPs below. */
             lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
             autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-        } else if (fwd_n->op == LANCIUS_OP_GELU_BWD ||
-                   fwd_n->op == LANCIUS_OP_LAYERNORM_BWD ||
-                   fwd_n->op == LANCIUS_OP_LAYERNORM_BWD_GAMMA ||
-                   fwd_n->op == LANCIUS_OP_LAYERNORM_BWD_BETA ||
-                   fwd_n->op == LANCIUS_OP_RMSNORM_BWD ||
-                   fwd_n->op == LANCIUS_OP_RMSNORM_BWD_GAMMA ||
-                   fwd_n->op == LANCIUS_OP_EMBEDDING_BWD) {
+        } else if (lancius_op_is_backward(fwd_n->op)) {
             /* R3-2 _BWD nodes only exist in training graphs, never in the
              * forward graph being differentiated. Reaching here means the
              * caller passed a training graph as forward: fail loud. */

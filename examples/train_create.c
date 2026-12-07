@@ -185,6 +185,7 @@ typedef struct {
     double *mW1,*mb1,*mW2,*mb2,*mW3,*mb3;
     double *gW1,*gb1,*gW2,*gb2,*gW3,*gb3;
     double *Xb,*Tb;
+    double *W1T,*W2T,*W3T; int T_valid;      /* cached transposes (fwd_norm) */
 } model;
 
 static size_t nparams(void){
@@ -192,6 +193,7 @@ static size_t nparams(void){
 }
 
 static void minit(model* m){
+    m->W1T=m->W2T=m->W3T=NULL; m->T_valid=0;  /* transpose cache */
     m->W1=xcalloc(IN*H1,8,"W1");   m->b1=xcalloc(H1,8,"b1");
     m->W2=xcalloc(H1*H2,8,"W2");   m->b2=xcalloc(H2,8,"b2");
     m->W3=xcalloc(H2*OUT,8,"W3");  m->b3=xcalloc(OUT,8,"b3");
@@ -295,6 +297,7 @@ static double step_model(model* m){
 }
 
 static void apply_step(model* m, double lr){
+    m->T_valid = 0; /* weights are about to change */
 #define UPD(W,M,G,N,WDV) do{ \
     if (WDV) { double s_ = 1.0 - lr*(WDV); \
       for(size_t i=0;i<(size_t)(N);i++) (W)[i]*=s_; } \
@@ -316,13 +319,21 @@ static void apply_step(model* m, double lr){
 }
 
 /* ---- forward (normalized space) + creation evaluation ---- */
+static void ensure_transposed(model* m){
+    if (m->T_valid) return;
+    free(m->W1T); free(m->W2T); free(m->W3T);
+    m->W1T = lancius_transpose_T(m->W1, IN, H1);
+    m->W2T = lancius_transpose_T(m->W2, H1, H2);
+    m->W3T = lancius_transpose_T(m->W3, H2, OUT);
+    m->T_valid = (m->W1T && m->W2T && m->W3T) ? 1 : 0;
+    if (!m->T_valid) { free(m->W1T); free(m->W2T); free(m->W3T); m->W1T=m->W2T=m->W3T=NULL; }
+}
+
 static void fwd_norm(const model* m, const double* X, size_t n, double* Y){
     double *W1T=NULL,*W2T=NULL,*W3T=NULL;
     if (n >= 4) {
-        W1T = lancius_transpose_T(m->W1, IN, H1);
-        W2T = lancius_transpose_T(m->W2, H1, H2);
-        W3T = lancius_transpose_T(m->W3, H2, OUT);
-        if (!W1T||!W2T||!W3T) { free(W1T); free(W2T); free(W3T); W1T=W2T=W3T=NULL; }
+        ensure_transposed((model*)m);
+        W1T = m->W1T; W2T = m->W2T; W3T = m->W3T;
     }
     #pragma omp parallel
     {
@@ -358,7 +369,6 @@ static void fwd_norm(const model* m, const double* X, size_t n, double* Y){
         }
         free(hid1); free(hid2);
     }
-    free(W1T); free(W2T); free(W3T);
 }
 
 typedef struct { double mse, mae, within_tol; size_t n, elems; } cmet;

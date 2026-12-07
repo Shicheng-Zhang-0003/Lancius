@@ -1338,3 +1338,30 @@ lancius_node* lancius_attention_sdpa(lancius_graph* g, const lancius_node* q, co
     if (!probs) return NULL;
     return lancius_matmul_batched(g, probs, v);
 }
+
+int lancius_op_is_backward(lancius_opcode op) {
+    switch (op) {
+        case LANCIUS_OP_RELU_BWD: case LANCIUS_OP_SOFTMAX_BWD:
+        case LANCIUS_OP_CROSS_ENTROPY_BWD: case LANCIUS_OP_TANH_BWD:
+        case LANCIUS_OP_MSE_BWD: case LANCIUS_OP_CONV2D_BWD:
+        case LANCIUS_OP_CONV2D_BWD_W: case LANCIUS_OP_MAXPOOL2D_BWD:
+        case LANCIUS_OP_LAYERNORM_BWD: case LANCIUS_OP_LAYERNORM_BWD_GAMMA:
+        case LANCIUS_OP_LAYERNORM_BWD_BETA: case LANCIUS_OP_RMSNORM_BWD:
+        case LANCIUS_OP_RMSNORM_BWD_GAMMA: case LANCIUS_OP_GELU_BWD:
+        case LANCIUS_OP_EMBEDDING_BWD: case LANCIUS_OP_EXP_BWD:
+        case LANCIUS_OP_LOG_BWD: case LANCIUS_OP_SIGMOID_BWD:
+        case LANCIUS_OP_SLICE_BWD: case LANCIUS_OP_DROPOUT_BWD:
+        case LANCIUS_OP_SWIGLU_BWD_GATE: case LANCIUS_OP_SWIGLU_BWD_UP:
+        case LANCIUS_OP_ROPE_BWD: case LANCIUS_OP_ATTENTION_BWD_Q:
+        case LANCIUS_OP_ATTENTION_BWD_K: case LANCIUS_OP_ATTENTION_BWD_V:
+        case LANCIUS_OP_GQA_BWD_Q: case LANCIUS_OP_GQA_BWD_K:
+        case LANCIUS_OP_GQA_BWD_V:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+int lancius_op_is_persistable(lancius_opcode op) {
+    return op >= 0 && op <= LANCIUS_OP_DROPOUT && !lancius_op_is_backward(op);
+}

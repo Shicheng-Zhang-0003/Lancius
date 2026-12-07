@@ -228,6 +228,7 @@ typedef struct {
     double *mW1,*mb1,*mW2,*mb2,*mW3,*mb3;   /* momentum (incl. biases) */
     double *gW1,*gb1,*gW2,*gb2,*gW3,*gb3;
     double *Xb,*Tb;                          /* bound batch buffers */
+    double *W1T,*W2T,*W3T; int T_valid;      /* cached transposes (fwd_logits) */
 } model;
 
 static size_t nparams(void){
@@ -235,6 +236,7 @@ static size_t nparams(void){
 }
 
 static void minit(model* m){
+    m->W1T=m->W2T=m->W3T=NULL; m->T_valid=0;  /* transpose cache */
     m->W1=(double *)(void *)xcalloc((size_t)FEAT*H1,8,"W1");  m->b1=(double *)(void *)xcalloc(H1,8,"b1");
     m->W2=(double *)(void *)xcalloc((size_t)H1*H2,8,"W2");    m->b2=(double *)(void *)xcalloc(H2,8,"b2");
     m->W3=(double *)(void *)xcalloc((size_t)H2*NCLASS,8,"W3");m->b3=(double *)(void *)xcalloc(NCLASS,8,"b3");
@@ -353,6 +355,7 @@ static double step_model(model* m){
  * the trainer previously hand-rolled a duplicate optimizer; it now uses
  * lancius_sgdm_step so there is one tested implementation.) */
 static void apply_step(model* m, double lr){
+    m->T_valid = 0; /* weights are about to change */
 #define UPD(W,M,G,N,WDV) do{ \
     if (WDV) { double s_ = 1.0 - lr*(WDV); \
       for(size_t i=0;i<(size_t)(N);i++) (W)[i]*=s_; } \
@@ -383,13 +386,21 @@ static void apply_step(model* m, double lr){
 /* ---- inference forward (OpenMP, deterministic per-row order) ----
  * Weights are transposed once per call (n>=4) so inner loops are
  * contiguous lancius_dot reductions instead of stride-H1 gathers. */
+static void ensure_transposed(model* m){
+    if (m->T_valid) return;
+    free(m->W1T); free(m->W2T); free(m->W3T);
+    m->W1T = lancius_transpose_T(m->W1, FEAT, H1);
+    m->W2T = lancius_transpose_T(m->W2, H1, H2);
+    m->W3T = lancius_transpose_T(m->W3, H2, NCLASS);
+    m->T_valid = (m->W1T && m->W2T && m->W3T) ? 1 : 0;
+    if (!m->T_valid) { free(m->W1T); free(m->W2T); free(m->W3T); m->W1T=m->W2T=m->W3T=NULL; }
+}
+
 static void fwd_logits(const model* m,const double* X,size_t n,double* z){
     double *W1T=NULL,*W2T=NULL,*W3T=NULL;
     if (n >= 4) {
-        W1T = lancius_transpose_T(m->W1, FEAT, H1);
-        W2T = lancius_transpose_T(m->W2, H1, H2);
-        W3T = lancius_transpose_T(m->W3, H2, NCLASS);
-        if (!W1T||!W2T||!W3T) { free(W1T); free(W2T); free(W3T); W1T=W2T=W3T=NULL; }
+        ensure_transposed((model*)m);
+        W1T = m->W1T; W2T = m->W2T; W3T = m->W3T;
     }
     #pragma omp parallel
     {
@@ -425,7 +436,6 @@ static void fwd_logits(const model* m,const double* X,size_t n,double* z){
         }
         free(hid1); free(hid2);
     }
-    free(W1T); free(W2T); free(W3T);
 }
 
 /* ---- metrics (overall rows vs per-step rows split by S>0) ---- */

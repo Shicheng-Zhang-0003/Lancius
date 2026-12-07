@@ -199,6 +199,7 @@ typedef struct {
     double *mW1,*mb1,*mW2,*mb2,*mW3J,*mb3J,*mW3C,*mb3C;
     double *gW1,*gb1,*gW2,*gb2,*gW3J,*gb3J,*gW3C,*gb3C;
     double *Xb,*TbJ,*TbC;
+    double *W1T,*W2T,*W3JT,*W3CT; int T_valid; /* cached transposes */
     double lam; /* bound into the joint-loss graph */
 } model;
 
@@ -207,6 +208,7 @@ static size_t nparams(void){
 }
 
 static void minit(model* m){
+    m->W1T=m->W2T=m->W3JT=m->W3CT=NULL; m->T_valid=0;  /* transpose cache */
     m->W1=xcalloc(FEAT*H1,8,"W1");   m->b1=xcalloc(H1,8,"b1");
     m->W2=xcalloc(H1*H2,8,"W2");    m->b2=xcalloc(H2,8,"b2");
     m->W3J=xcalloc(H2*NCLASS5,8,"W3J"); m->b3J=xcalloc(NCLASS5,8,"b3J");
@@ -336,6 +338,7 @@ static double step_model(model* m){
 }
 
 static void apply_step(model* m, double lr){
+    m->T_valid = 0; /* weights are about to change */
 #define UPD(W,M,G,N,WDV) do{ \
     if (WDV) { double s_ = 1.0 - lr*(WDV); \
       for(size_t i=0;i<(size_t)(N);i++) (W)[i]*=s_; } \
@@ -359,12 +362,22 @@ static void apply_step(model* m, double lr){
 }
 
 /* ---- manual forwards (normalized space) ---- */
+static void ensure_transposed(model* m){
+    if (m->T_valid) return;
+    free(m->W1T); free(m->W2T); free(m->W3JT); free(m->W3CT);
+    m->W1T = lancius_transpose_T(m->W1, FEAT, H1);
+    m->W2T = lancius_transpose_T(m->W2, H1, H2);
+    m->W3JT = lancius_transpose_T(m->W3J, H2, NCLASS5);
+    m->W3CT = lancius_transpose_T(m->W3C, H2, FEAT);
+    m->T_valid = (m->W1T && m->W2T && m->W3JT && m->W3CT) ? 1 : 0;
+    if (!m->T_valid) { free(m->W1T); free(m->W2T); free(m->W3JT); free(m->W3CT); m->W1T=m->W2T=m->W3JT=m->W3CT=NULL; }
+}
+
 static void trunk(const model* m, const double* X, size_t n, double* H2out, double* hid1){
     double *W1T=NULL,*W2T=NULL;
     if (n >= 4) {
-        W1T = lancius_transpose_T(m->W1, FEAT, H1);
-        W2T = lancius_transpose_T(m->W2, H1, H2);
-        if (!W1T||!W2T) { free(W1T); free(W2T); W1T=W2T=NULL; }
+        ensure_transposed((model*)m);
+        W1T = m->W1T; W2T = m->W2T;
     }
     #pragma omp parallel
     {
@@ -394,14 +407,14 @@ static void trunk(const model* m, const double* X, size_t n, double* H2out, doub
         }
         free(h1);
     }
-    free(W1T); free(W2T);
 }
 
 static void fwd_judge(const model* m, const double* X, size_t n, double* Z){
     double* H=(double *)(void *)malloc(n*H2*sizeof(double));
     if(!H) die("fwd H");
     trunk(m, X, n, H, NULL);
-    double* W3T = n >= 4 ? lancius_transpose_T(m->W3J, H2, NCLASS5) : NULL;
+    double* W3T = NULL;
+    if (n >= 4) { ensure_transposed((model*)m); W3T = m->W3JT; }
     #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < n; i++)
         for (size_t c = 0; c < NCLASS5; c++) {
@@ -413,7 +426,6 @@ static void fwd_judge(const model* m, const double* X, size_t n, double* Z){
                 Z[i*NCLASS5+c]=s;
             }
         }
-    free(W3T);
     free(H);
 }
 
@@ -421,7 +433,8 @@ static void fwd_create(const model* m, const double* X, size_t n, double* Y){
     double* H=(double *)(void *)malloc(n*H2*sizeof(double));
     if(!H) die("fwd H");
     trunk(m, X, n, H, NULL);
-    double* W3T = n >= 4 ? lancius_transpose_T(m->W3C, H2, FEAT) : NULL;
+    double* W3T = NULL;
+    if (n >= 4) { ensure_transposed((model*)m); W3T = m->W3CT; }
     #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < n; i++)
         for (size_t c = 0; c < FEAT; c++) {
@@ -433,7 +446,6 @@ static void fwd_create(const model* m, const double* X, size_t n, double* Y){
                 Y[i*FEAT+c]=s;
             }
         }
-    free(W3T);
     free(H);
 }
 

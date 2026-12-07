@@ -351,6 +351,65 @@ def extract_final_answer(candidate: str) -> Optional[F]:
     return answers[-1] if answers else None
 
 
+def _decimal_rat(tok: str) -> Optional[F]:
+    """Exact Fraction for [+-]?(digits[.digits]|.digits), or None."""
+    neg = tok.startswith("-")
+    t = tok.lstrip("+-")
+    if "." in t:
+        ip, fp = t.split(".", 1)
+        if not (ip.isdigit() or ip == "") or not (fp.isdigit() or fp == ""):
+            return None
+        if ip == "" and fp == "":
+            return None
+        num = int(ip or 0) * (10 ** len(fp)) + int(fp or 0)
+        den = 10 ** len(fp)
+    else:
+        if not t.isdigit():
+            return None
+        num, den = int(t), 1
+    return F(-num if neg else num, den)
+
+
+_GRAMMAR_RE = re.compile(
+    r"(?:[A-Za-z]{1,12}\s*=\s*)?"
+    r"(?P<num>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:/\d+)?)"
+    r"\s*(?P<suffix>%|[A-Za-z]{1,6}\.?)?")
+
+
+def _grammar_claimed(seg: str) -> Optional[F]:
+    """Formal answer grammar: an optionally labelled lone number
+    (``x = 5``, ``5``, ``37.5%``, ``1/2 m``) consuming the whole
+    segment. Returns the exact value, or None (caller falls back to
+    the last-number heuristic). Digit cap keeps Python/C parity:
+    both refuse grammar acceptance beyond 30 significant digits."""
+    s = (seg or "").strip()
+    if s.endswith("."):
+        s = s[:-1].strip()
+    m = _GRAMMAR_RE.fullmatch(s)
+    if not m:
+        return None
+    tok = m.group("num")
+    digits = sum(ch.isdigit() for ch in tok)
+    if digits > 30:
+        return None
+    if "/" in tok:
+        num_s, den_s = tok.split("/", 1)
+        den = int(den_s)
+        if den == 0:
+            return None
+        base = _decimal_rat(num_s)
+        if base is None:
+            return None
+        val = base / den
+    else:
+        val = _decimal_rat(tok)
+        if val is None:
+            return None
+    if m.group("suffix") == "%":
+        val = val / 100
+    return val
+
+
 def claimed_final_number(candidate: str) -> Optional[F]:
     """Extract the number the candidate CLAIMS as its final answer.
 
@@ -369,6 +428,9 @@ def claimed_final_number(candidate: str) -> Optional[F]:
         seg = text[m.end():]
         seg = re.split(r"confidence\s*:", seg, flags=re.IGNORECASE)[0]
         seg = seg.splitlines()[0] if seg.splitlines() else seg
+    g = _grammar_claimed(seg)
+    if g is not None:
+        return g
     numbers = extract_all_numbers(seg)
     return numbers[-1] if numbers else None
 
