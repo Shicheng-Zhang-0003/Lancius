@@ -391,7 +391,10 @@ training machinery:
 - **R2 certificate-carrying features**: IN PROGRESS — augmented-row
   format + bottleneck ablation landed in 2MC1 (shuffle-all collapses
   balanced-acc to chance in all 8 families; family-mode = 0.500
-  exactly). Corpus generator v1 is the next step.
+  exactly). A creation-only 30.1M pooled-I7 model trained 2026-12-07
+  (masked MSE 0.082–0.137/family, bacc 0.86–0.95, permutation control
+  collapses to ~0.5 — sparse-row limit unchanged). Corpus generator
+  v1 (content block) is the next step.
 - **R3 clone-correlation evidence**: LANDED (estimator form) —
   latent-logit intraclass ρ̂ with n_eff = n/(1+(n−1)ρ̂) on the
   posterior path; aliased clones remain one observation.
