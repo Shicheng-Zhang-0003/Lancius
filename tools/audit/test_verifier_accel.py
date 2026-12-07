@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Equivalence + benchmark tests for the C-accelerated verifier5.check
-(lancius_check_full in generation_2/2M1/feature_accel.c).
+(lancius_check_full in generation_2/2M/2M1/feature_accel.c).
 
 Python path is the reference: _check_python must match the C path on
 integer fields exactly and float fields to ~1ulp across all base

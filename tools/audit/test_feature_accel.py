@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Equivalence + benchmark tests for the C feature accelerator
-(generation_2/2M1/feature_accel.c).
+(generation_2/2M/2M1/feature_accel.c).
 
 The accelerator computes the exact sparse-predicate bits that
 verifier5.check()+row_features_i6() produce, in C with exact rational
@@ -11,8 +11,8 @@ measures the speedup on the live extract_features path.
 
 Run:  python3 tools/audit/test_feature_accel.py
 Exit 0 iff all checks pass (SKIP if .so missing -- build it with:
-  gcc -O3 -fPIC -shared -o generation_2/2M1/feature_accel.so \
-      generation_2/2M1/feature_accel.c)
+  gcc -O3 -fPIC -shared -o generation_2/2M/2M1/feature_accel.so \
+      generation_2/2M/2M1/feature_accel.c)
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.path.join(REPO, "generation_2", "2M1"))
+sys.path.insert(0, os.path.join(REPO, "generation_2", "2M", "2M1"))
 sys.path.insert(0, os.path.join(REPO, "tools", "prm"))
 
 import numpy as np  # noqa: E402

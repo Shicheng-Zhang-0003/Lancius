@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Equivalence + benchmark tests for the full C feature extraction path
-(generation_2/2M1/feature_full.c -> lancius_extract_features).
+(generation_2/2M/2M1/feature_full.c -> lancius_extract_features).
 
 Asserts bit-exact equality with the Python path
 (feature_extractor.extract_features with _FULLC disabled) over:
@@ -21,7 +21,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.path.join(REPO, "generation_2", "2M1"))
+sys.path.insert(0, os.path.join(REPO, "generation_2", "2M", "2M1"))
 
 import numpy as np  # noqa: E402
 import feature_extractor as FE  # noqa: E402
