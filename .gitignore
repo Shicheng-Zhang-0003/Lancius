@@ -179,3 +179,11 @@ generation_2/2M5/__pycache__/
 generation_2/2M5/scripts/__pycache__/
 generation_2/2M6/chat_verified.jsonl
 generation_2/2M8/chat_verified.jsonl
+generation_2/2MC/models/
+generation_2/2MC/models_trained/
+generation_2/2MC/training*/
+generation_2/2MC/corpus*/
+generation_2/2MC/*/models/
+generation_2/2MC/*/corpus*/
+generation_2/2MC/*/training*/
+generation_2/2MC/*/__pycache__/
