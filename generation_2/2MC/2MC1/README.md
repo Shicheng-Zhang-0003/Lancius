@@ -135,3 +135,31 @@ python3 generation_2/2MC/2MC1/scripts/prepare_corpus_2mc1.py
   --lancius-rows 128 --verify-lancius
 python3 generation_2/2MC/2MC1/scripts/eval_creation_2mc1.py
 ```
+
+## Stress test (2026-12-07): 29/30 — one genuine failure
+
+`scripts/stress_creation_2mc1.py` (full I7 test, robustness,
+permutation, OOD, determinism, exported-graph equivalence):
+
+- **Pass:** finite outputs all families; pooled bacc 0.915,
+  agreement 0.885, false-valid 0.091; determinism exact (repeat +
+  checkpoint reload, maxdiff 0); masked-coord invariance exact
+  (checkpoint and exported graph); context-all permutation collapses
+  bacc to 0.48–0.52; coord-55 shuffle 0.53–0.70, coord-50 0.64–0.86;
+  noise sigma 0.01/0.1 keeps min-family bacc ≥0.845; 10% coord
+  zeroing min bacc 0.804, 50% zeroing 0.604 (reported); all OOD
+  finite-input batches (zero/constant/uniform/normal/extreme/
+  bad-family-id) produce finite outputs; exported
+  `create_2mc1.lancius` matches checkpoint forward at maxrel
+  5.3e-15. Family-id rotation barely degrades bacc (0.86–0.95) —
+  the unified model conditions on coord 58 only weakly.
+- **FAIL — label-1 producibility:** created rows produce label 1
+  (intermediate-wrong) **0 times in 13,287** (true count 770, 5.8%);
+  label-1 recall is exactly 0. Labels 0/2 counts match truth
+  exactly (unmasked coords 50/55), label 3 is over-produced
+  (1,172 vs 778) and label 4 mildly over-produced (5,250 vs 4,874).
+  Cause: MSE regression outputs conditional means that never jointly
+  cross the threshold pattern defining label 1. This fails the
+  track gate in `../README.md` ("label-1 must be producible") and
+  is the standing argument for the classifier variant / content
+  conditioning in 2MC2+ — do not weaken the gate to hide it.
