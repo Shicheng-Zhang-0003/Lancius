@@ -54,3 +54,27 @@ else stands on.
 Construction grammar families (2MC2), any model-quality claims
 (2MC3), solver integration (2MC4), extractor live-path changes
 (content block stays in corpus/bridge land until parity is proven).
+
+## Results (2026-12-06): bottleneck ablation
+
+`scripts/ablation_creation_2mc1.py --n 300` (balanced accuracy of
+created-label==4 vs true==4; MSE baseline -> shuffle-all):
+
+| family | base | shuffle-all | shuffle-55 | shuffle-50 | family-mode |
+|---|---|---|---|---|---|
+| algebra | 0.943 | 0.509 | 0.612 | 0.798 | 0.500 |
+| calculus | 0.904 | 0.466 | 0.722 | 0.722 | 0.500 |
+| linear_algebra | 0.903 | 0.536 | 0.677 | 0.728 | 0.500 |
+| number_theory | 0.910 | 0.465 | 0.690 | 0.728 | 0.500 |
+| probability | 0.890 | 0.477 | 0.731 | 0.707 | 0.500 |
+| combinatorics | 0.858 | 0.490 | 0.671 | 0.663 | 0.500 |
+| geometry | 0.885 | 0.471 | 0.557 | 0.793 | 0.500 |
+| logic | 0.943 | 0.530 | 0.737 | 0.737 | 0.500 |
+
+Verdict: **bottleneck thesis confirmed.** Destroying the five
+context coordinates collapses discrimination to chance in every
+family; a constant (family-mode) context yields exactly 0.500 —
+the creation models read predicate context bits, not content.
+Coord 55 (undecidable) is the single largest carrier, coord 50
+(struct-ok) second. This is the quantitative justification for
+the augmented content representation in 2MC2+.
