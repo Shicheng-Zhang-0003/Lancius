@@ -10,9 +10,9 @@ the dependency itself is Python-only. This file is the ledger.
 |---|---|---|
 | All training | `examples/train_*.c`, `src/train/` | C trainers, C optimizer lib |
 | Inference bridges | `alu_verify_inprocess.c`, `create_bridge.c`, `graph3d.c` | judge, creation, graph translation |
-| Sparse feature predicates | `generation_2/2M1/feature_accel.c` | exact rational equality, bit-exact vs Python |
+| Sparse feature predicates | `generation_2/2M/2M1/feature_accel.c` | exact rational equality, bit-exact vs Python |
 | Full `verifier5.check` per-step core | `lancius_check_full` (same file) | wired into `tools/prm/verifier5.py`; struct/coef metrics stay shared Python helpers (few keys) |
-| Full live feature extraction | `generation_2/2M1/feature_full.c` | claimed-answer parsing, keyword matching, problem parsing, all 21 base algorithms' step arithmetic (exact rationals), acceptable finals, normalization — bit-exact vs Python over 119 cases, ~3.5× faster; Python path kept as fallback (custom params / step_idx≠−1) |
+| Full live feature extraction | `generation_2/2M/2M1/feature_full.c` | claimed-answer parsing, keyword matching, problem parsing, all 21 base algorithms' step arithmetic (exact rationals), acceptable finals, normalization — bit-exact vs Python over 119 cases, ~3.5× faster; Python path kept as fallback (custom params / step_idx≠−1) |
 | Manual forward dot products | `examples/avx_dot.h` | AVX2/FMA asm + scalar fallback |
 | Corpus evaluation | `examples/eval_batch.c` | clone-1 fast path; 8.7× vs Python loop, identical metrics |
 | Teacher verdict batching | `examples/batch_verdicts.c` | used by `graph3d_train.py` target generation |
@@ -25,7 +25,7 @@ the dependency itself is Python-only. This file is the ledger.
 | Component | Why Python is required |
 |---|---|
 | Ollama HTTP clients (`generation_2/2M*/solve.py`, `qwen_cu.py`) | external LLM service over HTTP/JSON; orchestration glue |
-| Qwen teacher loading (`generation_2/2M1/bridge.py` QwenTeacher) | depends on torch/transformers (Python-only) |
+| Qwen teacher loading (`generation_2/2M/2M1/bridge.py` QwenTeacher) | depends on torch/transformers (Python-only) |
 | ONNX export tools (`tools/onnx/*`) | depend on Python `onnx`/`torch` libraries |
 | Audit oracles (`tools/audit/*oracle*.py`) | *reference* implementations in NumPy/PyTorch by design — replacing them with C would defeat their purpose |
 | Test harnesses (`stress_*.py`, `test_*.py`) | subprocess/file/assertion orchestration around C binaries |

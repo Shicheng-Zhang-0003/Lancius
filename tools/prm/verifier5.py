@@ -300,7 +300,7 @@ def _check_python(algo, params, steps, rep, struct):
     }
 
 
-# --- C accelerator (generation_2/2M1/feature_accel.c, lancius_check_full) ---
+# --- C accelerator (generation_2/2M/2M1/feature_accel.c, lancius_check_full) ---
 # Per-step arithmetic in C with exact rational equality; struct/coef
 # metrics stay in _struct_metrics above.  Falls back to _check_python
 # on any absence/failure.  Disable with LANCiUS_PRM_ACCEL=0.
@@ -312,7 +312,7 @@ if not os.environ.get("LANCiUS_PRM_ACCEL") == "0":
         _root = os.path.dirname(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))))
         _lib = _ct.CDLL(os.path.join(
-            _root, "generation_2", "2M1", "feature_accel.so"))
+            _root, "generation_2", "2M", "2M1", "feature_accel.so"))
         _lib.lancius_check_full.argtypes = [
             _ct.POINTER(_ct.c_longlong), _ct.POINTER(_ct.c_longlong),
             _ct.c_size_t,

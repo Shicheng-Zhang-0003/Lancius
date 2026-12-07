@@ -21,8 +21,8 @@ typedef void (*clean_fn)(void);
 static void die(const char* m){ fprintf(stderr,"FATAL: %s\n",m); exit(2); }
 
 int main(int argc, char** argv){
-    const char* plugin="generation_2/2M5/plugin/alu_verify_inprocess.so";
-    const char* models="generation_2/2M5/models";
+    const char* plugin="generation_2/2M/2M5/plugin/alu_verify_inprocess.so";
+    const char* models="generation_2/2M/2M5/models";
     const char* inpath=NULL; const char* outpath=NULL;
     int fam=0; long dim=65; long rows_cap=0;
     for(int i=1;i<argc;i++){

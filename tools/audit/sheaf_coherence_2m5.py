@@ -24,12 +24,12 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.path.join(REPO, "generation_2", "2M4", "scripts"))
+sys.path.insert(0, os.path.join(REPO, "generation_2", "2M", "2M4", "scripts"))
 
 from eval_2m4_all import load_musd, load_split, LEVELS  # noqa: E402
 
-MODELS = os.path.join(REPO, "generation_2", "2M5", "models")
-PLUGIN = os.path.join(REPO, "generation_2", "2M5", "plugin",
+MODELS = os.path.join(REPO, "generation_2", "2M", "2M5", "models")
+PLUGIN = os.path.join(REPO, "generation_2", "2M", "2M5", "plugin",
                       "alu_verify_inprocess.so")
 CORPUS = os.path.join(REPO, "generation_1", "I7", "corpus")
 FAMILIES = ["algebra", "calculus", "linear_algebra", "number_theory",
@@ -62,7 +62,7 @@ def main() -> int:
                                     ctypes.byref(v), ctypes.byref(c))
         return float(v.value) if rc == 0 else 0.0
 
-    sys.path.insert(0, os.path.join(REPO, "generation_2", "2M5"))
+    sys.path.insert(0, os.path.join(REPO, "generation_2", "2M", "2M5"))
     import solve as S5  # noqa: E402
     creates = S5.CreateBridge(verbose=False)
     print(f"{'family':16s} {'corr(inc,|e|)':>13s} {'inc@wrong':>10s} "
