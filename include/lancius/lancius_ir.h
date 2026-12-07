@@ -245,6 +245,11 @@ lancius_node* lancius_mse_bwd(lancius_graph* g, const lancius_node* pred, const 
  * this is the prerequisite for training sequence/creation models. */
 lancius_node* lancius_embedding(lancius_graph* g, const lancius_node* indices, const lancius_node* weight);
 lancius_node* lancius_embedding_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* indices, const lancius_node* weight);
+/* Single-source op classification: backward (training-artifact) ops
+ * and persistable forward ops. Used by autodiff rejection paths and
+ * the v2 loader so the _BWD set lives in exactly one place. */
+int lancius_op_is_backward(lancius_opcode op);
+int lancius_op_is_persistable(lancius_opcode op);
 lancius_node* lancius_div(lancius_graph* g, const lancius_node* a, const lancius_node* b);
 lancius_node* lancius_exp(lancius_graph* g, const lancius_node* in);
 lancius_node* lancius_log(lancius_graph* g, const lancius_node* in);
