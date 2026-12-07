@@ -149,6 +149,22 @@ int main(void) {
     if (tg2) lancius_training_graph_destroy(tg2);
     lancius_graph_destroy(g2);
 
+    /* Autodiff abort path (V7 leak mutation coverage): passing a graph
+     * containing a _BWD node as "forward" must abort cleanly and free
+     * tg->grad_nodes (the mutation gate's ASan arm watches this free;
+     * GQA used to be the trigger here before its backward landed). */
+    {
+        lancius_graph* g3 = lancius_graph_create();
+        lancius_node* x3 = lancius_input(g3, 2, 2);
+        lancius_node* gin3 = lancius_input(g3, 2, 2);
+        lancius_node* bwn = lancius_relu_bwd(g3, gin3, x3);
+        lancius_node* l3 = bwn ? lancius_sum(g3, bwn) : NULL;
+        lancius_training_graph* tg3 = l3 ? lancius_ir_autodiff(g3, l3) : NULL;
+        EXPECT_NULL(tg3, "autodiff rejects _BWD node in forward graph (abort path)");
+        lancius_clear_error();
+        lancius_graph_destroy(g3);
+    }
+
     printf("\n[3/4] Loader Hardening (Phase 201 fix)\n");
     const char* bad_path = "fault_inject_malicious.lancius";
     write_malicious_v2(bad_path);
