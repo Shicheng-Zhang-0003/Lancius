@@ -242,7 +242,7 @@ Where the system's original mathematics lives:
 - **Sheaf coherence**: local incompatibility $\overline{|v_i - v_j|}$
   over kNN neighbours as a gluing-obstruction measure. Measured
   **vacuous at saturated fluid verdicts** (zero variance — the
-  signal only exists at logit level попадают). Recorded as a
+  signal only exists at logit level ). Recorded as a
   diagnostic dead end until judge logits are exposed to it.
 
 ## 10. Creation mathematics
