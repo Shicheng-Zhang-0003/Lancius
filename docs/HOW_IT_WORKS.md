@@ -200,17 +200,17 @@ Node outputs live in `node->runtime_data`. They are valid after
 
 ## 3. The operation set
 
-50 opcodes in `include/lancius/lancius_ir.h`. They fall into five families:
+72 opcodes in `include/lancius/lancius_ir.h`. They fall into these families:
 
 | family | ops |
 |---|---|
-| **structure** | `INPUT`, `CONST`, `RESHAPE`, `PERMUTE`, `FLATTEN`, `TRANSPOSE`, `BROADCAST`, `NOP`, `SUM`, `SUM_AXIS0`, `SUM_AXIS1`, `SUM_AXIS_ND` |
-| **arithmetic** | `ADD`, `SUB`, `MUL`, `MATMUL`, `MATMUL_BATCHED`, `TRANSPOSE_BATCHED`, `EMBEDDING` |
+| **structure** | `INPUT`, `CONST`, `RESHAPE`, `PERMUTE`, `FLATTEN`, `TRANSPOSE`, `BROADCAST`, `NOP`, `SUM`, `SUM_AXIS0`, `SUM_AXIS1`, `SUM_AXIS_ND`, `CONCAT`, `SLICE` |
+| **arithmetic** | `ADD`, `SUB`, `MUL`, `DIV`, `MATMUL`, `MATMUL_BATCHED`, `TRANSPOSE_BATCHED`, `EMBEDDING`, `EXP`, `LOG`, `SIGMOID`, `DROPOUT` |
 | **activations** | `RELU`, `TANH`, `GELU`, `SWIGLU`, `SOFTMAX` |
 | **normalisation / attention** | `LAYERNORM`, `RMSNORM`, `ATTENTION`, `GQA`, `ROPE`, `KV_CACHE_READ`, `KV_CACHE_WRITE` |
 | **vision** | `CONV2D`, `CONV2D_RELU_FUSED`, `MAXPOOL2D` |
 | **loss** | `MSE`, `CROSS_ENTROPY` |
-| **backward** | `RELU_BWD`, `TANH_BWD`, `GELU_BWD`, `SOFTMAX_BWD`, `LAYERNORM_BWD`, `LAYERNORM_BWD_GAMMA`, `LAYERNORM_BWD_BETA`, `RMSNORM_BWD`, `RMSNORM_BWD_GAMMA`, `MSE_BWD`, `CROSS_ENTROPY_BWD`, `CONV2D_BWD`, `CONV2D_BWD_W`, `MAXPOOL2D_BWD` |
+| **backward** | `RELU_BWD`, `TANH_BWD`, `GELU_BWD`, `SOFTMAX_BWD`, `LAYERNORM_BWD`, `LAYERNORM_BWD_GAMMA`, `LAYERNORM_BWD_BETA`, `RMSNORM_BWD`, `RMSNORM_BWD_GAMMA`, `MSE_BWD`, `CROSS_ENTROPY_BWD`, `CONV2D_BWD`, `CONV2D_BWD_W`, `MAXPOOL2D_BWD`, `EXP_BWD`, `LOG_BWD`, `SIGMOID_BWD`, `SLICE_BWD`, `DROPOUT_BWD`, `SWIGLU_BWD_GATE/UP`, `ROPE_BWD`, `ATTENTION_BWD_Q/K/V`, `GQA_BWD_Q/K/V`, `EMBEDDING_BWD` |
 
 **conv2d semantics**, because they are the most commonly wrong:
 
@@ -256,8 +256,14 @@ Three things to know:
 - **The optimiser is separate.** `include/lancius/lancius_train.h` provides
   `lancius_sgd_step`, `lancius_sgdm_step`, `lancius_adamw_step`,
   `lancius_clip_grad_norm`, `lancius_clip_global_norm`, `lancius_lr_cosine`,
-  `lancius_lr_warmup_cosine`. The model-side loop applies harvested gradients;
-  the framework does not own the training loop.
+  `lancius_lr_warmup_cosine`. On top of those stateless steps,
+  `include/lancius/lancius_framework.h` provides the stateful layer:
+  modules with named parameters and state dicts, optimizer objects
+  with parameter groups, LR schedulers, EMA, a dataset iterator,
+  a callback-driven trainer loop, and universal checkpoints —
+  see `docs/TRAINING_FRAMEWORK.md`. The framework owns cadence and
+  state; the model still supplies forward/backward execution via a
+  step callback.
 
 `MSE_BWD` emits `(2/pe) * g * (p - t)`. For logits `z`, target row `y`,
 batch size `B`, and class count `C`, mean squared error has gradient

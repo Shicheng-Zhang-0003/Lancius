@@ -111,7 +111,7 @@ static void execute_broadcast_binary(lancius_node* n, int op) {
     if (!a || !b || !o) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
     uint8_t nd = n->ndim;
     if (nd == 0 || nd > 4) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
-    if (op < 0 || op > 2) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP); return; }
+    if (op < 0 || op > 3) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP); return; }
     if (A->ndim > nd || B->ndim > nd) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
     if (A->ndim == 0 || A->ndim > 4 || B->ndim == 0 || B->ndim > 4) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
     /* Trailing-rank alignment (NumPy semantics): leading missing dims are 1. */
@@ -170,7 +170,11 @@ static void execute_broadcast_binary(lancius_node* n, int op) {
         double av = a[ai], bv = b[bi];
         if (op == 0) o[lin] = av + bv;
         else if (op == 1) o[lin] = av - bv;
-        else o[lin] = av * bv;
+        else if (op == 2) o[lin] = av * bv;
+        else {
+            if (bv == 0.0) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return; }
+            o[lin] = av / bv;
+        }
     }
 }
 
@@ -635,6 +639,154 @@ static void execute_node_math(lancius_node* n) {
         }
         return;
     }
+    else if (n->op == LANCIUS_OP_DIV) {
+        if (!n->inputs || n->input_count < 2 || !n->inputs[0] || !n->inputs[1]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* a = n->inputs[0]->runtime_data; double* b = n->inputs[1]->runtime_data;
+        if (!a || !b) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        {
+            bool same = (n->inputs[0]->ndim == n->inputs[1]->ndim) && (n->inputs[0]->ndim == n->ndim);
+            if (same) {
+                for (uint8_t i = 0; i < n->ndim; i++)
+                    if (n->inputs[0]->shape[i] != n->inputs[1]->shape[i]) { same = false; break; }
+            } else same = false;
+            if (same) {
+                for(size_t k=0; k<elements; k++) {
+                    if (b[k] == 0.0) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return; }
+                    n->runtime_data[k] = a[k] / b[k];
+                }
+            }
+            else execute_broadcast_binary(n, 3);
+        }
+        return;
+    }
+    else if (n->op == LANCIUS_OP_EXP || n->op == LANCIUS_OP_LOG || n->op == LANCIUS_OP_SIGMOID) {
+        if (!n->inputs || n->input_count < 1 || !n->inputs[0]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* a = n->inputs[0]->runtime_data;
+        if (!a || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        size_t ie = 0;
+        if (!lancius_node_elements_checked(n->inputs[0], &ie) || ie != elements) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        if (n->op == LANCIUS_OP_EXP) kernel_exp(n->runtime_data, a, elements);
+        else if (n->op == LANCIUS_OP_LOG) kernel_log(n->runtime_data, a, elements);
+        else kernel_sigmoid(n->runtime_data, a, elements);
+        return;
+    } else if (n->op == LANCIUS_OP_EXP_BWD || n->op == LANCIUS_OP_LOG_BWD || n->op == LANCIUS_OP_SIGMOID_BWD) {
+        if (!n->inputs || n->input_count < 2 || !n->inputs[0] || !n->inputs[1]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* gd = n->inputs[0]->runtime_data; double* xo = n->inputs[1]->runtime_data;
+        if (!gd || !xo || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        size_t ge = 0, xe = 0;
+        if (!lancius_node_elements_checked(n->inputs[0], &ge) || !lancius_node_elements_checked(n->inputs[1], &xe) || ge != elements || xe != elements) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        if (n->op == LANCIUS_OP_EXP_BWD) kernel_exp_bwd(n->runtime_data, gd, xo, elements);
+        else if (n->op == LANCIUS_OP_LOG_BWD) kernel_log_bwd(n->runtime_data, gd, xo, elements);
+        else kernel_sigmoid_bwd(n->runtime_data, gd, xo, elements);
+        return;
+    } else if (n->op == LANCIUS_OP_CONCAT) {
+        if (!n->inputs || n->input_count == 0 || n->ndim == 0 || n->ndim > 4) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        uint32_t axis = n->axes[0];
+        if (axis >= n->ndim) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
+        if (!n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        size_t ostr[4] = {1,1,1,1};
+        for (int d = (int)n->ndim-2; d >= 0; d--) ostr[d] = ostr[d+1] * n->shape[d+1];
+        size_t axis_off = 0;
+        for (uint32_t ii = 0; ii < n->input_count; ii++) {
+            const lancius_node* in = n->inputs[ii];
+            if (!in || !in->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+            if (in->ndim != n->ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+            for (uint8_t d = 0; d < n->ndim; d++)
+                if (d != axis && in->shape[d] != n->shape[d]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+            size_t istr[4] = {1,1,1,1};
+            for (int d = (int)n->ndim-2; d >= 0; d--) istr[d] = istr[d+1] * in->shape[d+1];
+            size_t ie2 = 0;
+            if (!lancius_node_elements_checked(in, &ie2)) { lancius_set_error(LANCIUS_ERROR_LIMIT); return; }
+            for (size_t lin = 0; lin < ie2; lin++) {
+                size_t rem = lin, oi = 0;
+                for (int d = (int)n->ndim-1; d >= 0; d--) {
+                    size_t dim = in->shape[d] ? in->shape[d] : 1;
+                    size_t c = rem % dim; rem /= dim;
+                    if ((uint32_t)d == axis) c += axis_off;
+                    oi += c * ostr[d];
+                }
+                n->runtime_data[oi] = in->runtime_data[lin];
+            }
+            (void)istr;
+            axis_off += in->shape[axis];
+        }
+        if (axis_off != n->shape[axis]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        return;
+    } else if (n->op == LANCIUS_OP_SLICE) {
+        if (!n->inputs || n->input_count < 1 || !n->inputs[0]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* a = n->inputs[0]->runtime_data;
+        if (!a || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        size_t ish[4] = {1,1,1,1}, osh[4] = {1,1,1,1};
+        for (uint8_t d = 0; d < n->ndim && d < 4; d++) { ish[d] = n->inputs[0]->shape[d]; osh[d] = n->shape[d]; }
+        if (n->inputs[0]->ndim != n->ndim || n->axes[0] >= n->ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        kernel_slice(n->runtime_data, a, ish, osh, n->ndim, n->axes[0], n->axes[1]);
+        return;
+    } else if (n->op == LANCIUS_OP_SLICE_BWD) {
+        if (!n->inputs || n->input_count < 2 || !n->inputs[0] || !n->inputs[1]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* gd = n->inputs[0]->runtime_data;
+        if (!gd || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        size_t fsh[4] = {1,1,1,1}, ssh[4] = {1,1,1,1};
+        for (uint8_t d = 0; d < n->ndim && d < 4; d++) { fsh[d] = n->shape[d]; ssh[d] = n->inputs[0]->shape[d]; }
+        if (n->inputs[1]->ndim != n->ndim || n->axes[0] >= n->ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        kernel_slice_bwd(n->runtime_data, gd, fsh, ssh, n->ndim, n->axes[0], n->axes[1]);
+        return;
+    } else if (n->op == LANCIUS_OP_DROPOUT) {
+        if (!n->inputs || n->input_count < 1 || !n->inputs[0]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* a = n->inputs[0]->runtime_data;
+        if (!a || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        size_t ie = 0;
+        if (!lancius_node_elements_checked(n->inputs[0], &ie) || ie != elements) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        uint64_t seed = ((uint64_t)n->kernel_w << 32) | (uint64_t)n->kernel_h;
+        kernel_dropout(n->runtime_data, a, elements, n->attr_val, seed);
+        return;
+    } else if (n->op == LANCIUS_OP_DROPOUT_BWD) {
+        if (!n->inputs || n->input_count < 2 || !n->inputs[0] || !n->inputs[1]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* gd = n->inputs[0]->runtime_data;
+        if (!gd || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        size_t ge = 0, ie = 0;
+        if (!lancius_node_elements_checked(n->inputs[0], &ge) || !lancius_node_elements_checked(n->inputs[1], &ie) || ge != elements || ie != elements) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        uint64_t seed = ((uint64_t)n->kernel_w << 32) | (uint64_t)n->kernel_h;
+        kernel_dropout_bwd(n->runtime_data, gd, elements, n->attr_val, seed);
+        return;
+    } else if (n->op == LANCIUS_OP_SWIGLU_BWD_GATE || n->op == LANCIUS_OP_SWIGLU_BWD_UP) {
+        if (!n->inputs || n->input_count < 3 || !n->inputs[0] || !n->inputs[1] || !n->inputs[2]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* gd = n->inputs[0]->runtime_data; double* gt = n->inputs[1]->runtime_data; double* up = n->inputs[2]->runtime_data;
+        if (!gd || !gt || !up || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        size_t ge = 0, te = 0, ue = 0;
+        if (!lancius_node_elements_checked(n->inputs[0], &ge) || !lancius_node_elements_checked(n->inputs[1], &te) ||
+            !lancius_node_elements_checked(n->inputs[2], &ue) || ge != elements || te != elements || ue != elements) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        if (n->op == LANCIUS_OP_SWIGLU_BWD_GATE) kernel_swiglu_bwd_gate(n->runtime_data, gd, gt, up, elements);
+        else kernel_swiglu_bwd_up(n->runtime_data, gd, gt, up, elements);
+        return;
+    } else if (n->op == LANCIUS_OP_ROPE_BWD) {
+        if (!n->inputs || n->input_count < 2 || !n->inputs[0] || !n->inputs[1]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* gd = n->inputs[0]->runtime_data; double* xo = n->inputs[1]->runtime_data;
+        if (!gd || !xo || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        if (n->ndim != 3 || n->shape[2] % 2 != 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+        kernel_rope_bwd(n->runtime_data, gd, xo, 1, n->shape[0], n->shape[1], n->shape[2] / 2, 0);
+        return;
+    } else if (n->op == LANCIUS_OP_ATTENTION_BWD_Q || n->op == LANCIUS_OP_ATTENTION_BWD_K ||
+               n->op == LANCIUS_OP_ATTENTION_BWD_V || n->op == LANCIUS_OP_GQA_BWD_Q ||
+               n->op == LANCIUS_OP_GQA_BWD_K || n->op == LANCIUS_OP_GQA_BWD_V) {
+        if (!n->inputs || n->input_count < 4 || !n->inputs[0] || !n->inputs[1] || !n->inputs[2] || !n->inputs[3]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        double* gd = n->inputs[0]->runtime_data; double* qq = n->inputs[1]->runtime_data;
+        double* kk = n->inputs[2]->runtime_data; double* vv = n->inputs[3]->runtime_data;
+        if (!gd || !qq || !kk || !vv || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        const lancius_node* Q = n->inputs[1]; const lancius_node* K = n->inputs[2]; const lancius_node* V = n->inputs[3];
+        if (n->ndim != 3 || Q->ndim != 3 || K->ndim != 3 || V->ndim != 3) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
+        size_t seq = Q->shape[0], hq = Q->shape[1], dim = Q->shape[2];
+        size_t hkv = (n->op >= LANCIUS_OP_GQA_BWD_Q) ? (size_t)n->kernel_w : hq;
+        if (n->op < LANCIUS_OP_GQA_BWD_Q) hkv = K->shape[1];
+        if (K->shape[0] != seq || V->shape[0] != seq || K->shape[1] != hkv || V->shape[1] != hkv ||
+            K->shape[2] != dim || V->shape[2] != dim || hq % hkv != 0) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        if (n->op == LANCIUS_OP_ATTENTION_BWD_Q) kernel_attention_bwd_q(n->runtime_data, gd, qq, kk, vv, seq, hq, dim);
+        else if (n->op == LANCIUS_OP_ATTENTION_BWD_K) kernel_attention_bwd_k(n->runtime_data, gd, qq, kk, vv, seq, hq, dim);
+        else if (n->op == LANCIUS_OP_ATTENTION_BWD_V) kernel_attention_bwd_v(n->runtime_data, gd, qq, kk, vv, seq, hq, dim);
+        else if (n->op == LANCIUS_OP_GQA_BWD_Q) kernel_gqa_bwd_q(n->runtime_data, gd, qq, kk, vv, seq, hq, hkv, dim);
+        else if (n->op == LANCIUS_OP_GQA_BWD_K) kernel_gqa_bwd_k(n->runtime_data, gd, qq, kk, vv, seq, hq, hkv, dim);
+        else kernel_gqa_bwd_v(n->runtime_data, gd, qq, kk, vv, seq, hq, hkv, dim);
+        return;
+    }
     /* R3-1: N-dim reduction sorts after CONV2D, so like TANH/MSE it must
      * be handled before the vision-op router below (router rejects it). */
     else if (n->op == LANCIUS_OP_SUM_AXIS_ND) {
@@ -1080,8 +1232,9 @@ static void execute_node_math(lancius_node* n) {
     else if (n->op == LANCIUS_OP_SOFTMAX) {
         if (!n->inputs || n->input_count < 1 || !n->inputs[0]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
         double* a = n->inputs[0]->runtime_data; if (!a) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
-        if (n->ndim != 2 || n->inputs[0]->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
-        size_t R = n->shape[0]; size_t C = n->shape[1];
+        if (n->ndim < 1 || n->ndim > 4 || n->inputs[0]->ndim != n->ndim) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
+        size_t C = n->shape[n->ndim - 1];
+        size_t R = C ? elements / C : 0;
         /* Despot truth: R==0/C==0 guards (a[r*C] OOB when C==0); Inf sum is NUMERICAL. */
         if (R == 0 || C == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
         {
@@ -1101,12 +1254,13 @@ static void execute_node_math(lancius_node* n) {
         if (!n->inputs || n->input_count < 2 || !n->inputs[0] || !n->inputs[1]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
         double* dy = n->inputs[0]->runtime_data; double* y = n->inputs[1]->runtime_data;
         if (!dy || !y) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
-        if (n->ndim != 2 || n->inputs[0]->ndim != 2 || n->inputs[1]->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
+        if (n->ndim < 1 || n->ndim > 4 || n->inputs[0]->ndim != n->ndim || n->inputs[1]->ndim != n->ndim) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
         {
             size_t de = 0, ye = 0;
             if (!lancius_node_elements_checked(n->inputs[0], &de) || !lancius_node_elements_checked(n->inputs[1], &ye) || de != elements || ye != elements) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
         }
-        size_t R = n->shape[0]; size_t C = n->shape[1];
+        size_t C = n->shape[n->ndim - 1];
+        size_t R = C ? elements / C : 0;
         for(size_t r=0; r<R; r++) {
             double dot = 0.0;
             for(size_t c=0; c<C; c++) dot += dy[r*C + c] * y[r*C + c];

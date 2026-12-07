@@ -953,3 +953,278 @@ void kernel_matmul_f32(float* out, const float* a, const float* b, size_t M, siz
         }
     }
 }
+
+/* ---- Training-framework kernels: exp/log/sigmoid ---- */
+void kernel_exp(double* out, const double* in, size_t elements) {
+    if (!out || !in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    #pragma omp parallel for simd schedule(static)
+    for (size_t i = 0; i < elements; i++) out[i] = exp(in[i]);
+}
+
+void kernel_log(double* out, const double* in, size_t elements) {
+    if (!out || !in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    int bad = 0;
+    for (size_t i = 0; i < elements; i++) {
+        if (in[i] != in[i]) { out[i] = in[i]; continue; }
+        if (!(in[i] > 0.0)) { bad = 1; out[i] = 0.0; continue; }
+        out[i] = log(in[i]);
+    }
+    if (bad) lancius_set_error(LANCIUS_ERROR_NUMERICAL);
+}
+
+static double sigmoid_stable(double x) {
+    if (x >= 0.0) { double e = exp(-x); return 1.0 / (1.0 + e); }
+    { double e = exp(x); return e / (1.0 + e); }
+}
+
+void kernel_sigmoid(double* out, const double* in, size_t elements) {
+    if (!out || !in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    #pragma omp parallel for simd schedule(static)
+    for (size_t i = 0; i < elements; i++) out[i] = sigmoid_stable(in[i]);
+}
+
+void kernel_exp_bwd(double* out, const double* grad, const double* y, size_t elements) {
+    if (!out || !grad || !y) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    #pragma omp parallel for simd schedule(static)
+    for (size_t i = 0; i < elements; i++) out[i] = grad[i] * y[i];
+}
+
+void kernel_log_bwd(double* out, const double* grad, const double* x, size_t elements) {
+    if (!out || !grad || !x) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    int bad = 0;
+    for (size_t i = 0; i < elements; i++) {
+        if (x[i] != x[i] || grad[i] != grad[i]) { out[i] = grad[i]; continue; }
+        if (!(x[i] > 0.0)) { bad = 1; out[i] = 0.0; continue; }
+        out[i] = grad[i] / x[i];
+    }
+    if (bad) lancius_set_error(LANCIUS_ERROR_NUMERICAL);
+}
+
+void kernel_sigmoid_bwd(double* out, const double* grad, const double* y, size_t elements) {
+    if (!out || !grad || !y) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    #pragma omp parallel for simd schedule(static)
+    for (size_t i = 0; i < elements; i++) out[i] = grad[i] * y[i] * (1.0 - y[i]);
+}
+
+/* ---- SLICE / SLICE_BWD (generic ndim index math) ---- */
+static void shape_strides(const size_t* shape, uint8_t ndim, size_t* strides) {
+    size_t s = 1;
+    for (int d = (int)ndim - 1; d >= 0; d--) { strides[d] = s; s *= shape[d] ? shape[d] : 1; }
+}
+
+void kernel_slice(double* out, const double* in, const size_t* in_shape, const size_t* out_shape, uint8_t ndim, uint32_t axis, uint32_t start) {
+    if (!out || !in || !in_shape || !out_shape) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    size_t is[4] = {1,1,1,1}, ss[4] = {1,1,1,1};
+    shape_strides(in_shape, ndim, is); shape_strides(out_shape, ndim, ss);
+    size_t total = 1;
+    for (uint8_t d = 0; d < ndim; d++) total *= out_shape[d] ? out_shape[d] : 1;
+    for (size_t lin = 0; lin < total; lin++) {
+        size_t rem = lin, ii = 0;
+        for (int d = (int)ndim - 1; d >= 0; d--) {
+            size_t dim = out_shape[d] ? out_shape[d] : 1;
+            size_t c = rem % dim; rem /= dim;
+            if ((uint32_t)d == axis) c += start;
+            ii += c * is[d];
+        }
+        out[lin] = in[ii];
+    }
+}
+
+void kernel_slice_bwd(double* out, const double* grad, const size_t* full_shape, const size_t* slice_shape, uint8_t ndim, uint32_t axis, uint32_t start) {
+    if (!out || !grad || !full_shape || !slice_shape) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    size_t fs[4] = {1,1,1,1};
+    shape_strides(full_shape, ndim, fs);
+    size_t full_total = 1, slice_total = 1;
+    for (uint8_t d = 0; d < ndim; d++) { full_total *= full_shape[d] ? full_shape[d] : 1; slice_total *= slice_shape[d] ? slice_shape[d] : 1; }
+    memset(out, 0, full_total * sizeof(double));
+    for (size_t lin = 0; lin < slice_total; lin++) {
+        size_t rem = lin, ii = 0;
+        for (int d = (int)ndim - 1; d >= 0; d--) {
+            size_t dim = slice_shape[d] ? slice_shape[d] : 1;
+            size_t c = rem % dim; rem /= dim;
+            if ((uint32_t)d == axis) c += start;
+            ii += c * fs[d];
+        }
+        out[ii] = grad[lin];
+    }
+}
+
+/* ---- DROPOUT (deterministic hash mask; fwd/bwd recompute identically) ---- */
+static double dropout_uniform(uint64_t seed, size_t i) {
+    uint64_t z = seed + (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return (double)(z >> 11) * (1.0 / 9007199254740992.0);
+}
+
+void kernel_dropout(double* out, const double* in, size_t elements, double p, uint64_t seed) {
+    if (!out || !in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (!(p >= 0.0 && p < 1.0)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return; }
+    double scale = 1.0 / (1.0 - p);
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < elements; i++)
+        out[i] = (dropout_uniform(seed, i) >= p) ? in[i] * scale : 0.0;
+}
+
+void kernel_dropout_bwd(double* out, const double* grad, size_t elements, double p, uint64_t seed) {
+    if (!out || !grad) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (!(p >= 0.0 && p < 1.0)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return; }
+    double scale = 1.0 / (1.0 - p);
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < elements; i++)
+        out[i] = (dropout_uniform(seed, i) >= p) ? grad[i] * scale : 0.0;
+}
+
+/* ---- SWIGLU backwards: out = silu(gate) * up ---- */
+static double silu_val(double x) {
+    if (x != x) return x;
+    if (x >= 0.0) return x / (1.0 + exp(-x));
+    if (x < -500.0) return 0.0;
+    { double e = exp(x); return (x * e) / (1.0 + e); }
+}
+
+void kernel_swiglu_bwd_gate(double* out, const double* grad, const double* gate, const double* up, size_t elements) {
+    if (!out || !grad || !gate || !up) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    #pragma omp parallel for simd schedule(static)
+    for (size_t i = 0; i < elements; i++) {
+        double g = gate[i];
+        double s = sigmoid_stable(g);
+        double dsilu = s * (1.0 + g * (1.0 - s));
+        out[i] = grad[i] * up[i] * dsilu;
+    }
+}
+
+void kernel_swiglu_bwd_up(double* out, const double* grad, const double* gate, const double* up, size_t elements) {
+    (void)up;
+    if (!out || !grad || !gate || !up) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    #pragma omp parallel for simd schedule(static)
+    for (size_t i = 0; i < elements; i++) out[i] = grad[i] * silu_val(gate[i]);
+}
+
+/* ---- ROPE backward: inverse rotation of grad (VJP of the paired rotation) ---- */
+void kernel_rope_bwd(double* out, const double* grad, const double* x, size_t batch_size, size_t seq_len, size_t n_heads, size_t head_dim, int pos_offset) {
+    (void)x;
+    if (!out || !grad) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (batch_size == 0 || seq_len == 0 || n_heads == 0 || head_dim == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (head_dim % 2 != 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (pos_offset < 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    /* Mirrors kernel_rope layout: head vector is [Q-half | K-half], each
+     * half rotated independently; VJP applies the transpose rotation. */
+    for (size_t b = 0; b < batch_size; b++) {
+        for (size_t s = 0; s < seq_len; s++) {
+            int pos = (int)s + pos_offset;
+            for (size_t h = 0; h < n_heads; h++) {
+                for (size_t half = 0; half < 2; half++) {
+                    for (size_t d = 0; d < head_dim; d += 2) {
+                        double freq = 1.0 / pow(10000.0, (double)d / (double)head_dim);
+                        double angle = pos * freq;
+                        double cos_val = cos(angle);
+                        double sin_val = sin(angle);
+                        size_t idx = b*(seq_len*n_heads*2*head_dim) + s*(n_heads*2*head_dim) + h*(2*head_dim) + half*head_dim + d;
+                        double g0 = grad[idx], g1 = grad[idx+1];
+                        out[idx]   = g0 * cos_val + g1 * sin_val;
+                        out[idx+1] = -g0 * sin_val + g1 * cos_val;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ---- Attention / GQA backwards (causal, layout [seq, heads, dim]) ---- */
+static void attn_row_probs(const double* qrow, const double* k, size_t seq_unused, size_t heads_kv, size_t dim, size_t hkv, size_t i, double scale, double* probs, double* scores) {
+    (void)seq_unused;
+    double mx = -INFINITY;
+    for (size_t j = 0; j <= i; j++) {
+        const double* kr = k + (j * heads_kv + hkv) * dim;
+        double s = 0.0;
+        for (size_t d = 0; d < dim; d++) s += qrow[d] * kr[d];
+        s *= scale;
+        scores[j] = s;
+        if (s > mx) mx = s;
+    }
+    double sum = 0.0;
+    for (size_t j = 0; j <= i; j++) { double e = exp(scores[j] - mx); probs[j] = e; sum += e; }
+    for (size_t j = 0; j <= i; j++) probs[j] /= sum;
+}
+
+/* Shared backward core. mode: 0=dQ, 1=dK, 2=dV. hq/hkv heads; group=hq/hkv. */
+static void attn_bwd_core(double* out, const double* grad, const double* q, const double* k, const double* v,
+                          size_t seq, size_t hq, size_t hkv, size_t dim, int mode) {
+    if (!out || !grad || !q || !k || !v) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (seq == 0 || hq == 0 || hkv == 0 || dim == 0 || hq % hkv != 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    size_t group = hq / hkv;
+    double scale = 1.0 / sqrt((double)dim);
+    double* probs = (double*)malloc(seq * sizeof(double));
+    double* scores = (double*)malloc(seq * sizeof(double));
+    double* dP = (double*)malloc(seq * sizeof(double));
+    double* dS = (double*)malloc(seq * sizeof(double));
+    if (!probs || !scores || !dP || !dS) {
+        free(probs); free(scores); free(dP); free(dS);
+        lancius_set_error(LANCIUS_ERROR_OOM); return;
+    }
+    if (mode != 0) {
+        size_t oh = (mode == 1) ? hkv : hkv;
+        memset(out, 0, seq * oh * dim * sizeof(double));
+    } else {
+        memset(out, 0, seq * hq * dim * sizeof(double));
+    }
+    for (size_t i = 0; i < seq; i++) {
+        for (size_t h = 0; h < hq; h++) {
+            size_t hk = h / group;
+            const double* qrow = q + (i * hq + h) * dim;
+            const double* grow = grad + (i * hq + h) * dim;
+            for (size_t j = 0; j <= i; j++) {
+                const double* vr = v + (j * hkv + hk) * dim;
+                double dot = 0.0;
+                for (size_t d = 0; d < dim; d++) dot += grow[d] * vr[d];
+                dP[j] = dot;
+            }
+            attn_row_probs(qrow, k, seq, hkv, dim, hk, i, scale, probs, scores);
+            double weighted = 0.0;
+            for (size_t j = 0; j <= i; j++) weighted += probs[j] * dP[j];
+            for (size_t j = 0; j <= i; j++) dS[j] = probs[j] * (dP[j] - weighted);
+            if (mode == 0) {
+                double* oq = out + (i * hq + h) * dim;
+                for (size_t j = 0; j <= i; j++) {
+                    const double* kr = k + (j * hkv + hk) * dim;
+                    double c = dS[j] * scale;
+                    for (size_t d = 0; d < dim; d++) oq[d] += c * kr[d];
+                }
+            } else if (mode == 2) {
+                for (size_t j = 0; j <= i; j++) {
+                    double* ov = out + (j * hkv + hk) * dim;
+                    double c = probs[j];
+                    for (size_t d = 0; d < dim; d++) ov[d] += c * grow[d];
+                }
+            } else {
+                for (size_t j = 0; j <= i; j++) {
+                    double* ok = out + (j * hkv + hk) * dim;
+                    double c = dS[j] * scale;
+                    for (size_t d = 0; d < dim; d++) ok[d] += c * qrow[d];
+                }
+            }
+        }
+    }
+    free(probs); free(scores); free(dP); free(dS);
+}
+
+void kernel_attention_bwd_q(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim) {
+    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads, n_heads, head_dim, 0);
+}
+void kernel_attention_bwd_k(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim) {
+    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads, n_heads, head_dim, 1);
+}
+void kernel_attention_bwd_v(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim) {
+    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads, n_heads, head_dim, 2);
+}
+void kernel_gqa_bwd_q(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
+    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads_q, n_heads_kv, head_dim, 0);
+}
+void kernel_gqa_bwd_k(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
+    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads_q, n_heads_kv, head_dim, 1);
+}
+void kernel_gqa_bwd_v(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
+    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads_q, n_heads_kv, head_dim, 2);
+}
