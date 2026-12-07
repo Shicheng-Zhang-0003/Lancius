@@ -194,7 +194,18 @@ def evidence_llr(verdicts: list[float], shared: bool,
         for pr in eff:
             p4 = min(max(float(pr[4]), 1e-4), 1.0 - 1e-4)
             logits.append(float(np.log(p4 / (1.0 - p4))))
-        return float(np.mean(logits)) * float(np.sqrt(len(logits)))
+        # Correlation-aware effective count (R3): latent-logit
+        # intraclass estimate rho = s^2 / (s^2 + pi^2/3) (logistic
+        # noise variance), n_eff = n / (1 + (n-1) rho). Aliased
+        # clones (shared=True) remain a single observation above.
+        n = len(logits)
+        if n > 1:
+            var = float(np.var(logits))
+            rho = var / (var + (np.pi ** 2) / 3.0) if var > 0 else 0.0
+            n_eff = n / (1.0 + (n - 1) * rho)
+        else:
+            n_eff = 1.0
+        return float(np.mean(logits)) * float(np.sqrt(n_eff))
     if not verdicts:
         return 0.0
     vs = verdicts[:1] if shared else list(verdicts)

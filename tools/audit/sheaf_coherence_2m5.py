@@ -49,6 +49,13 @@ def main() -> int:
         ctypes.POINTER(ctypes.c_float)]
     lib.lancius_verify_one.restype = ctypes.c_int
     lib.lancius_verify_cleanup.argtypes = []
+    have_probs = hasattr(lib, "lancius_verify_one_probs")
+    if have_probs:
+        lib.lancius_verify_one_probs.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int, ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double)]
+        lib.lancius_verify_one_probs.restype = ctypes.c_int
     if lib.lancius_verify_init_shared(MODELS.encode()) != 0:
         raise SystemExit("bridge init failed")
     mu, sd = load_musd(CORPUS)
@@ -62,15 +69,35 @@ def main() -> int:
                                     ctypes.byref(v), ctypes.byref(c))
         return float(v.value) if rc == 0 else 0.0
 
+    def verdict1_probs(fam_idx: int, vec: np.ndarray):
+        arr = np.ascontiguousarray(vec, dtype=np.float64)
+        ptr = (ctypes.c_double * 65)(*arr.tolist())
+        if not have_probs:
+            return verdict1(fam_idx, vec), None
+        probs = (ctypes.c_double * 5)()
+        v = ctypes.c_double(0.0)
+        rc = lib.lancius_verify_one_probs(fam_idx, 1, ptr, 65, probs,
+                                          ctypes.byref(v))
+        if rc != 0:
+            return 0.0, None
+        return float(v.value), [float(x) for x in probs]
+
     sys.path.insert(0, os.path.join(REPO, "generation_2", "2M", "2M5"))
     import solve as S5  # noqa: E402
     creates = S5.CreateBridge(verbose=False)
     print(f"{'family':16s} {'corr(inc,|e|)':>13s} {'inc@wrong':>10s} "
           f"{'inc@right':>10s} {'err@top10%inc':>13s} {'err@rest':>9s}")
+    firstpass = {}
     for fam in FAMILIES:
         X, L, _S = load_split(CORPUS, fam, "test", ROWS, mu, sd)
         n = len(X)
-        V = np.array([verdict1(FAM_ID[fam], X[i]) for i in range(n)])
+        if have_probs:
+            vp = [verdict1_probs(FAM_ID[fam], X[i]) for i in range(n)]
+            V = np.array([v for v, _p in vp])
+            P = np.array([p for _v, p in vp]) if all(p is not None for _v, p in vp) else None
+        else:
+            V = np.array([verdict1(FAM_ID[fam], X[i]) for i in range(n)])
+            P = None
         raw = X * sd + mu
         # cosine kNN on raw rows
         Xn = raw / np.maximum(np.linalg.norm(raw, axis=1, keepdims=True), 1e-12)
@@ -88,6 +115,29 @@ def main() -> int:
               f"{float(np.mean(incoh[~wrong])):10.4f} "
               f"{float(np.mean(wrong[top])):13.3f} "
               f"{float(np.mean(wrong[~top])):9.3f}  (acc={1-float(np.mean(wrong)):.4f})")
+        firstpass[fam] = (V, P, nn, err, wrong)
+
+    if have_probs:
+        print("\nFisher (posterior) incoherence vs verdict incoherence:")
+        print(f"{'family':16s} {'corrF(inc,|e|)':>14s} {'corrV':>8s} "
+              f"{'err@top10%F':>12s} {'err@restF':>10s}")
+        for fam in FAMILIES:
+            V, P, nn, err, wrong = firstpass[fam]
+            if P is None:
+                print(f"{fam:16s} n/a")
+                continue
+            sqrtP = np.sqrt(np.clip(P, 0.0, None))
+            bc = np.clip(sqrtP @ sqrtP.T, 0.0, 1.0)
+            dist = (2.0 / np.pi) * np.arccos(bc)
+            incohF = np.mean(dist[np.arange(len(V))[:, None], nn], axis=1)
+            incohV = np.mean(np.abs(V[nn] - V[:, None]), axis=1)
+            corrF = float(np.corrcoef(incohF, err)[0, 1]) if np.std(incohF) > 0 else 0.0
+            corrV = float(np.corrcoef(incohV, err)[0, 1]) if np.std(incohV) > 0 else 0.0
+            thrF = np.quantile(incohF, 0.9)
+            topF = incohF >= thrF
+            print(f"{fam:16s} {corrF:14.3f} {corrV:8.3f} "
+                  f"{float(np.mean(wrong[topF])):12.3f} "
+                  f"{float(np.mean(wrong[~topF])):10.3f}")
 
     # --- created rows: where judge/oracle disagreements actually live ---
     print("\ncreated rows (judge vs exact oracle label):")

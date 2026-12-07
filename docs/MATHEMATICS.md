@@ -381,3 +381,46 @@ training machinery:
 | Topology diagnostics | `tools/audit/persistence_2m5.py`, `sheaf_coherence_2m5.py` |
 | Creation | `examples/train_create.c`, `generation_2/2MC/` (track plan) |
 | Proof discipline | `docs/DESPOT_TRUTH_V2.md`, `make check*` gates |
+
+## Appendix D: frontier program implementation status (2026-12-06)
+
+- **R1 verify-while-generating**: LANDED (partial) — sequential SPRT
+  ledger over claimed values in 2M8's generative FDE (first-occurrence
+  and saturated fast paths preserved; borderline repeats must cross
+  the Wald boundary A≈4.50).
+- **R2 certificate-carrying features**: IN PROGRESS — augmented-row
+  format + bottleneck ablation landed in 2MC1 (shuffle-all collapses
+  balanced-acc to chance in all 8 families; family-mode = 0.500
+  exactly). Corpus generator v1 is the next step.
+- **R3 clone-correlation evidence**: LANDED (estimator form) —
+  latent-logit intraclass ρ̂ with n_eff = n/(1+(n−1)ρ̂) on the
+  posterior path; aliased clones remain one observation.
+- **R4 persistence-guided traversal**: DEFERRED — in-process callback
+  landed (0.31 s guided revision); basin-prototype routing not yet
+  wired (marginal while traversal is cheap).
+- **R5 sheaf at logit level**: MEASURED NEGATIVE at posterior level —
+  Fisher incoherence is also ≈0 (posteriors saturate one-hot);
+  needs pre-softmax logits to bite. Audit upgraded and recorded.
+- **R6 construction algebra**: LANDED for polynomial vectors —
+  `poly_vector_create` checker (factored/expanded parsing, exact
+  evaluation steps, distinctness) in Python + C, bit-exact;
+  live-accepted valid constructions, rejects `<t-5, 1>` class.
+- **R7 compiler fusion**: LANDED (pattern-level) — LINEAR_TANH/
+  LINEAR_GELU fused ops + graph-optimizer pattern, decomposition
+  VJPs, wired into trainers/exports; fused≡unfused to 1.4e-16.
+- **R8 deterministic reductions**: LANDED for conv backwards —
+  output-parallel form, bit-identical across thread counts
+  (verified OMP_NUM_THREADS=1 vs 8).
+- **R9 beyond-temperature calibration**: MEASURED NEGATIVE at
+  current saturation — split-half isotonic vs raw conformal are
+  identical (FPR 0 / TPR 1) on calibration distribution; revisit
+  when verdicts stop saturating.
+- **R10 Fisher-geodesic routing**: PLUMBING LANDED — per-clone
+  posteriors exposed in 2M5/2M6/2M8 bridges + `fisher_rao_distance`;
+  geodesic traversal itself not yet wired (saturation makes it
+  equivalent to scalar verdict ordering today).
+- **R11 tensor-network ensembles**: DEFERRED — needs genuinely
+  independent clones (current trees are aliases by construction).
+- **R12 hyperbolic coordinates**: DEFERRED — measured
+  indistinguishable from Euclidean at current scale (negative
+  result stands).

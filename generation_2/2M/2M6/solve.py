@@ -240,6 +240,7 @@ class AluResult:
     family: str
     verdict: Optional[float]
     verdicts: list[float] = field(default_factory=list)
+    probs: list = field(default_factory=list)  # per-clone [5] class probs when bridge supports
     confidence: float = 0.0
     ms: float = 0.0
     mode: str = "inprocess"
@@ -271,6 +272,15 @@ def combine_logopinion(verdicts: list[float], median_fallback: float) -> float:
     return 2.0 * p - 1.0
 
 
+def fisher_rao_distance(p, q) -> float:
+    """Fisher-Rao distance between two class-posterior vectors on the
+    probability simplex: d = (2/pi) arccos(sum sqrt(p_i q_i))."""
+    p = np.clip(np.asarray(p, dtype=np.float64), 0.0, None)
+    q = np.clip(np.asarray(q, dtype=np.float64), 0.0, None)
+    bc = float(np.sum(np.sqrt(p * q)))
+    return (2.0 / np.pi) * float(np.arccos(min(1.0, max(0.0, bc))))
+
+
 class AluEnsemble:
     """2M5 judgement clones via the in-process bridge (alias-aware)."""
 
@@ -294,6 +304,13 @@ class AluEnsemble:
             ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
             ctypes.POINTER(ctypes.c_float)]
         lib.lancius_verify_ensemble.restype = ctypes.c_int
+        if hasattr(lib, "lancius_verify_ensemble_probs"):
+            lib.lancius_verify_ensemble_probs.argtypes = [
+                ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            lib.lancius_verify_ensemble_probs.restype = ctypes.c_int
         lib.lancius_verify_cleanup.argtypes = []
         lib.lancius_verify_cleanup.restype = None
         init = lib.lancius_verify_init_shared if shared_clones else lib.lancius_verify_init
@@ -319,15 +336,26 @@ class AluEnsemble:
         median = ctypes.c_double(0.0)
         verdicts = (ctypes.c_double * 8)()
         conf = ctypes.c_float(0.0)
-        rc = self.lib.lancius_verify_ensemble(
-            FAMILY_ID[family], ptr, len(arr), ctypes.byref(median),
-            verdicts, ctypes.byref(conf))
+        probs_list = []
+        if hasattr(self.lib, "lancius_verify_ensemble_probs"):
+            probs_buf = (ctypes.c_double * 40)()
+            rc = self.lib.lancius_verify_ensemble_probs(
+                FAMILY_ID[family], ptr, len(arr), probs_buf,
+                verdicts, ctypes.byref(median))
+            if rc == 0:
+                probs_list = [[float(probs_buf[c * 5 + k]) for k in range(5)]
+                              for c in range(8)]
+        else:
+            rc = self.lib.lancius_verify_ensemble(
+                FAMILY_ID[family], ptr, len(arr), ctypes.byref(median),
+                verdicts, ctypes.byref(conf))
         ms = (time.time() - t0) * 1000.0
         if rc != 0:
             return AluResult(family, None, ms=ms, mode=self.mode)
         vs = [float(v) for v in verdicts]
         return AluResult(family, combine_logopinion(vs, float(median.value)),
-                         verdicts=vs, confidence=float(conf.value),
+                         verdicts=vs, probs=probs_list,
+                         confidence=float(conf.value),
                          ms=ms, mode=self.mode)
 
     def close(self) -> None:
