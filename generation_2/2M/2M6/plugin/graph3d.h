@@ -66,6 +66,12 @@ typedef struct {
     int32_t z;   /* verdict level          [0, Z_RES)     */
 } graph3d_coord_t;
 
+/* Optional in-process verify callback (see graph3d.c). The callback
+ * receives the decoded normalized feature vector and family name and
+ * returns a verdict in [-1, 1]. NULL restores the subprocess path. */
+typedef double (*graph3d_verify_fn)(const double *feat, size_t dim, const char *family, void *ctx);
+void graph3d_set_verify_callback(graph3d_verify_fn fn, void *ctx);
+
 /* ---- Feature → graph mapping ---- */
 
 /* Extract family ID from 65-dim feature vector (coord 58, I7 extension). */
