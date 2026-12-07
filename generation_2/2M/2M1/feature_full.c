@@ -547,6 +547,75 @@ static int claimed_final(const char* text, rat* out){
     if (seglen >= sizeof(buf)) seglen = sizeof(buf) - 1;
     memcpy(buf, seg, seglen);
     buf[seglen] = '\0';
+    /* Grammar-first claimed parse (mirror of _grammar_claimed):
+     * optionally labelled lone number consuming the whole segment.
+     * On any mismatch, fall through to the last-number scan below. */
+    {
+        const char* gp = buf;
+        const char* gend = buf + seglen;
+        while (gp < gend && (*gp==' '||*gp=='\t'||*gp=='\n'||*gp=='\r')) gp++;
+        while (gend > gp && (gend[-1]==' '||gend[-1]=='\t'||gend[-1]=='\n'||gend[-1]=='\r')) gend--;
+        if (gend > gp && gend[-1] == '.') {
+            gend--;
+            while (gend > gp && (gend[-1]==' '||gend[-1]=='\t'||gend[-1]=='\n'||gend[-1]=='\r')) gend--;
+        }
+        const char* q = gp;
+        int nlet = 0;
+        while (q < gend && isalpha((unsigned char)*q) && nlet <= 12) { q++; nlet++; }
+        if (nlet >= 1 && nlet <= 12) {
+            const char* r = q;
+            while (r < gend && (*r==' '||*r=='\t'||*r=='\n'||*r=='\r')) r++;
+            if (r < gend && *r == '=') {
+                gp = r + 1;
+                while (gp < gend && (*gp==' '||*gp=='\t'||*gp=='\n'||*gp=='\r')) gp++;
+            }
+        }
+        int gneg = 0;
+        if (gp < gend && (*gp == '+' || *gp == '-')) { gneg = (*gp == '-'); gp++; }
+        __int128 gnum = 0;
+        int intd = 0;
+        while (gp < gend && isdigit((unsigned char)*gp)) { gnum = gnum * 10 + (*gp - '0'); gp++; intd++; }
+        __int128 gden = 1;
+        int fracd = 0;
+        if (gp < gend && *gp == '.') {
+            gp++;
+            __int128 frac = 0;
+            while (gp < gend && isdigit((unsigned char)*gp)) { frac = frac * 10 + (*gp - '0'); gp++; fracd++; }
+            if (intd == 0 && fracd == 0) gp = gend + 1; /* fail marker via bounds */
+            else {
+                __int128 scale = 1;
+                for (int i = 0; i < fracd; i++) scale *= 10;
+                gnum = gnum * scale + frac;
+                gden = scale;
+            }
+        }
+        if (gp <= gend && intd + fracd > 0 && intd + fracd <= 30) {
+            int gfail = 0;
+            if (gp < gend && *gp == '/') {
+                gp++;
+                long long dv = 0; int dd = 0;
+                while (gp < gend && isdigit((unsigned char)*gp)) { dv = dv * 10 + (*gp - '0'); gp++; dd++; }
+                if (dd == 0 || dv == 0) gfail = 1;
+                else gden *= dv;
+            }
+            int gpercent = 0;
+            while (gp < gend && (*gp==' '||*gp=='\t')) gp++;
+            if (!gfail && gp < gend && *gp == '%') { gpercent = 1; gp++; }
+            else if (!gfail) {
+                int ul = 0;
+                while (gp < gend && isalpha((unsigned char)*gp)) { gp++; ul++; }
+                if (ul > 6) gfail = 1;
+                else if (ul > 0 && gp < gend && *gp == '.') gp++;
+            }
+            while (gp < gend && (*gp==' '||*gp=='\t'||*gp=='\n'||*gp=='\r')) gp++;
+            if (!gfail && gp == gend) {
+                rat gr;
+                gr.n = gneg ? -gnum : gnum;
+                gr.d = gpercent ? gden * 100 : gden;
+                if (rat_norm_(&gr) == 0) { *out = gr; return 0; }
+            }
+        }
+    }
     /* scan number tokens: [-+]?digits[.digits][/digits] */
     int found = 0;
     rat last = rat_int(0);

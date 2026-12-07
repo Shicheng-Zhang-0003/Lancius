@@ -352,6 +352,7 @@ lancius_graph* lancius_graph_load_v2(const char* path) {
         if (rn.weight_elems > 100000000ull) goto fail;
         if (!lancius_dtype_is_valid(rn.dtype)) goto fail;
         if (rn.op > LANCIUS_MODEL_OP_DROPOUT) goto fail;
+        if (!lancius_op_is_persistable((lancius_opcode)rn.op)) goto fail;
         if (rn.dtype != LANCIUS_DTYPE_FP64 && rn.dtype != LANCIUS_DTYPE_INT8 && rn.dtype != LANCIUS_DTYPE_FP32) goto fail;
         // Hostile fix: bound sparse id (DoS via 10M-pointer realloc + O(n^2))
         if (rn.id >= 10000000u) goto fail;
