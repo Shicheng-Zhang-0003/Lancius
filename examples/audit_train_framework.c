@@ -294,6 +294,69 @@ static void test_attention(void) {
     free(q); free(k); free(v); free(w);
 }
 
+
+static void test_fusion(void) {
+    printf("[ops] linear+activation fusion (graph optimizer)\n");
+    double x[12], w1[15], b1[5], w2[10], b2[2], wl[8];
+    fill_rand(x, 12, 606); fill_rand(w1, 15, 707); fill_rand(b1, 5, 808);
+    fill_rand(w2, 10, 909); fill_rand(b2, 2, 111); fill_rand(wl, 8, 222);
+    double out_ref[8] = {0}, out_fused[8] = {0};
+    for (int trial = 0; trial < 2; trial++) {
+        lancius_graph* g = lancius_graph_create();
+        size_t shx[2] = {4, 3}, shw1[2] = {3, 5}, shb1[2] = {1, 5};
+        size_t shw2[2] = {5, 2}, shb2[2] = {1, 2}, shwl[2] = {4, 2};
+        lancius_node* X = bind_input(g, 2, shx, x);
+        lancius_node* W1 = bind_input(g, 2, shw1, w1);
+        lancius_node* B1 = bind_input(g, 2, shb1, b1);
+        lancius_node* W2 = bind_input(g, 2, shw2, w2);
+        lancius_node* B2 = bind_input(g, 2, shb2, b2);
+        lancius_node* WL = bind_input(g, 2, shwl, wl); (void)WL;
+        lancius_node* h1 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, X, W1), B1));
+        lancius_node* out = lancius_gelu(g, lancius_add(g, lancius_matmul(g, h1, W2), B2));
+        int has_fused = 0;
+        if (trial == 1) {
+            lancius_optimize_fusion(g);
+            for (uint32_t i = 0; i < g->node_count; i++)
+                if (g->nodes[i]->op == LANCIUS_OP_LINEAR_TANH || g->nodes[i]->op == LANCIUS_OP_LINEAR_GELU) has_fused = 1;
+        }
+        lancius_schedule* sc = lancius_ir_schedule(g);
+        lancius_arena* ar = lancius_arena_create(16 * 1024 * 1024);
+        int ok = (sc && ar && out);
+        if (ok) {
+            lancius_schedule_execute(sc, ar);
+            if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); ok = 0; }
+            else memcpy(trial == 0 ? out_ref : out_fused, out->runtime_data, 8 * sizeof(double));
+        }
+        CHECK(trial == 0 ? "unfused executes" : "optimizer fuses linear+act patterns", ok && (trial == 0 || has_fused));
+        if (sc) lancius_schedule_destroy(sc);
+        if (ar) lancius_arena_destroy(ar);
+        lancius_graph_destroy(g);
+    }
+    double md = 0.0;
+    for (int i = 0; i < 8; i++) { double d = fabs(out_ref[i] - out_fused[i]); if (d > md) md = d; }
+    printf("    fused-vs-unfused max|diff|=%.3e\n", md);
+    CHECK("fused == unfused forward (tol 1e-9)", md < 1e-9);
+    /* gradcheck through a directly-built fused graph (autodiff decomposes) */
+    {
+        lancius_graph* g = lancius_graph_create();
+        size_t shx[2] = {4, 3}, shw1[2] = {3, 5}, shb1[2] = {1, 5};
+        size_t shw2[2] = {5, 2}, shb2[2] = {1, 2}, shwl[2] = {4, 2};
+        lancius_node* X = bind_input(g, 2, shx, x);
+        lancius_node* W1 = bind_input(g, 2, shw1, w1);
+        lancius_node* B1 = bind_input(g, 2, shb1, b1);
+        lancius_node* W2 = bind_input(g, 2, shw2, w2);
+        lancius_node* B2 = bind_input(g, 2, shb2, b2);
+        lancius_node* WL = bind_input(g, 2, shwl, wl);
+        lancius_node* h1 = lancius_linear_tanh(g, X, W1, B1);
+        lancius_node* out = lancius_linear_gelu(g, h1, W2, B2);
+        lancius_node* loss = weighted_loss(g, out, WL);
+        gc_t c;
+        CHECK("build fused graph", out && gc_init(&c, g, loss) == 0);
+        if (c.tg) CHECK("grad fused linear stack", gc_check(&c, X, x, 12, "fused-x") == 0);
+        gc_free(&c);
+    }
+}
+
 static void test_serialization(void) {
     printf("[ops] v2 serialization round-trip with new ops\n");
     char tmpl[] = "/tmp/lancius_fw_ser_XXXXXX";
@@ -691,6 +754,7 @@ int main(void) {
     test_concat_slice_dropout();
     test_swiglu_rope();
     test_attention();
+    test_fusion();
     test_serialization();
     test_rng_module();
     test_optimizer_scheduler();

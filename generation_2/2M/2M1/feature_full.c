@@ -111,7 +111,7 @@ enum {
     A_ARITHMETIC=0, A_ARITH_SERIES, A_BINOMIAL, A_CHAIN, A_DEFINT,
     A_DIFFSQ, A_DOT, A_GCD, A_GAUSS, A_GEOM, A_LINEAR, A_DET2,
     A_MODPOW, A_PST, A_POWER, A_PRODUCT, A_QUAD, A_QUOTIENT,
-    A_SLOPE, A_SUBS, A_CUBES, A_POLYVEC, A_COUNT
+    A_SLOPE, A_SUBS, A_CUBES, A_POLYVEC, A_POLYCREATE, A_COUNT
 };
 static const char* ALGO_NAMES[A_COUNT] = {
     "arithmetic","arithmetic_series","binomial_expand","chain_rule",
@@ -119,11 +119,11 @@ static const char* ALGO_NAMES[A_COUNT] = {
     "euclid_gcd","gauss_2x2","geometric_series","linear_solve",
     "matrix_det_2x2","mod_pow_fast","perfect_square_trinomial",
     "power_rule","product_rule","quadratic_formula","quotient_rule",
-    "slope_from_points","substitution_system","sum_of_cubes","poly_vector_zero"
+    "slope_from_points","substitution_system","sum_of_cubes","poly_vector_zero","poly_vector_create"
 };
 /* I7 family id per algorithm (algebra0 calculus1 linear2 number3 prob4 comb5 geom6 logic7) */
 static const int ALGO_FAM[A_COUNT] = {
-    0,0,0,1,1,0,2,3,2,0,0,2,3,0,1,1,0,1,0,0,0,0
+    0,0,0,1,1,0,2,3,2,0,0,2,3,0,1,1,0,1,0,0,0,0,0
 };
 /* numeric-final (acceptable) step index sets are handled per-algo in
  * acceptable computation below; A_COUNT entries, -1 = unverifiable */
@@ -387,6 +387,13 @@ static int algo_steps(int algo, const rat* P, rat* S, int* nsteps){
                 if (rat_sub(&t, negb, sqnum) != 0 || rat_div(&S[n++], t, twoa) != 0) return 1;
             }
         }
+        break; }
+    case A_POLYCREATE: {
+        /* P[0]=t0 (unused here), P[1]=distinct flag. Steps are the
+         * expected evaluations (all zero); the entry branch builds
+         * the candidate-dependent rep from the parsed vector. */
+        S[n++] = rat_int(0); S[n++] = rat_int(0);
+        if (P[1].n != 0) S[n++] = rat_int(0);
         break; }
     default:
         return -2;
@@ -892,6 +899,31 @@ static int parse_params(int algo, const char* problem, const char* lower, rat* P
         if (rat_eq(v[0], v[2])) return -1;
         P[0]=v[0]; P[1]=v[1]; P[2]=v[2]; P[3]=v[3];
         return 0; }
+    case A_POLYCREATE: {
+        /* Prescribed root t0 (or x0) + optional distinctness requirement.
+         * Mirror of the Python parse_params branch. */
+        int found = 0;
+        for (int vi = 0; vi < 2 && !found; vi++) {
+            char varc = vi == 0 ? 't' : 'x';
+            const char* s2 = lower;
+            while ((s2 = strchr(s2, varc)) != NULL) {
+                const char* q = s2 + 1;
+                while (*q==' '||*q=='\t'||*q=='\n'||*q=='\r') q++;
+                if (*q == '=') {
+                    q++;
+                    while (*q==' '||*q=='\t'||*q=='\n'||*q=='\r') q++;
+                    rat v; const char* qq = q;
+                    if (parse_rat_token(&qq, &v) == 0) { P[0] = v; found = 1; break; }
+                }
+                s2++;
+            }
+        }
+        if (!found) return -1;
+        P[1] = rat_int(0);
+        if (ci_contains(lower, "not the same") || ci_contains(lower, "different") ||
+            ci_contains(lower, "distinct") || ci_contains(lower, "not identical"))
+            P[1] = rat_int(1);
+        return 0; }
     case A_POLYVEC: {
         /* '<p(t), q(t)>' exactly two expanded components, degree <= 2,
          * coeffs [+-]?digits[/digits], variable t or x (mirror
@@ -1078,6 +1110,7 @@ static const kw_t KW_TABLE[] = {
     {A_GEOM, {"geometric series",NULL}},
     {A_ARITH_SERIES, {"arithmetic series",NULL}},
     {A_SUBS, {"substitution","system of equations",NULL}},
+    {A_POLYCREATE, {"create a","create","construct","new vector","your own","make a vector",NULL}},
     {A_POLYVEC, {"vector <","vector<","entire vector","zero vector","zeroes at","zero at",NULL}},
 };
 #define N_KW (sizeof(KW_TABLE)/sizeof(KW_TABLE[0]))
@@ -1091,6 +1124,196 @@ static int match_algorithm(const char* lower){
         if (score > best_score) { best_score = score; best = KW_TABLE[t].algo; }
     }
     return best;
+}
+
+
+/* ---- candidate polynomial-vector parser (poly_vector_create) ----
+ * Recursive descent mirroring _parse_poly_expr in feature_extractor.py:
+ * expr := term (('+'|'-') term)*; term := factor (factor)* with implicit
+ * multiplication; factor := number | var[^exp] | '(' expr ')' [^exp].
+ * Coefficients are (a,b,c) for t^2, t, 1; degree > 2 fails. */
+typedef struct { const char* p; const char* end; } pcur_t;
+static void pc_skip(pcur_t* c) {
+    while (c->p < c->end && (*c->p==' '||*c->p=='\t'||*c->p=='\n'||*c->p=='\r')) c->p++;
+}
+static int pc_peek(pcur_t* c) {
+    pc_skip(c);
+    return c->p < c->end ? (unsigned char)*c->p : 0;
+}
+static int poly_mul3(const rat* p, const rat* q, rat* r) {
+    rat pd[3] = {p[2], p[1], p[0]};
+    rat qd[3] = {q[2], q[1], q[0]};
+    rat acc[5];
+    for (int i = 0; i < 5; i++) acc[i] = rat_int(0);
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) {
+            rat t;
+            if (rat_mul(&t, pd[i], qd[j]) != 0) return -1;
+            if (rat_add(&acc[i+j], acc[i+j], t) != 0) return -1;
+        }
+    if (acc[3].n != 0 || acc[4].n != 0) return -1;
+    r[0] = acc[2]; r[1] = acc[1]; r[2] = acc[0];
+    return 0;
+}
+static int pc_expr(pcur_t* c, rat out[3]);
+static int pc_power(pcur_t* c, rat base[3], rat out[3]) {
+    pc_skip(c);
+    if (c->p < c->end && *c->p == '^') {
+        c->p++;
+        pc_skip(c);
+        if (c->p >= c->end || *c->p < '0' || *c->p > '2') return -1;
+        int e = *c->p - '0'; c->p++;
+        if (e == 0) { out[0]=rat_int(0); out[1]=rat_int(0); out[2]=rat_int(1); return 0; }
+        if (e == 1) { out[0]=base[0]; out[1]=base[1]; out[2]=base[2]; return 0; }
+        return poly_mul3(base, base, out);
+    }
+    out[0]=base[0]; out[1]=base[1]; out[2]=base[2];
+    return 0;
+}
+static int pc_factor(pcur_t* c, rat out[3]) {
+    int ch = pc_peek(c);
+    if (ch == '(') {
+        c->p++;
+        rat inner[3];
+        if (pc_expr(c, inner) != 0) return -1;
+        pc_skip(c);
+        if (c->p >= c->end || *c->p != ')') return -1;
+        c->p++;
+        return pc_power(c, inner, out);
+    }
+    int lc = tolower(ch);
+    if (lc == 't' || lc == 'x') {
+        c->p++;
+        rat base[3] = {rat_int(0), rat_int(1), rat_int(0)};
+        return pc_power(c, base, out);
+    }
+    if (isdigit(ch) || ch == '.') {
+        __int128 num = 0;
+        int intd = 0;
+        while (c->p < c->end && isdigit((unsigned char)*c->p)) { num = num * 10 + (*c->p - '0'); c->p++; intd++; }
+        __int128 den = 1;
+        int fracd = 0;
+        if (c->p < c->end && *c->p == '.') {
+            c->p++;
+            __int128 frac = 0;
+            while (c->p < c->end && isdigit((unsigned char)*c->p)) { frac = frac * 10 + (*c->p - '0'); c->p++; fracd++; }
+            if (intd == 0 && fracd == 0) return -1;
+            __int128 scale = 1;
+            for (int i = 0; i < fracd; i++) scale *= 10;
+            num = num * scale + frac;
+            den = scale;
+        }
+        if (intd == 0 && fracd == 0) return -1;
+        if (c->p < c->end && *c->p == '/') {
+            const char* save = c->p;
+            c->p++;
+            long long dv = 0; int dd = 0;
+            while (c->p < c->end && isdigit((unsigned char)*c->p)) { dv = dv * 10 + (*c->p - '0'); c->p++; dd++; }
+            if (dd == 0) c->p = save;
+            else {
+                if (dv == 0) return -1;
+                den *= dv;
+            }
+        }
+        rat v; v.n = num; v.d = den;
+        if (rat_norm_(&v) != 0) return -1;
+        out[0] = rat_int(0); out[1] = rat_int(0); out[2] = v;
+        return 0;
+    }
+    return -1;
+}
+static int pc_term(pcur_t* c, rat out[3]) {
+    rat acc[3];
+    if (pc_factor(c, acc) != 0) return -1;
+    for (;;) {
+        int ch = pc_peek(c);
+        if (ch == '*') {
+            c->p++;
+            rat f[3]; if (pc_factor(c, f) != 0) return -1;
+            rat nxt[3]; if (poly_mul3(acc, f, nxt) != 0) return -1;
+            acc[0]=nxt[0]; acc[1]=nxt[1]; acc[2]=nxt[2];
+        } else if (ch == '(' || ch == 't' || ch == 'x' || ch == 'T' || ch == 'X' || isdigit(ch) || ch == '.') {
+            rat f[3]; if (pc_factor(c, f) != 0) return -1;
+            rat nxt[3]; if (poly_mul3(acc, f, nxt) != 0) return -1;
+            acc[0]=nxt[0]; acc[1]=nxt[1]; acc[2]=nxt[2];
+        } else break;
+    }
+    out[0]=acc[0]; out[1]=acc[1]; out[2]=acc[2];
+    return 0;
+}
+static int pc_expr(pcur_t* c, rat out[3]) {
+    /* optional leading sign applies via first term's factor sign handling:
+     * grammar here mirrors Python where sign is part of expr loop; a
+     * leading '-' negates the whole first term. */
+    int neg = 0;
+    pc_skip(c);
+    if (c->p < c->end && (*c->p == '+' || *c->p == '-')) { neg = (*c->p == '-'); c->p++; }
+    rat acc[3];
+    if (pc_term(c, acc) != 0) return -1;
+    if (neg) { acc[0].n = -acc[0].n; acc[1].n = -acc[1].n; acc[2].n = -acc[2].n; }
+    for (;;) {
+        int ch = pc_peek(c);
+        if (ch != '+' && ch != '-') break;
+        c->p++;
+        rat term[3];
+        if (pc_term(c, term) != 0) return -1;
+        if (ch == '+') {
+            for (int i = 0; i < 3; i++) if (rat_add(&acc[i], acc[i], term[i]) != 0) return -1;
+        } else {
+            for (int i = 0; i < 3; i++) { term[i].n = -term[i].n; if (rat_add(&acc[i], acc[i], term[i]) != 0) return -1; }
+        }
+    }
+    out[0]=acc[0]; out[1]=acc[1]; out[2]=acc[2];
+    return 0;
+}
+static int parse_vec_segment(const char* seg, const char* seg_end, rat comps[2][3]) {
+    /* split top-level commas into exactly 2 parts, parse each fully */
+    const char* comma = NULL;
+    int depth = 0;
+    for (const char* q = seg; q < seg_end; q++) {
+        if (*q == '(') depth++;
+        else if (*q == ')') { depth--; if (depth < 0) return -1; }
+        else if (*q == ',' && depth == 0) { if (comma) return -1; comma = q; }
+    }
+    if (!comma || depth != 0) return -1;
+    const char* bounds[2][2] = {{seg, comma}, {comma + 1, seg_end}};
+    for (int i = 0; i < 2; i++) {
+        pcur_t c; c.p = bounds[i][0]; c.end = bounds[i][1];
+        if (pc_expr(&c, comps[i]) != 0) return -1;
+        pc_skip(&c);
+        if (c.p != c.end) return -1;
+    }
+    return 0;
+}
+static int parse_candidate_vector_c(const char* cand, rat comps[2][3]) {
+    /* bracketed segments, last to first */
+    const char* starts[16];
+    int ns = 0;
+    for (const char* q = cand; *q; q++) {
+        if (*q == '<' && ns < 16) starts[ns++] = q;
+    }
+    for (int i = ns - 1; i >= 0; i--) {
+        const char* gt = strchr(starts[i] + 1, '>');
+        if (!gt) continue;
+        int bad = 0;
+        for (const char* q = starts[i] + 1; q < gt; q++) if (*q == '<') { bad = 1; break; }
+        if (bad) continue;
+        if (parse_vec_segment(starts[i] + 1, gt, comps) == 0) return 0;
+    }
+    /* unbracketed: segment after the last 'final answer:' marker */
+    const char* last = NULL;
+    const char* scan = cand;
+    const char* fa;
+    while ((fa = ci_find(scan, "final answer")) != NULL) {
+        const char* q = fa + 12;
+        while (*q==' '||*q=='\t') q++;
+        if (*q == ':') last = q + 1;
+        scan = fa + 12;
+    }
+    if (last) {
+        if (parse_vec_segment(last, last + strlen(last), comps) == 0) return 0;
+    }
+    return -1;
 }
 
 /* ---------------- main entry ---------------- */
@@ -1143,7 +1366,7 @@ int lancius_extract_features(const char* problem, const char* candidate,
     int fam_id = ALGO_FAM[algo];
 
     if (!have_params) {
-        if (algo == A_POLYVEC) {
+        if (algo == A_POLYVEC || algo == A_POLYCREATE) {
             /* Python probe path: empty structure_keys -> struct_ok=1
              * even on the undecidable row (coord50=1, unlike other
              * algos' withheld-structure fail-closed row). */
@@ -1169,6 +1392,48 @@ int lancius_extract_features(const char* problem, const char* candidate,
     if (src == -2) return -2;
     if (src != 0) {
         put_failclosed(out65, fam_id, mu, sd);
+        return 0;
+    }
+
+    if (algo == A_POLYCREATE) {
+        rat comps[2][3];
+        double raw[65];
+        for (int i = 0; i < 65; i++) raw[i] = 0.0;
+        raw[58] = (double)fam_id;
+        raw[59] = 1.0;
+        raw[61] = 1.0;
+        if (parse_candidate_vector_c(candidate, comps) != 0) {
+            /* unparseable construction: all-missing rep, empty structure */
+            raw[50] = 1.0; raw[55] = 1.0;
+        } else {
+            rat t0 = P[0];
+            rat t02, e0, e1, tmp;
+            if (rat_mul(&t02, t0, t0) != 0) return -2;
+            if (rat_mul(&tmp, comps[0][0], t02) != 0 ||
+                rat_mul(&e0, comps[0][1], t0) != 0 ||
+                rat_add(&e0, e0, comps[0][2]) != 0 ||
+                rat_add(&e0, tmp, e0) != 0) return -2;
+            if (rat_mul(&tmp, comps[1][0], t02) != 0 ||
+                rat_mul(&e1, comps[1][1], t0) != 0 ||
+                rat_add(&e1, e1, comps[1][2]) != 0 ||
+                rat_add(&e1, tmp, e1) != 0) return -2;
+            int distinct_ok = 1;
+            if (P[1].n != 0)
+                distinct_ok = !(rat_eq(comps[0][0], comps[1][0]) &&
+                                rat_eq(comps[0][1], comps[1][1]) &&
+                                rat_eq(comps[0][2], comps[1][2]));
+            int final_exact = (P[1].n != 0) ? distinct_ok : (e1.n == 0);
+            int any_wrong = (e0.n != 0) || (e1.n != 0) || !distinct_ok;
+            raw[50] = 1.0;
+            raw[53] = final_exact ? 1.0 : 0.0;
+            raw[57] = any_wrong ? 1.0 : 0.0;
+        }
+        for (int i = 0; i < 65; i++) {
+            double v = (raw[i] - mu[i]) / sd[i];
+            if (v > 8.0) v = 8.0;
+            if (v < -8.0) v = -8.0;
+            out65[i] = v;
+        }
         return 0;
     }
 
