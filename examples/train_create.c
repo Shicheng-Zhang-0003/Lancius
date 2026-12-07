@@ -252,6 +252,7 @@ static void tgraph_build(model* m){
     lancius_node* z3=lancius_add(TG_FWD,lancius_matmul(TG_FWD,h2,NW3),NB3);
     NLOSS=lancius_mse(TG_FWD,z3,NT);
     if(!h1||!h2||!z3||!NLOSS) die("loss");
+    lancius_optimize_fusion(TG_FWD); /* fuse linear+act (clone decomposes) */
     TG = lancius_ir_autodiff(TG_FWD, NLOSS); if(!TG) die("autodiff");
     BS = lancius_ir_schedule(TG->graph);     if(!BS) die("bwd sched");
 }
@@ -520,6 +521,7 @@ static int export_lancius(const model* m, const char* path, size_t rows,
     if (!h1 || !h2 || !z3) {
         lancius_graph_destroy(g); free(W1f);free(b1f);free(W3f);free(b3f); return -1;
     }
+    lancius_optimize_fusion(g);
     int rc = lancius_graph_save(g, path);
     if (rc != 0) fprintf(stderr, "lancius_graph_save failed: %s\n",
                          lancius_error_string(lancius_get_error()));

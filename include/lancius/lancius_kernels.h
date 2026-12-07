@@ -81,6 +81,8 @@ void kernel_attention_bwd_v(double* out, const double* grad, const double* q, co
 void kernel_gqa_bwd_q(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim);
 void kernel_gqa_bwd_k(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim);
 void kernel_gqa_bwd_v(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim);
+void kernel_linear_tanh(double* out, const double* a, const double* w, const double* bias, size_t M, size_t K, size_t N);
+void kernel_linear_gelu(double* out, const double* a, const double* w, const double* bias, size_t M, size_t K, size_t N);
 void kernel_layernorm_bwd(double* dx, const double* grad, const double* x, const double* gamma, size_t num_instances, size_t hidden_size, double eps);
 void kernel_layernorm_bwd_gamma(double* dgamma, const double* grad, const double* x, const double* gamma, size_t num_instances, size_t hidden_size, double eps);
 void kernel_layernorm_bwd_beta(double* dbeta, const double* grad, size_t num_instances, size_t hidden_size);
