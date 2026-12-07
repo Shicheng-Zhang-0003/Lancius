@@ -189,6 +189,18 @@ static const char *GRAPH3D_FAMILY_NAMES[GRAPH3D_Y_RES] = {
     "probability", "combinatorics", "geometry", "logic"
 };
 
+/* In-process verify callback (optional): when set, run_verify_at_coord
+ * calls the host instead of spawning the 2M2 CPU binary per sample
+ * (~1-2s subprocess -> ~60ms judge call). Set env
+ * LANCIUS_GRAPH3D_SUBPROCESS=1 to force the subprocess path. */
+typedef double (*graph3d_verify_fn)(const double *feat, size_t dim, const char *family, void *ctx);
+static graph3d_verify_fn g_verify_fn = NULL;
+static void *g_verify_ctx = NULL;
+void graph3d_set_verify_callback(graph3d_verify_fn fn, void *ctx) {
+    g_verify_fn = fn;
+    g_verify_ctx = ctx;
+}
+
 static double run_verify_at_coord(const graph3d_coord_t *coord,
                                   const double *feat, size_t feat_dim,
                                   float *confidence_out) {
@@ -201,6 +213,14 @@ static double run_verify_at_coord(const graph3d_coord_t *coord,
     int fam_idx = coord->y;
     if (fam_idx < 0) fam_idx = 0;
     if (fam_idx >= GRAPH3D_Y_RES) fam_idx = GRAPH3D_Y_RES - 1;
+
+    if (g_verify_fn && !getenv("LANCIUS_GRAPH3D_SUBPROCESS")) {
+        double v = g_verify_fn(local_feat, 65, GRAPH3D_FAMILY_NAMES[fam_idx], g_verify_ctx);
+        if (v > 1.0) v = 1.0;
+        if (v < -1.0) v = -1.0;
+        if (confidence_out) *confidence_out = fabsf((float)v);
+        return v;
+    }
 
     /* Write feature batch (pid + coord keeps concurrent hosts separate) */
     char vec_path[512];
