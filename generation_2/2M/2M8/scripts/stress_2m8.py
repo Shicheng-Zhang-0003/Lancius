@@ -160,9 +160,13 @@ def main() -> int:
     ])
     text, _m, res = turn(fake, "now, CREATE a new vector which zeroes at t = 5",
                          store)
-    check("wrong construction revised under self-check, still UNVERIFIABLE",
-          res["status"] == "unverifiable" and res["rounds"] == 2
-          and "t^2 - 25" in text and store == [], f"res={res}")
+    # R6: the revised construction is now genuinely verified by the
+    # poly_vector_create checker (accepted + stored), not merely
+    # self-checked and released as unverifiable.
+    check("wrong construction revised under self-check, then ACCEPTED",
+          res["status"] == "accepted" and res["rounds"] == 2
+          and "t^2 - 25" in text and len(store) == 1
+          and store[0]["source"] == "fde", f"res={res} store={store}")
 
     print("\n[7] conversational turn bypasses the cycle")
     store = []
