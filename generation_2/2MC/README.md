@@ -143,7 +143,7 @@ inputs with the set's statistics.
 
 | Phase | Deliverable | Exit gate |
 |---|---|---|
-| **2MC1** | Bottleneck ablation report; augmented-row format spec + corpus generator v1 (covered algos as controls); per-set mu/sd tooling | Ablation confirms context-bit dominance; generator reproduces sparse targets bit-exactly when content block zeroed |
+| **2MC1** | Bottleneck ablation report; augmented-row format spec + corpus generator v1 (covered algos as controls); per-set mu/sd tooling; **creation-only 30.1M pooled-I7 model trained 2026-12-07** (masked MSE 0.082–0.137/family — see `2MC1/README.md`) | Ablation confirms context-bit dominance; generator reproduces sparse targets bit-exactly when content block zeroed |
 | **2MC2** | Construction grammar: `poly_vector_create` checker (factored+expanded parser, eval/distinctness steps) in Python extractor + `feature_full.c`; grammar corpus families | Bit-exact batteries; live judge/checker accepts valid constructions, rejects `<t-5, 1>`-class defects |
 | **2MC3** | Creation v2 training (regression + classifier variant) on augmented corpus; stress harness `stress_creation_2mc.py` | All gates above on held-out splits, per family |
 | **2MC4** | FDE integration in a 2M8-lineage solver: creation-ranked generative cycles, checker-accepted constructions; live replay of the 2026-12-06 transcript battery | Transcript cases pass live; raw-creation stress (2M6-style battery) ≥ prior baselines with 0 false accepts |

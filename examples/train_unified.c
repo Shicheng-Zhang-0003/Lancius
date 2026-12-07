@@ -568,6 +568,7 @@ static int load_state(const char* path, model* m, double* mu, double* sd,
     } else { bs=INFINITY; bc=INFINITY; lam=LAMBDA_CREATE; }
     fclose(f);
     g_step=(size_t)st; *step=st; *best_prim=bp; rng_state=rs;
+    m->T_valid=0;   /* weights replaced: cached transposes are stale */
     if (best_sec) *best_sec=bs;
     if (best_create) *best_create=bc;
     if (isfinite(lam) && lam >= 0.0) m->lam = lam;

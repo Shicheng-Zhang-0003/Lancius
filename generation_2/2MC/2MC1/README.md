@@ -1,9 +1,10 @@
 # 2MC1 — bottleneck ablation + augmented-row format + corpus v1
 
 First executable phase of the 2MC track (see `../README.md` for the
-track plan, principles, and gates). No new models are trained here;
-this phase produces the measurements and the data format everything
-else stands on.
+track plan, principles, and gates). This phase produces the
+measurements and the data format everything else stands on — and,
+as of 2026-12-07, the first trained 2MC1 model: a single pooled
+I7 creation-only model in the 30M parameter class (below).
 
 ## Tasks
 
@@ -78,3 +79,59 @@ the creation models read predicate context bits, not content.
 Coord 55 (undecidable) is the single largest carrier, coord 50
 (struct-ok) second. This is the quantitative justification for
 the augmented content representation in 2MC2+.
+
+## Trained model (2026-12-07): 2MC1 creation-only, 30M class
+
+One unified model over pooled I7, trained **fully on mathematical
+creation** (`train_create --inpaint`: masked coords 53/57/61 recreated
+from context — no judge head, no classification loss):
+
+| Item | Value |
+|---|---|
+| Architecture | 65 → 4096 (tanh) → 7168 (tanh) → 65 (linear) |
+| Parameters | **30,103,617** (`65·4096+4096+4096·7168+7168+7168·65+65`) |
+| Corpus | full pooled I7 X, all 8 families (`corpus_pooled/`, via `scripts/prepare_corpus_2mc1.py`): train 212,644 / val 39,867 / test 13,287 rows; family conditioned via coord 58 |
+| Training | batch 256, lr 0.02 warmup+cosine, SGDM 0.9, wd 1e-4, clip 5.0, seed 20261207, 3 epochs (2,490 steps) |
+| Checkpoint selection | best val MSE at epoch 1 (step 830): 0.00520164; epochs 2–3 tied within the 0.1% floor (0.00519982 / 0.00519957) |
+| Final test (best) | MSE 0.005121, MAE 0.01138, within-0.01 0.9680 |
+| Export | `models/create_2mc1.lancius` (raw-in/raw-out, normalization + masking folded); verify-lancius maxrel 5.3e-15 |
+| Artifacts | `training_create_pooled/{best,last}.bin`, `training_create_2mc1.log` |
+
+Enabling fix during this run: `kernel_matmul` gained column-panel
+blocking + 8-row register blocking (`src/math/lancius_kernels.c`) —
+per-element k-ascending accumulation order is unchanged, probe-verified
+bit-identical across shapes and thread counts; also fixed a stale
+transpose-cache bug in the three flagship trainers' `load_state`
+(found via the export verify gate, maxrel 7e-3 → 5.3e-15).
+
+Per-family held-out evaluation (`scripts/eval_creation_2mc1.py`,
+I7 test splits; masked MSE over coords 53/57/61 in raw units):
+
+| family | maskMSE | fullMSE | oracle-agree | bacc | false-valid | bacc (ctx-shuffled) |
+|---|---|---|---|---|---|---|
+| algebra | 0.0976 | 0.00450 | 0.919 | 0.933 | 0.056 | 0.508 |
+| calculus | 0.1240 | 0.00572 | 0.848 | 0.892 | 0.133 | 0.508 |
+| linear_algebra | 0.1296 | 0.00598 | 0.840 | 0.879 | 0.148 | 0.504 |
+| number_theory | 0.1153 | 0.00532 | 0.875 | 0.910 | 0.110 | 0.505 |
+| probability | 0.1199 | 0.00554 | 0.826 | 0.890 | 0.103 | 0.488 |
+| combinatorics | 0.1365 | 0.00630 | 0.803 | 0.858 | 0.172 | 0.562 |
+| geometry | 0.0817 | 0.00377 | 0.951 | 0.949 | 0.033 | 0.523 |
+| logic | 0.1159 | 0.00535 | 0.923 | 0.941 | 0.066 | 0.433 |
+
+Honest reading: a single 30.1M creation-only model matches the
+per-family 19.4M creation fleet's masked-MSE range at a quarter of
+the total parameters — but it remains context-prior driven on sparse
+rows (permutation control collapses balanced-acc to ~0.5, as the
+ablation predicted). Content conditioning (augmented rows) is still
+the open 2MC2+ step; creation here remains advisory, never acceptance.
+
+Reproduce:
+```bash
+python3 generation_2/2MC/2MC1/scripts/prepare_corpus_2mc1.py
+./build/bin/train_create generation_2/2MC/2MC1/corpus_pooled 4096 7168 3 256 \
+  --seed 20261207 --lr 0.02 --inpaint --cores 18 \
+  --save-dir generation_2/2MC/2MC1/training_create_pooled \
+  --export-lancius generation_2/2MC/2MC1/models/create_2mc1.lancius \
+  --lancius-rows 128 --verify-lancius
+python3 generation_2/2MC/2MC1/scripts/eval_creation_2mc1.py
+```
