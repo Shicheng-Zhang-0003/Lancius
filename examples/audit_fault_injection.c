@@ -134,7 +134,9 @@ int main(void) {
     lancius_training_graph* tg = lancius_ir_autodiff(g2, loss);
     /* R3-2: batched-matmul backward is exact via the batched transpose
      * (finite-diff ~1e-10 in audit_train_bwd); fail-loud would now be the
-     * lie. A still-unsupported op (GQA) must keep failing loud. */
+     * lie. Training-framework update: GQA backward is now implemented
+     * (finite-diff ~1e-10 in audit_train_framework); KV-cache ops remain
+     * the fail-loud boundary. */
     EXPECT_NOT_NULL(tg, "batched matmul backward succeeds (exact VJP)");
     if (tg) lancius_training_graph_destroy(tg);
     lancius_node* gq = lancius_input_3d(g2, 2, 4, 4);
@@ -143,7 +145,8 @@ int main(void) {
     lancius_node* ga = lancius_gqa(g2, gq, gk, gv, 4, 2);
     lancius_node* gloss = ga ? lancius_sum(g2, ga) : NULL;
     lancius_training_graph* tg2 = gloss ? lancius_ir_autodiff(g2, gloss) : NULL;
-    EXPECT_NULL(tg2, "gqa backward still fails loudly (returns NULL)");
+    EXPECT_NOT_NULL(tg2, "gqa backward succeeds (exact VJP, framework update)");
+    if (tg2) lancius_training_graph_destroy(tg2);
     lancius_graph_destroy(g2);
 
     printf("\n[3/4] Loader Hardening (Phase 201 fix)\n");

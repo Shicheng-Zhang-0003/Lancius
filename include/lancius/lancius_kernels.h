@@ -62,6 +62,25 @@ void kernel_gqa(double* out, const double* q, const double* k, const double* v, 
  * inputs) with the same eps/degenerate contracts as forward. NaN
  * propagates; degenerate denominators report NUMERICAL with zeroed outs. */
 void kernel_gelu_bwd(double* out, const double* grad, const double* x, size_t elements);
+void kernel_exp(double* out, const double* in, size_t elements);
+void kernel_log(double* out, const double* in, size_t elements);
+void kernel_sigmoid(double* out, const double* in, size_t elements);
+void kernel_exp_bwd(double* out, const double* grad, const double* y, size_t elements);
+void kernel_log_bwd(double* out, const double* grad, const double* x, size_t elements);
+void kernel_sigmoid_bwd(double* out, const double* grad, const double* y, size_t elements);
+void kernel_slice(double* out, const double* in, const size_t* in_shape, const size_t* out_shape, uint8_t ndim, uint32_t axis, uint32_t start);
+void kernel_slice_bwd(double* out, const double* grad, const size_t* full_shape, const size_t* slice_shape, uint8_t ndim, uint32_t axis, uint32_t start);
+void kernel_dropout(double* out, const double* in, size_t elements, double p, uint64_t seed);
+void kernel_dropout_bwd(double* out, const double* grad, size_t elements, double p, uint64_t seed);
+void kernel_swiglu_bwd_gate(double* out, const double* grad, const double* gate, const double* up, size_t elements);
+void kernel_swiglu_bwd_up(double* out, const double* grad, const double* gate, const double* up, size_t elements);
+void kernel_rope_bwd(double* out, const double* grad, const double* x, size_t batch_size, size_t seq_len, size_t n_heads, size_t head_dim, int pos_offset);
+void kernel_attention_bwd_q(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_attention_bwd_k(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_attention_bwd_v(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_gqa_bwd_q(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim);
+void kernel_gqa_bwd_k(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim);
+void kernel_gqa_bwd_v(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim);
 void kernel_layernorm_bwd(double* dx, const double* grad, const double* x, const double* gamma, size_t num_instances, size_t hidden_size, double eps);
 void kernel_layernorm_bwd_gamma(double* dgamma, const double* grad, const double* x, const double* gamma, size_t num_instances, size_t hidden_size, double eps);
 void kernel_layernorm_bwd_beta(double* dbeta, const double* grad, size_t num_instances, size_t hidden_size);

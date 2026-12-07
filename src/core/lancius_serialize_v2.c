@@ -351,7 +351,7 @@ lancius_graph* lancius_graph_load_v2(const char* path) {
         if (rn.input_count > 16u) goto fail;
         if (rn.weight_elems > 100000000ull) goto fail;
         if (!lancius_dtype_is_valid(rn.dtype)) goto fail;
-        if (rn.op > LANCIUS_MODEL_OP_GELU_BWD) goto fail;
+        if (rn.op > LANCIUS_MODEL_OP_DROPOUT) goto fail;
         if (rn.dtype != LANCIUS_DTYPE_FP64 && rn.dtype != LANCIUS_DTYPE_INT8 && rn.dtype != LANCIUS_DTYPE_FP32) goto fail;
         // Hostile fix: bound sparse id (DoS via 10M-pointer realloc + O(n^2))
         if (rn.id >= 10000000u) goto fail;
@@ -385,6 +385,13 @@ lancius_graph* lancius_graph_load_v2(const char* path) {
         lancius_node* in1 = rn.input_count > 1 ? map_get(&map, in_ids[1]) : NULL;
         lancius_node* in2 = rn.input_count > 2 ? map_get(&map, in_ids[2]) : NULL;
 
+        lancius_node* concat_ins[16];
+        uint32_t concat_n = 0;
+        if (rn.op == LANCIUS_MODEL_OP_CONCAT) {
+            if (rn.input_count > 16) goto fail;
+            for (uint32_t _j = 0; _j < rn.input_count; _j++) concat_ins[_j] = map_get(&map, in_ids[_j]);
+            concat_n = rn.input_count;
+        }
         free(in_ids);
         in_ids = NULL;
 
@@ -558,6 +565,36 @@ break;
 
             case LANCIUS_MODEL_OP_MSE:
                 n = lancius_mse(g, in0, in1);
+                break;
+
+            case LANCIUS_MODEL_OP_DIV:
+                n = lancius_div(g, in0, in1);
+                break;
+
+            case LANCIUS_MODEL_OP_EXP:
+                n = lancius_exp(g, in0);
+                break;
+
+            case LANCIUS_MODEL_OP_LOG:
+                n = lancius_log(g, in0);
+                break;
+
+            case LANCIUS_MODEL_OP_SIGMOID:
+                n = lancius_sigmoid(g, in0);
+                break;
+
+            case LANCIUS_MODEL_OP_CONCAT:
+                if (rn.axes[0] >= 4u) goto fail;
+                n = lancius_concat(g, (const lancius_node* const*)concat_ins, concat_n, rn.axes[0]);
+                break;
+
+            case LANCIUS_MODEL_OP_SLICE:
+                if (rn.axes[0] >= 4u) goto fail;
+                n = lancius_slice(g, in0, rn.axes[0], rn.axes[1], rn.axes[2]);
+                break;
+
+            case LANCIUS_MODEL_OP_DROPOUT:
+                n = lancius_dropout(g, in0, rn.attr, ((uint64_t)rn.meta[1] << 32) | (uint64_t)rn.meta[0]);
                 break;
 
             case LANCIUS_MODEL_OP_ROPE:

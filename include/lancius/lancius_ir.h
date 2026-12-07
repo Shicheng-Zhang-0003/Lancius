@@ -53,7 +53,30 @@ typedef enum {
     LANCIUS_OP_GELU_BWD,
     /* Embedding backward (scatter-add into weight grad).  Appended;
      * prior ids unchanged.  Training artifact, never persisted. */
-    LANCIUS_OP_EMBEDDING_BWD
+    LANCIUS_OP_EMBEDDING_BWD,
+    /* Training-framework ops (appended; prior ids unchanged). Forward
+     * ops persist; _BWD ops are training artifacts, never persisted. */
+    LANCIUS_OP_DIV,
+    LANCIUS_OP_EXP,
+    LANCIUS_OP_LOG,
+    LANCIUS_OP_SIGMOID,
+    LANCIUS_OP_CONCAT,
+    LANCIUS_OP_SLICE,
+    LANCIUS_OP_DROPOUT,
+    LANCIUS_OP_EXP_BWD,
+    LANCIUS_OP_LOG_BWD,
+    LANCIUS_OP_SIGMOID_BWD,
+    LANCIUS_OP_SLICE_BWD,
+    LANCIUS_OP_DROPOUT_BWD,
+    LANCIUS_OP_SWIGLU_BWD_GATE,
+    LANCIUS_OP_SWIGLU_BWD_UP,
+    LANCIUS_OP_ROPE_BWD,
+    LANCIUS_OP_ATTENTION_BWD_Q,
+    LANCIUS_OP_ATTENTION_BWD_K,
+    LANCIUS_OP_ATTENTION_BWD_V,
+    LANCIUS_OP_GQA_BWD_Q,
+    LANCIUS_OP_GQA_BWD_K,
+    LANCIUS_OP_GQA_BWD_V
 } lancius_opcode;
 
 typedef struct lancius_node {
@@ -222,6 +245,31 @@ lancius_node* lancius_mse_bwd(lancius_graph* g, const lancius_node* pred, const 
  * this is the prerequisite for training sequence/creation models. */
 lancius_node* lancius_embedding(lancius_graph* g, const lancius_node* indices, const lancius_node* weight);
 lancius_node* lancius_embedding_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* indices, const lancius_node* weight);
+lancius_node* lancius_div(lancius_graph* g, const lancius_node* a, const lancius_node* b);
+lancius_node* lancius_exp(lancius_graph* g, const lancius_node* in);
+lancius_node* lancius_log(lancius_graph* g, const lancius_node* in);
+lancius_node* lancius_sigmoid(lancius_graph* g, const lancius_node* in);
+lancius_node* lancius_exp_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* y);
+lancius_node* lancius_log_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* x);
+lancius_node* lancius_sigmoid_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* y);
+lancius_node* lancius_concat(lancius_graph* g, const lancius_node* const* ins, uint32_t nins, uint32_t axis);
+lancius_node* lancius_slice(lancius_graph* g, const lancius_node* in, uint32_t axis, uint32_t start, uint32_t len);
+lancius_node* lancius_slice_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* full, uint32_t axis, uint32_t start, uint32_t len);
+lancius_node* lancius_dropout(lancius_graph* g, const lancius_node* in, double p, uint64_t seed);
+lancius_node* lancius_dropout_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* in, double p, uint64_t seed);
+lancius_node* lancius_swiglu_bwd_gate(lancius_graph* g, const lancius_node* grad, const lancius_node* gate, const lancius_node* up);
+lancius_node* lancius_swiglu_bwd_up(lancius_graph* g, const lancius_node* grad, const lancius_node* gate, const lancius_node* up);
+lancius_node* lancius_rope_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* x, size_t seq_len, size_t n_heads, size_t head_dim);
+lancius_node* lancius_attention_bwd_q(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v);
+lancius_node* lancius_attention_bwd_k(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v);
+lancius_node* lancius_attention_bwd_v(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v);
+lancius_node* lancius_gqa_bwd_q(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, uint32_t n_heads_q, uint32_t n_heads_kv);
+lancius_node* lancius_gqa_bwd_k(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, uint32_t n_heads_q, uint32_t n_heads_kv);
+lancius_node* lancius_gqa_bwd_v(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, uint32_t n_heads_q, uint32_t n_heads_kv);
+/* Decomposed scaled-dot-product attention from primitives (trainable
+ * through existing matmul/softmax VJPs): optional additive mask input
+ * (broadcastable to [B, Sq, Sk]) or NULL. q/k/v are 3-D [B, S, D]. */
+lancius_node* lancius_attention_sdpa(lancius_graph* g, const lancius_node* q, const lancius_node* k, const lancius_node* v, const lancius_node* mask);
 lancius_node* lancius_sum_axis0(lancius_graph* g, const lancius_node* a);
 lancius_node* lancius_sum_axis1(lancius_graph* g, const lancius_node* a);
 /* R3-1: reduce along one axis of a 1..4-D tensor (axis dim -> 1, rank kept).

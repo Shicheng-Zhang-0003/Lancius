@@ -50,6 +50,7 @@ SRCS = src/core/lancius_arena.c \
        src/core/lancius_validate.c \
        src/compiler/lancius_quantize.c \
        src/train/lancius_train.c \
+       src/train/lancius_framework.c \
        src/runtime/lancius_sandbox.c
 
 OBJS = $(SRCS:%.c=$(OBJD)/%.o)
@@ -104,6 +105,8 @@ $(eval $(call LINK,audit_fp32_path,examples/audit_fp32_path.c,-fopenmp -lpthread
 $(eval $(call LINK,audit_fault_injection,examples/audit_fault_injection.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_despot_probe,examples/audit_despot_probe.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_train_lib,examples/audit_train_lib.c,-fopenmp -lpthread))
+$(eval $(call LINK,audit_train_framework,examples/audit_train_framework.c,-fopenmp -lpthread))
+$(eval $(call LINK,train_seq_copy,examples/train_seq_copy.c,-fopenmp -lpthread))
 $(eval $(call LINK,trainlib_dump,tools/audit/trainlib_dump.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_sandbox,examples/audit_sandbox.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_sum_axis_nd,examples/audit_sum_axis_nd.c,-fopenmp -lpthread))
@@ -157,7 +160,7 @@ BINS = $(addprefix $(BIN)/,lancius train_mnist train_cifar10 fuzz_lancius \
         audit_known_answer audit_regression_13c \
         audit_transformer_known_answer audit_fp32_path \
         audit_fault_injection audit_despot_probe train_verifier_head \
-        distill_prm800k audit_train_lib trainlib_dump audit_sandbox \
+        distill_prm800k audit_train_lib audit_train_framework train_seq_copy trainlib_dump audit_sandbox \
         train_micromodel eval_verifier audit_sum_axis_nd audit_train_bwd \
         audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c)
 
@@ -280,6 +283,7 @@ check: all
 	$(BIN)/train_verifier_head
 	$(BIN)/distill_prm800k --selftest
 	$(BIN)/audit_train_lib
+	$(BIN)/audit_train_framework
 	$(BIN)/audit_sum_axis_nd
 	$(BIN)/audit_train_bwd
 	$(BIN)/audit_train_converge

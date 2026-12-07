@@ -22,7 +22,7 @@ The following areas are intentionally not considered stable:
 -   GPU acceleration
 -   Dynamic shape execution
 -   Distributed execution
--   Full training ecosystem
+-   Full training ecosystem beyond the landed CPU/static framework (`docs/TRAINING_FRAMEWORK.md`)
 -   GGUF export pipeline
 
 ## Training Status
@@ -171,16 +171,20 @@ and do NOT abort.
     axis via `SUM_AXIS_ND` (was fail-loud). `MATMUL_BATCHED` backward is
     exact via the batched transpose. `GELU`/`LayerNorm`/`RMSNorm` backward
     exact incl. gamma/beta grads (finite-diff ~1e-9..1e-11). Transformer
-    attention/GQA/SwiGLU/RoPE backward still **fails loud** (returns NULL)
-    instead of training as zero — staged scope, not silent. BROADCAST
+    attention/GQA/SwiGLU/RoPE backward is implemented (finite-diff
+    proven in `audit_train_framework`); only KV-cache backward still
+    **fails loud** (returns NULL) — staged scope, not silent. BROADCAST
     backward reduces over broadcast dimensions. See
     `docs/DESPOT_TRUTH_V2.md`.
 -   GELU is tanh-approx (GPT-2/BERT variant; measured max deviation 4.74e-04, rms 1.42e-04 vs erf-exact), not erf-exact.
 -   Norm eps pinned to `LANCIUS_NORM_EPS=1e-5`; not per-node tunable.
 -   Optimizer moments are caller-owned arrays (the train lib is stateless:
-    no alloc/I/O by contract); weight checkpoints persist via v2 models
+    no alloc/I/O by contract); the training framework
+    (`lancius_framework.h`) owns them optionally via optimizer objects
+    and persists them in universal checkpoints. Weight checkpoints persist via v2 models
     and resume bit-consistently (`audit_train_converge` proves resume
-    matches uninterrupted 1e-9). Global-norm clipping covers multi-tensor
+    matches uninterrupted 1e-9; `audit_train_framework` proves the
+    universal-checkpoint resume). Global-norm clipping covers multi-tensor
     grad lists; per-tensor clip unchanged.
 -   Trainers exit 1 on raw `NaN/>1000/<0` and on accuracy ≤ chance (10%);
     `make check` does not run `train_mnist/cifar10` (green says nothing
