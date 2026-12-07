@@ -76,7 +76,11 @@ typedef enum {
     LANCIUS_OP_ATTENTION_BWD_V,
     LANCIUS_OP_GQA_BWD_Q,
     LANCIUS_OP_GQA_BWD_K,
-    LANCIUS_OP_GQA_BWD_V
+    LANCIUS_OP_GQA_BWD_V,
+    /* Fused linear+bias+activation (graph-optimizer output; persists,
+     * differentiates by decomposition in the autodiff clone). */
+    LANCIUS_OP_LINEAR_TANH,
+    LANCIUS_OP_LINEAR_GELU
 } lancius_opcode;
 
 typedef struct lancius_node {
@@ -275,6 +279,8 @@ lancius_node* lancius_gqa_bwd_v(lancius_graph* g, const lancius_node* grad, cons
  * through existing matmul/softmax VJPs): optional additive mask input
  * (broadcastable to [B, Sq, Sk]) or NULL. q/k/v are 3-D [B, S, D]. */
 lancius_node* lancius_attention_sdpa(lancius_graph* g, const lancius_node* q, const lancius_node* k, const lancius_node* v, const lancius_node* mask);
+lancius_node* lancius_linear_tanh(lancius_graph* g, const lancius_node* a, const lancius_node* w, const lancius_node* bias);
+lancius_node* lancius_linear_gelu(lancius_graph* g, const lancius_node* a, const lancius_node* w, const lancius_node* bias);
 lancius_node* lancius_sum_axis0(lancius_graph* g, const lancius_node* a);
 lancius_node* lancius_sum_axis1(lancius_graph* g, const lancius_node* a);
 /* R3-1: reduce along one axis of a 1..4-D tensor (axis dim -> 1, rank kept).

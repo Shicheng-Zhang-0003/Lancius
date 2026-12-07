@@ -1363,5 +1363,22 @@ int lancius_op_is_backward(lancius_opcode op) {
 }
 
 int lancius_op_is_persistable(lancius_opcode op) {
-    return op >= 0 && op <= LANCIUS_OP_DROPOUT && !lancius_op_is_backward(op);
+    return op >= 0 && op <= LANCIUS_OP_LINEAR_GELU && !lancius_op_is_backward(op);
 }
+
+/* ---- Fused linear+bias+activation ---- */
+static lancius_node* linear_act_base(lancius_graph* g, const lancius_node* a, const lancius_node* w, const lancius_node* bias, lancius_opcode op) {
+    if (!a || !w || !bias) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (a->ndim != 2 || w->ndim != 2 || bias->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (a->shape[1] != w->shape[0] || bias->shape[0] != 1 || bias->shape[1] != w->shape[1]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, op, 2, 3);
+    if (n) {
+        n->shape[0] = a->shape[0]; n->shape[1] = w->shape[1];
+        n->inputs[0] = a; n->inputs[1] = w; n->inputs[2] = bias;
+    }
+    return n;
+}
+
+lancius_node* lancius_linear_tanh(lancius_graph* g, const lancius_node* a, const lancius_node* w, const lancius_node* bias) { return linear_act_base(g, a, w, bias, LANCIUS_OP_LINEAR_TANH); }
+lancius_node* lancius_linear_gelu(lancius_graph* g, const lancius_node* a, const lancius_node* w, const lancius_node* bias) { return linear_act_base(g, a, w, bias, LANCIUS_OP_LINEAR_GELU); }

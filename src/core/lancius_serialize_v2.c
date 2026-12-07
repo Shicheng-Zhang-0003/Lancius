@@ -351,7 +351,7 @@ lancius_graph* lancius_graph_load_v2(const char* path) {
         if (rn.input_count > 16u) goto fail;
         if (rn.weight_elems > 100000000ull) goto fail;
         if (!lancius_dtype_is_valid(rn.dtype)) goto fail;
-        if (rn.op > LANCIUS_MODEL_OP_DROPOUT) goto fail;
+        if (rn.op > LANCIUS_MODEL_OP_LINEAR_GELU) goto fail;
         if (!lancius_op_is_persistable((lancius_opcode)rn.op)) goto fail;
         if (rn.dtype != LANCIUS_DTYPE_FP64 && rn.dtype != LANCIUS_DTYPE_INT8 && rn.dtype != LANCIUS_DTYPE_FP32) goto fail;
         // Hostile fix: bound sparse id (DoS via 10M-pointer realloc + O(n^2))
@@ -596,6 +596,14 @@ break;
 
             case LANCIUS_MODEL_OP_DROPOUT:
                 n = lancius_dropout(g, in0, rn.attr, ((uint64_t)rn.meta[1] << 32) | (uint64_t)rn.meta[0]);
+                break;
+
+            case LANCIUS_MODEL_OP_LINEAR_TANH:
+                n = lancius_linear_tanh(g, in0, in1, in2);
+                break;
+
+            case LANCIUS_MODEL_OP_LINEAR_GELU:
+                n = lancius_linear_gelu(g, in0, in1, in2);
                 break;
 
             case LANCIUS_MODEL_OP_ROPE:

@@ -297,6 +297,7 @@ static void tgraph_build(model* m){
     /* Fused softmax cross-entropy (mean over rows), with exact target-sum VJP. */
     NLOSS=lancius_cross_entropy(TG_FWD,z3,NT);
     if(!h1||!h2||!z3||!NLOSS) die("loss");
+    lancius_optimize_fusion(TG_FWD); /* fuse linear+act (clone decomposes) */
     TG = lancius_ir_autodiff(TG_FWD, NLOSS); if(!TG) die("autodiff");
     BS = lancius_ir_schedule(TG->graph);     if(!BS) die("bwd sched");
 }
@@ -671,6 +672,7 @@ static int export_lancius(const model* m, const char* path, size_t rows,
                 lancius_error_string(lancius_get_error()));
         lancius_graph_destroy(g); return -1;
     }
+    lancius_optimize_fusion(g);
     int rc = lancius_graph_save(g, path);
     if (rc != 0) fprintf(stderr, "lancius_graph_save failed: %s\n",
                          lancius_error_string(lancius_get_error()));

@@ -290,6 +290,7 @@ static void tgraph_build(model* m){
     lancius_node* prod=lancius_mul(TG_FWD,mse,NLAM);
     NLOSS=lancius_add(TG_FWD,ce,prod);
     if(!h1||!h2||!zj||!zc||!ce||!mse||!prod||!NLOSS) die("loss");
+    lancius_optimize_fusion(TG_FWD); /* fuse linear+act (clone decomposes) */
     TG = lancius_ir_autodiff(TG_FWD, NLOSS); if(!TG) die("autodiff");
     BS = lancius_ir_schedule(TG->graph);     if(!BS) die("bwd sched");
     if ((int)lancius_get_error() != LANCIUS_ERROR_OK) die("training graph build");
@@ -628,6 +629,7 @@ static int export_head(const model* m, const char* path, size_t rows, int judge_
     lancius_graph* g = build_export_graph(m, rows, judge_head, mu, sd,
                                           &W1f,&b1f,&W3f,&b3f);
     if (!g) return -1;
+    lancius_optimize_fusion(g);
     int rc = lancius_graph_save(g, path);
     lancius_graph_destroy(g);
     free(W1f); free(b1f); free(W3f); free(b3f);

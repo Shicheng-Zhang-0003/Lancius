@@ -243,6 +243,18 @@ break;
             case LANCIUS_OP_SOFTMAX: n = lancius_softmax(tg->graph, in0); break;
             case LANCIUS_OP_CROSS_ENTROPY: n = lancius_cross_entropy(tg->graph, in0, in1); break;
             case LANCIUS_OP_TANH: n = lancius_tanh(tg->graph, in0); break;
+            case LANCIUS_OP_LINEAR_TANH: {
+                lancius_node* mm = lancius_matmul(tg->graph, in0, in1);
+                lancius_node* ad = mm ? lancius_add(tg->graph, mm, in2) : NULL;
+                n = ad ? lancius_tanh(tg->graph, ad) : NULL;
+                break;
+            }
+            case LANCIUS_OP_LINEAR_GELU: {
+                lancius_node* mm = lancius_matmul(tg->graph, in0, in1);
+                lancius_node* ad = mm ? lancius_add(tg->graph, mm, in2) : NULL;
+                n = ad ? lancius_gelu(tg->graph, ad) : NULL;
+                break;
+            }
             case LANCIUS_OP_DIV: n = lancius_div(tg->graph, in0, in1); break;
             case LANCIUS_OP_EXP: n = lancius_exp(tg->graph, in0); break;
             case LANCIUS_OP_LOG: n = lancius_log(tg->graph, in0); break;
@@ -531,6 +543,27 @@ break;
             accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_gqa_bwd_q(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
             accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_gqa_bwd_k(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
             accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, lancius_gqa_bwd_v(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
+} else if (fwd_n->op == LANCIUS_OP_LINEAR_TANH || fwd_n->op == LANCIUS_OP_LINEAR_GELU) {
+            /* Fused linear+act: VJP through the decomposition
+             * (pre-activation grad via the activation BWD, then matmul
+             * adjoints; bias grad is the axis-0 reduction). */
+            lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
+            lancius_node* Wm = fwd_to_full[fwd_n->inputs[1]->id];
+            lancius_node* Y = fwd_to_full[fwd_n->id];
+            lancius_node* gpre = NULL;
+            if (fwd_n->op == LANCIUS_OP_LINEAR_TANH) {
+                gpre = lancius_tanh_bwd(tg->graph, grad_out, Y);
+            } else {
+                lancius_node* pre = (Y && Y->input_count > 0) ? (lancius_node*)Y->inputs[0] : NULL;
+                gpre = pre ? lancius_gelu_bwd(tg->graph, grad_out, pre) : NULL;
+            }
+            if (!gpre || !A || !Wm) { lancius_set_error(LANCIUS_ERROR_INTERNAL); autodiff_abort(tg, fwd_to_full, grad_map); return NULL; }
+            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+                       lancius_matmul(tg->graph, gpre, lancius_transpose(tg->graph, Wm)), fwd_to_full);
+            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id,
+                       lancius_matmul(tg->graph, lancius_transpose(tg->graph, A), gpre), fwd_to_full);
+            accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id,
+                       lancius_sum_axis0(tg->graph, gpre), fwd_to_full);
 } else if (fwd_n->op == LANCIUS_OP_MATMUL) {
             lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
             lancius_node* B = fwd_to_full[fwd_n->inputs[1]->id];

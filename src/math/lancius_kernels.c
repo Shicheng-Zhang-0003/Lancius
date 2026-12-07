@@ -108,59 +108,41 @@ void kernel_conv2d_bwd_in(double* out, const double* grad, const double* w,
         if (N * C_in * H_in > SIZE_MAX / W_in) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
         if (N * C_in * H_in * W_in > SIZE_MAX / sizeof(double)) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
     }
-    memset(out, 0, N*C_in*H_in*W_in*sizeof(double));
-    /* Despot audit: lancius_set_error() is _Thread_local, so errors set
-     * inside OpenMP workers are invisible to the caller. Propagate via
-     * a shared flag re-set by the master after the parallel region. */
-    int omp_err_bwd_in = LANCIUS_ERROR_OK;
+    /* Deterministic output-parallel form (R8): each output element is
+     * computed by exactly one iteration with a serial reduction over
+     * (co, kh, kw), so results are bit-identical for any thread count
+     * or schedule. (The previous input-parallel form merged per-thread
+     * partials in arrival order under a critical section.) */
     #if defined(_OPENMP)
-    #pragma omp parallel shared(omp_err_bwd_in)
+    #pragma omp parallel for collapse(2) schedule(static)
     #endif
-    {
-        double* local_in = (double*)calloc(N*C_in*H_in*W_in, sizeof(double));
-        if (!local_in) {
-            #if defined(_OPENMP)
-            #pragma omp critical
-            #endif
-            { if (omp_err_bwd_in == LANCIUS_ERROR_OK) omp_err_bwd_in = LANCIUS_ERROR_OOM; }
-        }
-        else {
-            #if defined(_OPENMP)
-            #pragma omp for collapse(2) schedule(static)
-            #endif
-            for(size_t ni=0; ni<N; ni++) {
-                for(size_t co=0; co<C_out; co++) {
-                    for(size_t ho=0; ho<H_out; ho++) {
-                        for(size_t wo=0; wo<W_out; wo++) {
-                            size_t grad_idx = ni*(C_out*H_out*W_out) + co*(H_out*W_out) + ho*W_out + wo;
-                            double g = grad[grad_idx];
-                            for(size_t ci=0; ci<C_in; ci++) {
-                                for(size_t kh=0; kh<K_h; kh++) {
-                                    for(size_t kw=0; kw<K_w; kw++) {
-                                        int64_t ih = (int64_t)ho * (int64_t)stride - (int64_t)pad + (int64_t)kh;
-                                        int64_t iw = (int64_t)wo * (int64_t)stride - (int64_t)pad + (int64_t)kw;
-                                        if(ih >= 0 && (uint64_t)ih < (uint64_t)H_in && iw >= 0 && (uint64_t)iw < (uint64_t)W_in) {
-                                            size_t in_idx = ni*(C_in*H_in*W_in) + ci*(H_in*W_in) + ((size_t)ih)*W_in + ((size_t)iw);
-                                            size_t w_idx = co*(C_in*K_h*K_w) + ci*(K_h*K_w) + kh*K_w + kw;
-                                            local_in[in_idx] += g * w[w_idx];
-                                        }
-                                    }
-                                }
+    for(size_t ni=0; ni<N; ni++) {
+        for(size_t ci=0; ci<C_in; ci++) {
+            for(size_t ih=0; ih<H_in; ih++) {
+                for(size_t iw=0; iw<W_in; iw++) {
+                    double acc = 0.0;
+                    for(size_t co=0; co<C_out; co++) {
+                        for(size_t kh=0; kh<K_h; kh++) {
+                            int64_t th = (int64_t)ih + (int64_t)pad - (int64_t)kh;
+                            if (th < 0 || th % (int64_t)stride != 0) continue;
+                            size_t ho = (size_t)(th / (int64_t)stride);
+                            if (ho >= H_out) continue;
+                            for(size_t kw=0; kw<K_w; kw++) {
+                                int64_t tw = (int64_t)iw + (int64_t)pad - (int64_t)kw;
+                                if (tw < 0 || tw % (int64_t)stride != 0) continue;
+                                size_t wo = (size_t)(tw / (int64_t)stride);
+                                if (wo >= W_out) continue;
+                                size_t grad_idx = ni*(C_out*H_out*W_out) + co*(H_out*W_out) + ho*W_out + wo;
+                                size_t w_idx = co*(C_in*K_h*K_w) + ci*(K_h*K_w) + kh*K_w + kw;
+                                acc += grad[grad_idx] * w[w_idx];
                             }
                         }
                     }
+                    out[ni*(C_in*H_in*W_in) + ci*(H_in*W_in) + ih*W_in + iw] = acc;
                 }
             }
-            #if defined(_OPENMP)
-            #pragma omp critical
-            #endif
-            {
-                for(size_t i=0; i<N*C_in*H_in*W_in; i++) out[i] += local_in[i];
-            }
-            free(local_in);
         }
     }
-    if (omp_err_bwd_in != LANCIUS_ERROR_OK) lancius_set_error(omp_err_bwd_in);
 }
 
 void kernel_conv2d_bwd_w(double* out, const double* grad, const double* in,
@@ -178,58 +160,34 @@ void kernel_conv2d_bwd_w(double* out, const double* grad, const double* in,
     if (C_out * C_in * K_h > SIZE_MAX / K_w) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
     size_t w_elems = C_out*C_in*K_h*K_w;
     if (w_elems > SIZE_MAX / sizeof(double)) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
-    memset(out, 0, w_elems * sizeof(double));
-
-    // TITANIUM THREAD-LOCAL ACCUMULATOR: Prevents OpenMP race conditions on weight gradients
-    int omp_err_bwd_w = LANCIUS_ERROR_OK;
+    /* Deterministic output-parallel form (R8): each weight gradient is
+     * one serial reduction over (ni, ho, wo); no partial merges. */
     #if defined(_OPENMP)
-    #pragma omp parallel shared(omp_err_bwd_w)
+    #pragma omp parallel for collapse(2) schedule(static)
     #endif
-    {
-        double* local_w = (double*)calloc(w_elems, sizeof(double));
-        if(!local_w) {
-            #if defined(_OPENMP)
-            #pragma omp critical
-            #endif
-            { if (omp_err_bwd_w == LANCIUS_ERROR_OK) omp_err_bwd_w = LANCIUS_ERROR_OOM; }
-        }
-        else {
-            #if defined(_OPENMP)
-            #pragma omp for collapse(2) schedule(static)
-            #endif
-            for(size_t ni=0; ni<N; ni++) {
-                for(size_t co=0; co<C_out; co++) {
-                    for(size_t ho=0; ho<H_out; ho++) {
-                        for(size_t wo=0; wo<W_out; wo++) {
-                            size_t grad_idx = ni*(C_out*H_out*W_out) + co*(H_out*W_out) + ho*W_out + wo;
-                            double g = grad[grad_idx];
-                            for(size_t ci=0; ci<C_in; ci++) {
-                                for(size_t kh=0; kh<K_h; kh++) {
-                                    for(size_t kw=0; kw<K_w; kw++) {
-                                        int64_t ih = (int64_t)ho * (int64_t)stride - (int64_t)pad + (int64_t)kh;
-                                        int64_t iw = (int64_t)wo * (int64_t)stride - (int64_t)pad + (int64_t)kw;
-                                        if(ih >= 0 && (uint64_t)ih < (uint64_t)H_in && iw >= 0 && (uint64_t)iw < (uint64_t)W_in) {
-                                            size_t in_idx = ni*(C_in*H_in*W_in) + ci*(H_in*W_in) + ((size_t)ih)*W_in + ((size_t)iw);
-                                            size_t w_idx = co*(C_in*K_h*K_w) + ci*(K_h*K_w) + kh*K_w + kw;
-                                            local_w[w_idx] += g * in[in_idx];
-                                        }
-                                    }
-                                }
+    for(size_t co=0; co<C_out; co++) {
+        for(size_t ci=0; ci<C_in; ci++) {
+            for(size_t kh=0; kh<K_h; kh++) {
+                for(size_t kw=0; kw<K_w; kw++) {
+                    double acc = 0.0;
+                    for(size_t ni=0; ni<N; ni++) {
+                        for(size_t ho=0; ho<H_out; ho++) {
+                            int64_t ih = (int64_t)ho * (int64_t)stride - (int64_t)pad + (int64_t)kh;
+                            if (ih < 0 || (uint64_t)ih >= (uint64_t)H_in) continue;
+                            for(size_t wo=0; wo<W_out; wo++) {
+                                int64_t iw = (int64_t)wo * (int64_t)stride - (int64_t)pad + (int64_t)kw;
+                                if (iw < 0 || (uint64_t)iw >= (uint64_t)W_in) continue;
+                                size_t grad_idx = ni*(C_out*H_out*W_out) + co*(H_out*W_out) + ho*W_out + wo;
+                                size_t in_idx = ni*(C_in*H_in*W_in) + ci*(H_in*W_in) + ((size_t)ih)*W_in + ((size_t)iw);
+                                acc += grad[grad_idx] * in[in_idx];
                             }
                         }
                     }
+                    out[co*(C_in*K_h*K_w) + ci*(K_h*K_w) + kh*K_w + kw] = acc;
                 }
             }
-            #if defined(_OPENMP)
-            #pragma omp critical
-            #endif
-            {
-                for(size_t i=0; i<w_elems; i++) out[i] += local_w[i];
-            }
-            free(local_w);
         }
     }
-    if (omp_err_bwd_w != LANCIUS_ERROR_OK) lancius_set_error(omp_err_bwd_w);
 }
 
 
@@ -1227,4 +1185,34 @@ void kernel_gqa_bwd_k(double* out, const double* grad, const double* q, const do
 }
 void kernel_gqa_bwd_v(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
     attn_bwd_core(out, grad, q, k, v, seq_len, n_heads_q, n_heads_kv, head_dim, 2);
+}
+
+/* ---- Fused linear+bias+activation (out = act(A@W + b), 2-D) ---- */
+static void kernel_linear_act(double* out, const double* a, const double* w, const double* bias,
+                              size_t M, size_t K, size_t N, int gelu_mode) {
+    if (!out || !a || !w || !bias) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    const double sqrt_2_over_pi = 0.7978845608028654;
+    #pragma omp parallel for schedule(static)
+    for (size_t r = 0; r < M; r++) {
+        for (size_t c = 0; c < N; c++) {
+            double acc = bias[c];
+            for (size_t k = 0; k < K; k++) acc += a[r * K + k] * w[k * N + c];
+            if (gelu_mode) {
+                if (acc != acc) { out[r * N + c] = acc; continue; }
+                if (acc > 10.0) out[r * N + c] = acc;
+                else if (acc < -10.0) out[r * N + c] = 0.0;
+                else out[r * N + c] = 0.5 * acc * (1.0 + tanh(sqrt_2_over_pi * (acc + 0.044715 * acc * acc * acc)));
+            } else {
+                out[r * N + c] = tanh(acc);
+            }
+        }
+    }
+}
+
+void kernel_linear_tanh(double* out, const double* a, const double* w, const double* bias, size_t M, size_t K, size_t N) {
+    kernel_linear_act(out, a, w, bias, M, K, N, 0);
+}
+
+void kernel_linear_gelu(double* out, const double* a, const double* w, const double* bias, size_t M, size_t K, size_t N) {
+    kernel_linear_act(out, a, w, bias, M, K, N, 1);
 }

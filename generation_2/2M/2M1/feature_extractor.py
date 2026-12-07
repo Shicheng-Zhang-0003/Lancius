@@ -91,6 +91,8 @@ PROBLEM_TO_ALGO = {
     "substitution_system": ["substitution", "system of equations"],
     # Polynomial-vector zero problems (2M8 local pseudo-algorithm, below):
     # <p(t), q(t)> = 0 at a common rational root t.
+    "poly_vector_create": ["create a", "create", "construct",
+                         "new vector", "your own", "make a vector"],
     "poly_vector_zero": ["vector <", "vector<", "entire vector",
                          "zero vector", "zeroes at", "zero at"],
 }
@@ -618,6 +620,13 @@ def parse_params_from_problem(problem: str, algo_name: Optional[str]) -> Optiona
                 p2 = [_frac(t) for t in m.group(2).split(",")]
                 if len(p1) == 2 and len(p2) == 2 and p1[0] != p2[0]:
                     return {"x1": p1[0], "y1": p1[1], "x2": p2[0], "y2": p2[1]}
+        elif algo_name == "poly_vector_create":
+            m = re.search(r"t\s*=\s*(-?\d+(?:/\d+)?)", text) or \
+                re.search(r"x\s*=\s*(-?\d+(?:/\d+)?)", text)
+            if m:
+                distinct = 1 if any(w in low for w in (
+                    "not the same", "different", "distinct", "not identical")) else 0
+                return {"t0": _frac(m.group(1)), "distinct": distinct}
         elif algo_name == "poly_vector_zero":
             comps = _parse_poly_vector(text)
             if comps:
@@ -705,6 +714,180 @@ ALGORITHMS.append(Algorithm(
     "1. Per component: discriminant, sqrt, both roots. "
     "2. Intersect the root sets across components.",
     _build_polyvec, _steps_polyvec, []))
+
+
+
+class _PolyFail(Exception):
+    pass
+
+
+def _poly_mul(p, q):
+    """Multiply (a,b,c) quadratics (coeffs of t^2, t, 1); fail above
+    degree 2 with a nonzero high coefficient."""
+    pd = [p[2], p[1], p[0]]  # ascending degree
+    qd = [q[2], q[1], q[0]]
+    r = [F(0)] * 5
+    for i in range(3):
+        for j in range(3):
+            r[i + j] += pd[i] * qd[j]
+    if r[3] != 0 or r[4] != 0:
+        raise _PolyFail()
+    return (r[2], r[1], r[0])
+
+
+def _parse_poly_expr(s: str):
+    """Parse a polynomial in t/x (factored or expanded, degree <= 2)
+    into (a,b,c). Implicit multiplication allowed. Raises _PolyFail."""
+    pos = [0]
+
+    def peek():
+        return s[pos[0]] if pos[0] < len(s) else ""
+
+    def parse_expr():
+        neg = False
+        if peek() in ("+", "-"):
+            neg = peek() == "-"
+            pos[0] += 1
+        acc = parse_term()
+        if neg:
+            acc = tuple(-a for a in acc)
+        while peek() in ("+", "-"):
+            sign = peek(); pos[0] += 1
+            term = parse_term()
+            acc = tuple(acc[i] + (term[i] if sign == "+" else -term[i]) for i in range(3))
+        return acc
+
+    def parse_term():
+        acc = parse_factor()
+        while True:
+            c = peek()
+            if c == "*":
+                pos[0] += 1
+                acc = _poly_mul(acc, parse_factor())
+            elif c and (c.isdigit() or c in "tx("):
+                acc = _poly_mul(acc, parse_factor())
+            else:
+                break
+        return acc
+
+    def parse_factor():
+        c = peek()
+        if c == "(":
+            pos[0] += 1
+            inner = parse_expr()
+            if peek() != ")":
+                raise _PolyFail()
+            pos[0] += 1
+            return parse_power(inner)
+        if c in "tx":
+            pos[0] += 1
+            return parse_power((F(0), F(1), F(0)))
+        m = re.match(r"\d+(?:\.\d*)?|\.\d+", s[pos[0]:])
+        if not m:
+            raise _PolyFail()
+        tok = m.group(0)
+        pos[0] += len(tok)
+        val = _decimal_rat(tok)
+        if val is None:
+            raise _PolyFail()
+        if peek() == "/":
+            save = pos[0]
+            pos[0] += 1
+            m2 = re.match(r"\d+", s[pos[0]:])
+            if not m2:
+                pos[0] = save
+            else:
+                den = int(m2.group(0))
+                if den == 0:
+                    raise _PolyFail()
+                val = val / den
+                pos[0] += len(m2.group(0))
+        return (F(0), F(0), val)
+
+    def parse_power(base):
+        if peek() == "^":
+            pos[0] += 1
+            if peek() not in "012":
+                raise _PolyFail()
+            e = int(peek()); pos[0] += 1
+            if e == 0:
+                return (F(0), F(0), F(1))
+            if e == 1:
+                return base
+            return _poly_mul(base, base)
+        return base
+
+    out = parse_expr()
+    if pos[0] != len(s):
+        raise _PolyFail()
+    return out
+
+
+def _split_top_level(seg: str):
+    parts, depth, cur = [], 0, []
+    for ch in seg:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        if ch == "," and depth == 0:
+            parts.append("".join(cur)); cur = []
+        else:
+            cur.append(ch)
+    if depth != 0:
+        return None
+    parts.append("".join(cur))
+    return parts
+
+
+def _parse_candidate_vector(candidate: str):
+    """Parse a claimed 2-component polynomial vector from CU text.
+
+    Searches bracketed <...> segments from last to first, then the
+    unbracketed segment after the last 'Final answer:' marker.
+    Returns ((a,b,c),(a,b,c)) or None (fail closed)."""
+    text = candidate or ""
+    segs = []
+    for m in re.finditer(r"<([^<>]*)>", text):
+        segs.append(m.group(1))
+    seg_candidates = list(reversed(segs))
+    fa = list(re.finditer(r"final\s+answer\s*:\s*", text, re.IGNORECASE))
+    if fa:
+        seg_candidates.append(text[fa[-1].end():])
+    for seg in seg_candidates:
+        parts = _split_top_level(re.sub(r"\s+", "", seg).lower())
+        if not parts or len(parts) != 2:
+            continue
+        try:
+            comps = tuple(_parse_poly_expr(part) for part in parts)
+        except _PolyFail:
+            continue
+        return comps
+    return None
+
+
+def _steps_polyvec_create(p):
+    out = [{"name": "eval0", "expr": "p0(t0)", "value": F(0)},
+           {"name": "eval1", "expr": "p1(t0)", "value": F(0)}]
+    if p.get("distinct"):
+        out.append({"name": "distinct", "expr": "p0 != p1", "value": F(0)})
+    return out
+
+
+def _build_polyvec_create(rng):
+    return {"t0": F(5), "distinct": 0}
+
+
+ALGORITHMS.append(Algorithm(
+    "poly_vector_create", "algebra",
+    "Created vector <p(t), q(t)> must vanish at the prescribed t0: "
+    "every component evaluates to 0 at t0 (and components are distinct "
+    "polynomials when the prompt requires it).",
+    "1. Parse the created vector (factored or expanded). "
+    "2. Evaluate each component at t0; all must be 0.",
+    _build_polyvec_create, _steps_polyvec_create, []))
 
 
 class _FixedRng:
@@ -854,6 +1037,20 @@ def extract_features(
         struct = {}
     else:
         struct = {k: params[k] for k in algo.structure_keys if k in params}
+
+    # --- Step 7b: construction-checker rep (poly_vector_create) ---
+    # The candidate is a created object, not a number: rep entries are
+    # the exact evaluations of its components at t0 (expected 0), plus
+    # a distinctness slot when required. Unparseable candidate vectors
+    # keep the all-missing rep from Step 7 (fail closed).
+    if algo_name == "poly_vector_create" and params is not None:
+        comps = _parse_candidate_vector(candidate)
+        if comps is not None:
+            t0 = F(params["t0"])
+            rep = [a * t0 * t0 + b * t0 + c for (a, b, c) in comps]
+            if params.get("distinct"):
+                rep.append(F(0) if comps[0] != comps[1] else F(1))
+            struct = {}
 
     # --- Step 8/9: sparse predicates (C-accelerated when available) ---
     sparse = _sparse_row(algo, params, steps, rep, struct, step_idx)

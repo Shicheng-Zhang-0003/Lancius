@@ -659,7 +659,20 @@ static void execute_node_math(lancius_node* n) {
         }
         return;
     }
-    else if (n->op == LANCIUS_OP_EXP || n->op == LANCIUS_OP_LOG || n->op == LANCIUS_OP_SIGMOID) {
+    else if (n->op == LANCIUS_OP_LINEAR_TANH || n->op == LANCIUS_OP_LINEAR_GELU) {
+        if (!n->inputs || n->input_count < 3 || !n->inputs[0] || !n->inputs[1] || !n->inputs[2]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+        if (n->dtype != LANCIUS_DTYPE_FP64) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP); return; }
+        double* av = n->inputs[0]->runtime_data; double* wv = n->inputs[1]->runtime_data; double* bv = n->inputs[2]->runtime_data;
+        if (!av || !wv || !bv || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        if (n->ndim != 2 || n->inputs[0]->ndim != 2 || n->inputs[1]->ndim != 2 || n->inputs[2]->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
+        size_t M = n->inputs[0]->shape[0], K = n->inputs[0]->shape[1];
+        size_t N = n->inputs[1]->shape[1];
+        if (n->inputs[1]->shape[0] != K || n->inputs[2]->shape[0] != 1 || n->inputs[2]->shape[1] != N ||
+            n->shape[0] != M || n->shape[1] != N) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+        if (n->op == LANCIUS_OP_LINEAR_TANH) kernel_linear_tanh(n->runtime_data, av, wv, bv, M, K, N);
+        else kernel_linear_gelu(n->runtime_data, av, wv, bv, M, K, N);
+        return;
+    } else if (n->op == LANCIUS_OP_EXP || n->op == LANCIUS_OP_LOG || n->op == LANCIUS_OP_SIGMOID) {
         if (!n->inputs || n->input_count < 1 || !n->inputs[0]) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
         double* a = n->inputs[0]->runtime_data;
         if (!a || !n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
