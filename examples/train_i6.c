@@ -621,6 +621,7 @@ static int load_state(const char* path, model* m, double* mu, double* sd,
     } else { cs = 1.0; b2 = INFINITY; stot = 0; }
     fclose(f);
     g_step=(size_t)st; *step=st; *best_score=bs; rng_state=rs;
+    m->T_valid=0;   /* weights replaced: cached transposes are stale */
     if (calib_scale) *calib_scale = cs;
     if (best_secondary) *best_secondary = b2;
     if (schedule_total) *schedule_total = stot;

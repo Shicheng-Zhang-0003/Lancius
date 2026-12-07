@@ -25,18 +25,80 @@ void kernel_matmul(double* out, const double* a, const double* b, size_t M, size
     memset(out, 0, M * N * sizeof(double));
     /* Multicore: rows are independent (each thread owns whole r rows, k-order
      * serial inside a row), so results are bit-identical to serial. The f32
-     * twin below already parallelises; FP64 was the missed hot path. */
-    #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static)
-    #endif
-    for(size_t r=0; r<M; r++) {
-        for(size_t k=0; k<K; k++) {
-            double val = a[r*K + k];
-            #if defined(_OPENMP)
-            #pragma omp simd
-            #endif
-            for(size_t c=0; c<N; c++) {
-                out[r*N + c] += val * b[k*N + c];
+     * twin below already parallelises; FP64 was the missed hot path.
+     * Column-panel blocking: iterate panels of C columns outermost so the
+     * B panel (K x CB) stays cache-resident instead of streaming all of B
+     * once per row. Per-element accumulation order (k ascending) is
+     * unchanged, so results remain bit-identical to the unblocked loop. */
+    size_t cb = N;
+    {
+        size_t want = (size_t)((8u << 20) / (K * sizeof(double))); /* ~8MB panel */
+        if (want < 32) want = 32;
+        if (want > 512) want = 512;
+        want &= ~(size_t)3;
+        if (want >= 4 && want < cb) cb = want;
+    }
+    for (size_t c0 = 0; c0 < N; c0 += cb) {
+        size_t c1 = c0 + cb < N ? c0 + cb : N;
+        size_t cn = c1 - c0;
+        /* 8-row register blocking: each B vector is loaded once and applied
+         * to eight row accumulators. Per-element k-order is unchanged. */
+        #if defined(_OPENMP)
+        #pragma omp parallel for schedule(static)
+        #endif
+        for(size_t rb=0; rb<M; rb+=8) {
+            size_t rem = M - rb;
+            if (rem >= 8) {
+                const double* __restrict a0 = a + (rb+0)*K;
+                const double* __restrict a1 = a + (rb+1)*K;
+                const double* __restrict a2 = a + (rb+2)*K;
+                const double* __restrict a3 = a + (rb+3)*K;
+                const double* __restrict a4 = a + (rb+4)*K;
+                const double* __restrict a5 = a + (rb+5)*K;
+                const double* __restrict a6 = a + (rb+6)*K;
+                const double* __restrict a7 = a + (rb+7)*K;
+                double* __restrict o0 = out + (rb+0)*N + c0;
+                double* __restrict o1 = out + (rb+1)*N + c0;
+                double* __restrict o2 = out + (rb+2)*N + c0;
+                double* __restrict o3 = out + (rb+3)*N + c0;
+                double* __restrict o4 = out + (rb+4)*N + c0;
+                double* __restrict o5 = out + (rb+5)*N + c0;
+                double* __restrict o6 = out + (rb+6)*N + c0;
+                double* __restrict o7 = out + (rb+7)*N + c0;
+                for(size_t k=0; k<K; k++) {
+                    const double* __restrict brow = b + k*N + c0;
+                    double v0 = a0[k], v1 = a1[k], v2 = a2[k], v3 = a3[k];
+                    double v4 = a4[k], v5 = a5[k], v6 = a6[k], v7 = a7[k];
+                    #if defined(_OPENMP)
+                    #pragma omp simd
+                    #endif
+                    for(size_t c=0; c<cn; c++) {
+                        double bv = brow[c];
+                        o0[c] += v0 * bv;
+                        o1[c] += v1 * bv;
+                        o2[c] += v2 * bv;
+                        o3[c] += v3 * bv;
+                        o4[c] += v4 * bv;
+                        o5[c] += v5 * bv;
+                        o6[c] += v6 * bv;
+                        o7[c] += v7 * bv;
+                    }
+                }
+            } else {
+                for (size_t r=rb; r<M; r++) {
+                    const double* __restrict arow = a + r*K;
+                    double* __restrict orow = out + r*N + c0;
+                    for(size_t k=0; k<K; k++) {
+                        double val = arow[k];
+                        const double* __restrict brow = b + k*N + c0;
+                        #if defined(_OPENMP)
+                        #pragma omp simd
+                        #endif
+                        for(size_t c=0; c<cn; c++) {
+                            orow[c] += val * brow[c];
+                        }
+                    }
+                }
             }
         }
     }

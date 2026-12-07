@@ -471,6 +471,7 @@ static int load_state(const char* path, model* m,
     if (fread(m->mb3,8,OUT,f)!=OUT) { fclose(f); return -1; }
     fclose(f);
     g_step=(size_t)st; *step=st; *best_mse=bm; rng_state=rs;
+    m->T_valid=0;   /* weights replaced: cached transposes are stale */
     return 0;
 }
 
