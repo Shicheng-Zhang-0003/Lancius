@@ -58,8 +58,8 @@ static void met_add(met* m, double pred, int label){
 static void met_finish(met* m){ if(m->n){ m->mae/=m->n; m->mse/=m->n; } }
 
 int main(int argc, char** argv){
-    const char* plugin="generation_2/2M5/plugin/alu_verify_inprocess.so";
-    const char* models="generation_2/2M5/models";
+    const char* plugin="generation_2/2M/2M5/plugin/alu_verify_inprocess.so";
+    const char* models="generation_2/2M/2M5/models";
     const char* corpus="generation_1/I7/corpus";
     const char* split="test";
     long rows_cap=200;

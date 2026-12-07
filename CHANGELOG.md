@@ -58,7 +58,7 @@ contract; create: folded raw-in/raw-out) and round-trip verify.
 **C replacements for hot Python paths; assembly dot kernel.**
 The live verification feature core (`verifier5.check` +
 `row_features_i6` sparse predicates) is ported to C
-(`generation_2/2M1/feature_accel.c`, exact rational equality via int64
+(`generation_2/2M/2M1/feature_accel.c`, exact rational equality via int64
 num/den + `__int128` cross-multiplication), bit-exact against the Python
 path over the contract battery and ~1.7× faster on the live
 `extract_features` path (plus a canonical-steps cache). `examples/avx_dot.h`
