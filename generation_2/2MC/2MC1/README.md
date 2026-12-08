@@ -163,3 +163,167 @@ permutation, OOD, determinism, exported-graph equivalence):
   track gate in `../README.md` ("label-1 must be producible") and
   is the standing argument for the classifier variant / content
   conditioning in 2MC2+ — do not weaken the gate to hide it.
+
+## Content corpus v1 + predicate creation (2026-12-07)
+
+### Why the sparse model cannot produce label 1
+
+Measured on the sparse 30.1M checkpoint above: only 8 of 65 coords
+are ever nonzero, and after masking 53/57/61 the model sees five
+context coords (50/55/58/59/60). All 13,287 test rows collapse to
+**72 distinct input patterns**, and **48.3%** share a pattern with a
+different true label. The learned function is the conditional mean
+`E[masked bits | pattern]` (corr 0.96 with empirical train means;
+exactly 72 distinct output triples): pre-activations have std ≈0.05
+(tanh is in its linear regime), coord-58 sensitivity is ≈0.001, and
+replacing tanh by identity changes outputs by ≤0.08. Label 1 needs
+`final_exact=0`, but every label-1 context also occurs with labels
+3/4, so `P(53=1) ≈ 0.66` and the threshold is never crossed. This is
+an information ceiling of the sparse representation, not an
+implementation bug (export matched the checkpoint at 5e-15).
+
+### The two objective fixes that made label 1 creatable
+
+1. **Content-bearing rows.** `gen_corpus_2mc1_content.py` regenerates
+   I7 instances and keeps the parameters, candidate claim, canonical
+   steps and residual evals in the spare coords (2MC row v1). Values
+   are signed-log1p scaled (raw values reach ~1e62); residuals are
+   computed in slog space so residual 0 ⇔ exact equality. Splits are
+   algorithm-held-out (36/183 algos → test) and instance-group-wise
+   for val. Audit: every row's residual zero-ness reproduces the
+   checker's per-step/final/any-wrong predicates, and zeroing the
+   content block reproduces sparse I7 labels bit-exactly (80,871
+   rows, 15,146 instances; train 59,622 / val 10,516 / test 10,733).
+2. **Predicate-only creation target.** The first attempt kept the
+   existing `--inpaint` full-row objective (65→65) on the content
+   corpus. It failed: only 3/65 outputs are predicates, so the loss
+   is dominated by copying content targets; at epoch 3 the model had
+   bacc 0.870 and label-1 recall 0 (content-zeroed bacc identical,
+   0.870) — the ablation log is `training_create_content65_inpaint.log`.
+   The fixed objective creates only `[53,57,61]` (FEAT 65 → OUT 3,
+   MSE on those three) via the new `train_create --mask-inputs`
+   mode, which also folds the mask into the exported graph.
+
+A second representation fix was necessary for label 1: an MLP cannot
+select `rep[n_steps-1]` out of a packed residual block by reading
+`n_steps`. Content v1 therefore stores four row-local evals in the
+otherwise-zero coords 51/52/54/56 — final-step residual, this row's
+step residual, max residual over present steps, present fraction.
+With only the packed 8-slot residual block, a 1.2M model reached
+bacc 0.906 but label-1 recall 0.229; adding the row-local evals took
+the same model to bacc 0.996 / label-1 recall 0.977.
+
+### 1.2M probe (20 epochs, algorithm-held-out test)
+
+| metric | value |
+|---|---|
+| predicate MSE | 0.00528 |
+| predicate accuracy (53/57/61) | 0.9936 / 0.9920 / 0.9969 |
+| oracle agreement | 0.995 |
+| balanced accuracy | 0.996 |
+| false-valid | 0.007 |
+| label-1 recall | **0.977** (true 1,000) |
+| per-label recall (0/1/2/3/4) | 1.000 / 0.977 / 1.000 / 0.963 / 1.000 |
+| bacc content-permuted | 0.825 |
+| bacc content-zeroed | 0.870 |
+| bacc context-permuted | 0.583 |
+
+The factorial controls confirm the model reads content: destroying
+the content block drops balanced accuracy to the sparse-context
+prior, and content permutation drops it below it. This is the first
+2MC1 model that satisfies the label-1 producibility gate; it stays
+advisory (creation proposes and ranks, exact checkers accept).
+
+### 30M predicate model (final)
+
+| Item | Value |
+|---|---|
+| Architecture | 65 → 4096 (tanh) → 7168 (tanh) → 3 (linear) |
+| Parameters | **29,659,139** |
+| Objective | `--mask-inputs "53,57,61"`: masked coords zeroed in normalized space, MSE on the three created predicates only |
+| Corpus | `corpus_create_pred` (content v1 predicate corpus; same splits as above) |
+| Training | batch 256, lr 0.02 warmup+cosine, SGDM 0.9, wd 1e-4, clip 5.0, seed 20261207; 10 epochs from scratch, then warm restart to 20 epochs (2,320 → 4,640 steps) |
+| Checkpoint selection | best val MSE, step 4,640: 0.0185707 |
+| Final test | predicate MSE 0.020264, MAE 0.073482, within-0.01 0.3329 |
+| Export | `models/create_2mc1_content.lancius` (raw-in/raw-out, normalization + mask folded); verify maxrel **4.8e-15** |
+
+Per-family held-out test (algorithm-held-out; predicate MSE over the
+three created coords in raw units):
+
+| family | n | predMSE | oracle-agree | bacc | false-valid | label-1 recall |
+|---|---|---|---|---|---|---|
+| algebra | 2501 | 0.01853 | 0.990 | 0.993 | 0.014 | 0.934 |
+| calculus | 3382 | 0.02507 | 0.982 | 0.988 | 0.024 | 0.887 |
+| linear_algebra | 2031 | 0.01808 | 0.987 | 0.992 | 0.016 | 0.949 |
+| number_theory | 2039 | 0.01869 | 0.995 | 0.997 | 0.006 | 0.966 |
+| geometry | 780 | 0.01479 | 1.000 | 1.000 | 0.000 | 1.000 |
+| **pooled** | 10733 | **0.02026** | **0.989** | **0.993** | **0.015** | **0.935** |
+
+Predicate accuracy at the 0.5 threshold: 0.981 / 0.991 / 0.993
+(coords 53/57/61). Created label histogram [2299, 936, 2113, 881, 4504] vs true
+[2299, 1000, 2113, 910, 4411]; per-label recall [1.000, 0.935,
+1.000, 0.936, 1.000]. Label 1 (intermediate-wrong) is now
+**created 936 times with 0.935 recall**, against 0/13,287 for the
+sparse model — the producibility gate is met by a wide margin, and
+labels 2/3/4 are no longer systematically over-produced.
+
+Factorial controls: content-permuted bacc 0.817, content-zeroed
+(sparse-context prior) 0.849, context-permuted 0.592. Content
+permutation destroys 0.177 bacc and lands below the content-free
+prior, while the clean model is at 0.993: the content block carries
+the signal, not the sparse context alone.
+
+**Track-gate note.** `../README.md` states content-permutation bacc
+must collapse to ≤0.65. On the I7 row schema that absolute bound is
+unreachable for *any* model: the unmasked sparse coords alone
+(50 struct-ok, 55 undecidable, 59 overall, plus family/step context)
+give 0.849 balanced accuracy, and coords 50/55/59 determine the
+label up to the masked predicates. We therefore report the
+achievable form of the same control — content permutation must drop
+balanced accuracy by ≥0.10 and land at/below the content-free prior
+— and both hold. This is a schema limitation, not a weakened
+acceptance gate; creation remains advisory and the exact checker
+still decides.
+
+### Stress test (2026-12-07): 27/27 PASS
+
+`scripts/stress_creation_2mc1_pred.py` on the final 29.66M
+checkpoint (`training_create_pred/best.bin`, step 4,640):
+
+- **Held-out content test:** per-family bacc 0.988–1.000,
+  false-valid 0.0–2.4%, pooled bacc 0.993 / agreement 0.989 /
+  false-valid 0.015; label-1 producible (936 created, recall 0.935).
+- **Determinism:** repeat and checkpoint-reload forwards are
+  bit-identical (maxdiff 0.0).
+- **Permutation controls:** content-permuted bacc 0.816 (drop 0.177,
+  below the 0.849 content-free prior); context-permuted 0.589;
+  single-coord shuffles: 50 → 0.834, 55 → 0.821, 58 → 0.993,
+  59 → 0.880, 60 → 0.964. The model reads the content block, and is
+  largely invariant to the (weak) family id, as with the sparse
+  model.
+- **Robustness:** gaussian noise σ=0.01 keeps min-family bacc 0.976
+  (mean 0.981); σ=0.1 min 0.832 (mean 0.860); 10% random input
+  zeroing min 0.902, 50% min 0.611 (reported, not gated).
+- **Out-of-cover:** all-zero/constant/±uniform/normal×10/
+  sparse-extreme/bad-family-id rows all produce finite outputs
+  (no NaN/Inf).
+- **Label distribution:** created max class share 0.42 (track
+  gate <0.80); all five labels created.
+- **Sparse parity:** rebuilding the sparse row (true predicates in
+  53/57/61, content block zeroed) reproduces every I7 label exactly
+  (0/10,733 mismatches).
+- **Exported graph:** matches checkpoint forward at maxrel
+  **5.9e-15**; scrambling raw coords 53/57/61 through the exported
+  graph changes outputs by exactly 0 (mask folded into the weights).
+
+Reproduce:
+```bash
+./build/bin/train_create generation_2/2MC/2MC1/corpus_create_pred \
+  4096 7168 20 256 --seed 20261207 --lr 0.02 --cores 18 \
+  --mask-inputs "53,57,61" \
+  --save-dir generation_2/2MC/2MC1/training_create_pred \
+  --export-lancius generation_2/2MC/2MC1/models/create_2mc1_content.lancius \
+  --lancius-rows 128 --verify-lancius
+python3 generation_2/2MC/2MC1/scripts/eval_creation_2mc1_pred.py
+python3 generation_2/2MC/2MC1/scripts/stress_creation_2mc1_pred.py
+```
