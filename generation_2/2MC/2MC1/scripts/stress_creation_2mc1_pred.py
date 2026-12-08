@@ -272,7 +272,11 @@ def main() -> int:
           + " per-label-recall=" + " ".join(f"{v:.2f}" for v in recs))
 
     # ---- 7. sparse parity under full content zeroing ----
+    # The pred corpus X has 53/57/61 pre-zeroed (they are targets), so
+    # rebuild the sparse row from the true predicates before zeroing the
+    # content block: this is exactly the generator's parity audit.
     Xpar = X.copy()
+    Xpar[:, PRED] = Y
     Xpar[:, CONTENT] = 0.0
     Ppar = oracle_labels(Xpar)
     check("content-zero parity (sparse labels reproduced)",
