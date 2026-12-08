@@ -119,6 +119,7 @@ static int AUTOENCODE = 0;
 static int NORMALIZE = 1;
 static int INPAINT = 0;
 static int MASK_INPUT = 0;   /* conditional mode, hidden input coords folded */
+static int EXPORT_ONLY = 0;  /* load best.bin, export, do not train */
 static int MASKC[64];
 static int NMASK = 0;
 static int is_masked(size_t k){ for(int i=0;i<NMASK;i++) if(MASKC[i]==(int)k) return 1; return 0; }
@@ -503,13 +504,27 @@ static int export_lancius(const model* m, const char* path, size_t rows,
                           const double* muX, const double* sdX,
                           const double* muY, const double* sdY){
     if (rows < 1) rows = 1;
-    double* W1f=xcalloc(IN*H1,8,"W1f"); double* b1f=xcalloc(H1,8,"b1f");
+    /* Folded modes physically slice the masked columns out of the
+       exported first layer instead of relying on zero weight rows:
+       NaN/Inf at a masked raw coordinate must not leak (NaN*0 is NaN). */
+    int folded = (INPAINT || MASK_INPUT) && NMASK > 0;
+    size_t ncol = IN;
+    if (folded) {
+        ncol = 0;
+        for (size_t k = 0; k < IN; k++) if (!is_masked(k)) ncol++;
+        if (ncol == 0) {
+            fprintf(stderr, "export: all %zu inputs are masked\n", IN);
+            return -1;
+        }
+    }
+    double* W1f=xcalloc(ncol*H1,8,"W1f"); double* b1f=xcalloc(H1,8,"b1f");
     double* W3f=xcalloc(H2*OUT,8,"W3f"); double* b3f=xcalloc(OUT,8,"b3f");
+    size_t cc = 0;
     for (size_t k = 0; k < IN; k++) {
-        if ((INPAINT || MASK_INPUT) && is_masked(k))
-            continue;  /* folded rows stay 0: graph ignores masked inputs */
+        if (folded && is_masked(k)) continue;
         for (size_t j = 0; j < H1; j++)
-            W1f[k*H1+j] = m->W1[k*H1+j] / sdX[k];
+            W1f[cc*H1+j] = m->W1[k*H1+j] / sdX[k];
+        cc++;
     }
     for (size_t j = 0; j < H1; j++) {
         double s = m->b1[j];
@@ -526,13 +541,32 @@ static int export_lancius(const model* m, const char* path, size_t rows,
     lancius_graph* g = lancius_graph_create();
     if (!g) { free(W1f);free(b1f);free(W3f);free(b3f); return -1; }
     lancius_node* Xn  = lancius_input(g, rows, IN);
-    lancius_node* W1n = lancius_input(g, IN, H1);
+    lancius_node* W1n = lancius_input(g, ncol, H1);
     lancius_node* b1n = lancius_input(g, 1, H1);
     lancius_node* W2n = lancius_input(g, H1, H2);
     lancius_node* b2n = lancius_input(g, 1, H2);
     lancius_node* W3n = lancius_input(g, H2, OUT);
     lancius_node* b3n = lancius_input(g, 1, OUT);
-    if (!Xn||!W1n||!b1n||!W2n||!b2n||!W3n||!b3n) {
+    lancius_node* Xuse = Xn;
+    if (Xn && folded) {
+        lancius_node* parts[128];
+        uint32_t nparts = 0;
+        size_t k = 0, covered = 0;
+        while (k < IN && nparts < 128) {
+            if (is_masked(k)) { k++; continue; }
+            size_t s = k;
+            while (k < IN && !is_masked(k)) k++;
+            parts[nparts] = lancius_slice(g, Xn, 1, (uint32_t)s,
+                                          (uint32_t)(k - s));
+            if (!parts[nparts]) break;
+            covered += k - s;
+            nparts++;
+        }
+        Xuse = (nparts > 0 && covered == ncol)
+             ? lancius_concat(g, (const lancius_node* const*)parts,
+                              nparts, 1) : NULL;
+    }
+    if (!Xn||!W1n||!b1n||!W2n||!b2n||!W3n||!b3n||!Xuse) {
         lancius_graph_destroy(g); free(W1f);free(b1f);free(W3f);free(b3f); return -1;
     }
     lancius_node_bind_external(W1n, W1f);
@@ -541,7 +575,7 @@ static int export_lancius(const model* m, const char* path, size_t rows,
     lancius_node_bind_external(b2n, m->b2);
     lancius_node_bind_external(W3n, W3f);
     lancius_node_bind_external(b3n, b3f);
-    lancius_node* h1 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, Xn, W1n), b1n));
+    lancius_node* h1 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, Xuse, W1n), b1n));
     lancius_node* h2 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, h1, W2n), b2n));
     lancius_node* z3 = lancius_add(g, lancius_matmul(g, h2, W3n), b3n);
     if (!h1 || !h2 || !z3) {
@@ -690,6 +724,7 @@ int main(int argc, char** argv){
             if (ncores > 0) omp_set_num_threads(ncores);
         }
         else if (!strcmp(argv[i], "--export-lancius") && i+1 < argc) export_path=argv[++i];
+        else if (!strcmp(argv[i], "--export-only")) EXPORT_ONLY=1;
         else if (!strcmp(argv[i], "--lancius-rows") && i+1 < argc) lancius_rows=(size_t)strtoul(argv[++i],NULL,10);
         else if (!strcmp(argv[i], "--verify-lancius")) do_verify_rt=1;
         else if (!strcmp(argv[i], "--resume") && i+1 < argc) resume_path=argv[++i];
@@ -713,7 +748,7 @@ int main(int argc, char** argv){
         "  [--mask-inputs \"53,57,61\"] [--no-normalize]\n"
         "  [--early-stop-patience N] [--early-stop-min-delta f]\n"
         "  [--resume PATH] [--save-dir D]\n"
-        "  [--export-lancius PATH] [--lancius-rows N] [--verify-lancius]\n"
+        "  [--export-lancius PATH] [--export-only] [--lancius-rows N] [--verify-lancius]\n"
         "\n"
         "Creation trainer: IN -> H1 -> H2 -> OUT (linear), MSE loss.\n"
         "Trains models that CREATE outputs (conditional generation or\n"
@@ -783,6 +818,33 @@ int main(int argc, char** argv){
             for (size_t k = 0; k < IN; k++) { muX[k]=0.0; sdX[k]=1.0; }
             for (size_t k = 0; k < OUT; k++) { muY[k]=0.0; sdY[k]=1.0; }
         }
+    }
+    if (EXPORT_ONLY) {
+        if (!export_path) die("--export-only requires --export-lancius");
+        if (!has_ckpt) die("--export-only: no checkpoint in --save-dir");
+        char bestp[1024];
+        snprintf(bestp, sizeof bestp, "%s/best.bin", save_dir);
+        if (fsize(bestp) < 0) die2("--export-only: best.bin missing", bestp);
+        if (load_state(bestp, &m, muX, sdX, muY, sdY,
+                       &ckpt_step, &ckpt_best) != 0)
+            die2("--export-only: cannot load", bestp);
+        printf("export-only: %s (step=%ld best_mse=%.6g)\n",
+               bestp, ckpt_step, ckpt_best);
+        if (export_lancius(&m, export_path, lancius_rows, muX, sdX, muY, sdY) != 0)
+            die("export-lancius failed");
+        printf("exported %s (%zu rows, normalization folded: raw-in/raw-out)\n",
+               export_path, lancius_rows);
+        if (do_verify_rt) {
+            size_t vn = lancius_rows < te.n ? lancius_rows : te.n;
+            int vrc = verify_lancius(export_path, &m, te.X, vn,
+                                     muX, sdX, muY, sdY);
+            if (vrc != 0) die("verify-lancius failed");
+        }
+        mfree(&m);
+        free(muX); free(sdX); free(muY); free(sdY);
+        free(tr.X); free(tr.Y); free(va.X); free(va.Y);
+        free(te.X); free(te.Y);
+        return 0;
     }
     /* Apply (checkpoint stats win on resume, before any transform). */
     apply_stats(tr.X, tr.n, IN, muX, sdX);
