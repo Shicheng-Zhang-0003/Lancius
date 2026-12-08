@@ -13,6 +13,12 @@
  *     head must hallucinate the missing derivation predicates from the
  *     remaining context.  Exported graph folds the mask in (those input
  *     rows are zeroed), so it is invariant to the masked raw inputs.
+ *   masked-input conditional mode (--mask-inputs "53,57,61"): X with
+ *     the listed coords zeroed in NORMALIZED space -> created Y (MSE
+ *     on Y only).  Use when the creation target is not a full-row
+ *     reconstruction, e.g. predicate-only creation FEAT 65 -> OUT 3.
+ *     The mask is folded into the exported graph exactly as in inpaint
+ *     mode, so the artifact ignores the raw masked coords too.
  *
  * Architecture: IN -> H1(tanh) -> H2(tanh) -> OUT (LINEAR head: created
  * values are continuous, there is no softmax and no argmax anywhere).
@@ -112,9 +118,26 @@ static size_t g_step = 0;
 static int AUTOENCODE = 0;
 static int NORMALIZE = 1;
 static int INPAINT = 0;
+static int MASK_INPUT = 0;   /* conditional mode, hidden input coords folded */
 static int MASKC[64];
 static int NMASK = 0;
 static int is_masked(size_t k){ for(int i=0;i<NMASK;i++) if(MASKC[i]==(int)k) return 1; return 0; }
+
+static void parse_mask_coords(const char* spec, const char* what){
+    NMASK = 0;
+    const char* p = spec;
+    while (*p) {
+        char* end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p || v < 0 || v >= 4096) die2(what, "bad coord");
+        if (NMASK >= 64) die2(what, "too many coords");
+        MASKC[NMASK++] = (int)v;
+        p = end;
+        if (*p == ',') p++;
+        else if (*p) die2(what, "expected comma");
+    }
+    if (NMASK == 0) die2(what, "empty list");
+}
 
 /* ---- data ---- */
 typedef struct { size_t n; double* X; double* Y; } corpus;
@@ -385,7 +408,7 @@ static void eval_create_norm(const model* m, const corpus* c,
     if (!Yp) die("eval buffers");
     const double* Xin = c->X;
     double* Xmask = NULL;
-    if (INPAINT) {
+    if (INPAINT || MASK_INPUT) {
         Xmask=(double *)(void *)malloc(c->n*IN*sizeof(double));
         if (!Xmask) die("eval buffers");
         memcpy(Xmask, c->X, c->n*IN*sizeof(double));
@@ -483,14 +506,16 @@ static int export_lancius(const model* m, const char* path, size_t rows,
     double* W1f=xcalloc(IN*H1,8,"W1f"); double* b1f=xcalloc(H1,8,"b1f");
     double* W3f=xcalloc(H2*OUT,8,"W3f"); double* b3f=xcalloc(OUT,8,"b3f");
     for (size_t k = 0; k < IN; k++) {
-        if (INPAINT && is_masked(k)) continue;  /* folded rows stay 0: graph ignores masked inputs */
+        if ((INPAINT || MASK_INPUT) && is_masked(k))
+            continue;  /* folded rows stay 0: graph ignores masked inputs */
         for (size_t j = 0; j < H1; j++)
             W1f[k*H1+j] = m->W1[k*H1+j] / sdX[k];
     }
     for (size_t j = 0; j < H1; j++) {
         double s = m->b1[j];
         for (size_t k = 0; k < IN; k++)
-            if (!(INPAINT && is_masked(k))) s -= (muX[k]/sdX[k]) * m->W1[k*H1+j];
+            if (!((INPAINT || MASK_INPUT) && is_masked(k)))
+                s -= (muX[k]/sdX[k]) * m->W1[k*H1+j];
         b1f[j] = s;
     }
     for (size_t j = 0; j < H2; j++)
@@ -581,7 +606,7 @@ static int verify_lancius(const char* path, const model* m,
         lancius_schedule_destroy(sch); lancius_arena_destroy(ar);
         lancius_graph_destroy(g); return -1; }
     for (size_t i = 0; i < n*IN; i++) Xn2[i] = (Xraw[i]-muX[i%IN])/sdX[i%IN];
-    if (INPAINT)
+    if (INPAINT || MASK_INPUT)
         for (size_t i = 0; i < n; i++)
             for (int q = 0; q < NMASK; q++) Xn2[i*IN+MASKC[q]] = 0.0;
     fwd_norm(m, Xn2, n, ref);
@@ -653,20 +678,11 @@ int main(int argc, char** argv){
         else if (!strcmp(argv[i], "--inpaint")) INPAINT=1;
         else if (!strcmp(argv[i], "--inpaint-coords") && i+1 < argc) {
             INPAINT=1;
-            const char* spec = argv[++i];
-            NMASK=0;
-            const char* p = spec;
-            while (*p) {
-                char* end=NULL;
-                long v = strtol(p, &end, 10);
-                if (end == p || v < 0 || v >= 4096) die("--inpaint-coords: bad coord");
-                if (NMASK >= 64) die("--inpaint-coords: too many coords");
-                MASKC[NMASK++] = (int)v;
-                p = end;
-                if (*p == ',') p++;
-                else if (*p) die("--inpaint-coords: expected comma");
-            }
-            if (NMASK == 0) die("--inpaint-coords: empty list");
+            parse_mask_coords(argv[++i], "--inpaint-coords");
+        }
+        else if (!strcmp(argv[i], "--mask-inputs") && i+1 < argc) {
+            MASK_INPUT=1;
+            parse_mask_coords(argv[++i], "--mask-inputs");
         }
         else if (!strcmp(argv[i], "--no-normalize")) NORMALIZE=0;
         else if (!strcmp(argv[i], "--cores") && i+1 < argc) {
@@ -693,7 +709,8 @@ int main(int argc, char** argv){
         fprintf(stderr,
         "usage: train_create <dir> [H1 H2 EPOCHS BATCH]\n"
         "  [--seed N] [--lr L] [--lr-min frac] [--wd f] [--mom f] [--clip f]\n"
-        "  [--warmup-frac f] [--tol f] [--autoencode] [--inpaint] [--inpaint-coords \"53,57,61\"] [--no-normalize]\n"
+        "  [--warmup-frac f] [--tol f] [--autoencode] [--inpaint] [--inpaint-coords \"53,57,61\"]\n"
+        "  [--mask-inputs \"53,57,61\"] [--no-normalize]\n"
         "  [--early-stop-patience N] [--early-stop-min-delta f]\n"
         "  [--resume PATH] [--save-dir D]\n"
         "  [--export-lancius PATH] [--lancius-rows N] [--verify-lancius]\n"
@@ -717,10 +734,13 @@ int main(int argc, char** argv){
     if (!isfinite(EARLY_STOP_MIN_DELTA) || EARLY_STOP_MIN_DELTA < 0.0)
         die("--early-stop-min-delta must be finite and >= 0");
 
-    if (INPAINT && NMASK == 0) { MASKC[0]=53; MASKC[1]=57; MASKC[2]=61; NMASK=3; }
+    if ((INPAINT || MASK_INPUT) && NMASK == 0) {
+        MASKC[0]=53; MASKC[1]=57; MASKC[2]=61; NMASK=3;
+    }
     read_hdr(dir, &IN, &OUT, &ntrain, &nval, &ntest);
-    if (INPAINT) for (int q = 0; q < NMASK; q++)
-        if (MASKC[q] < 0 || MASKC[q] >= (int)IN) die("--inpaint-coords: coord out of range for FEAT");
+    if (INPAINT || MASK_INPUT) for (int q = 0; q < NMASK; q++)
+        if (MASKC[q] < 0 || MASKC[q] >= (int)IN)
+            die("--inpaint-coords/--mask-inputs: coord out of range for FEAT");
     if (ntrain == 0 || nval == 0 || ntest == 0) die("empty split in corpus.hdr");
 
     corpus tr = load_split(dir, "train", ntrain);
@@ -803,7 +823,10 @@ int main(int argc, char** argv){
            "  (%.3fM params)  MSE objective, linear creation head\n"
            "  schedule: steps/epoch=%zu total=%d (partial tail batch dropped)\n"
            "================================================================\n",
-           IN, H1, H2, OUT, INPAINT ? "inpaint" : (AUTOENCODE ? "autoencode" : "conditional"),
+           IN, H1, H2, OUT,
+           INPAINT ? "inpaint"
+                   : (MASK_INPUT ? "conditional, masked inputs"
+                                 : (AUTOENCODE ? "autoencode" : "conditional")),
            (double)nparams()/1e6, steps_per_epoch, total_steps);
 
     char path_best[1024], path_last[1024];
@@ -819,7 +842,7 @@ int main(int argc, char** argv){
                 memcpy(m.Xb + i*IN, tr.X + ri*IN, IN*sizeof(double));
                 if (AUTOENCODE || INPAINT) memcpy(m.Tb + i*OUT, m.Xb + i*IN, OUT*sizeof(double));
                 else memcpy(m.Tb + i*OUT, tr.Y + ri*OUT, OUT*sizeof(double));
-                if (INPAINT)
+                if (INPAINT || MASK_INPUT)
                     for (int q = 0; q < NMASK; q++) m.Xb[i*IN+MASKC[q]] = 0.0;
             }
             double loss = step_model(&m);
@@ -880,7 +903,7 @@ int main(int argc, char** argv){
     {
         double* Yp=(double *)(void *)malloc(te.n*OUT*sizeof(double));
         if (!Yp) die("eval buffers");
-        if (INPAINT) {
+        if (INPAINT || MASK_INPUT) {
             double* Xm=(double *)(void *)malloc(te.n*IN*sizeof(double));
             if (!Xm) die("eval buffers");
             memcpy(Xm, te.X, te.n*IN*sizeof(double));
