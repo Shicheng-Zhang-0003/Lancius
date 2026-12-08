@@ -1,0 +1,113 @@
+================================================================
+  Lancius CREATION trainer  65 -> 4096 -> 7168 -> 3 (conditional, masked inputs)
+  (29.659M params)  MSE objective, linear creation head
+  schedule: steps/epoch=232 total=2320 (partial tail batch dropped)
+================================================================
+  epoch 1 step 100 mse=0.342572 lr=0.0199913
+  epoch 1 step 200 mse=0.305876 lr=0.0198375
+epoch  1/10 train_mse=0.373103  val MSE=0.0801682 MAE=0.219989 within_tol=0.0277
+  -> new best (val MSE=0.0801682)
+  epoch 2 step 100 mse=0.326770 lr=0.0193455
+  epoch 2 step 200 mse=0.314009 lr=0.0187632
+epoch  2/10 train_mse=0.313745  val MSE=0.0868348 MAE=0.220465 within_tol=0.0251
+  epoch 3 step 100 mse=0.309633 lr=0.0177388
+  epoch 3 step 200 mse=0.279096 lr=0.0167885
+epoch  3/10 train_mse=0.296490  val MSE=0.0704123 MAE=0.206484 within_tol=0.0334
+  -> new best (val MSE=0.0704123)
+  epoch 4 step 100 mse=0.234845 lr=0.0153383
+  epoch 4 step 200 mse=0.238145 lr=0.0141187
+epoch  4/10 train_mse=0.256212  val MSE=0.0545916 MAE=0.169287 within_tol=0.0527
+  -> new best (val MSE=0.0545916)
+  epoch 5 step 100 mse=0.158158 lr=0.0123933
+  epoch 5 step 200 mse=0.107844 lr=0.0110313
+epoch  5/10 train_mse=0.149458  val MSE=0.027602 MAE=0.101423 within_tol=0.1257
+  -> new best (val MSE=0.027602)
+  epoch 6 step 100 mse=0.116697 lr=0.00921002
+  epoch 6 step 200 mse=0.090965 lr=0.00784704
+epoch  6/10 train_mse=0.100600  val MSE=0.0237701 MAE=0.0895714 within_tol=0.1686
+  -> new best (val MSE=0.0237701)
+  epoch 7 step 100 mse=0.079150 lr=0.00611922
+  epoch 7 step 200 mse=0.082665 lr=0.00489696
+epoch  7/10 train_mse=0.092202  val MSE=0.022288 MAE=0.0832742 within_tol=0.2160
+  -> new best (val MSE=0.022288)
+  epoch 8 step 100 mse=0.115491 lr=0.00344213
+  epoch 8 step 200 mse=0.075576 lr=0.00248762
+epoch  8/10 train_mse=0.088345  val MSE=0.0216761 MAE=0.0815966 within_tol=0.2213
+  -> new best (val MSE=0.0216761)
+  epoch 9 step 100 mse=0.069674 lr=0.00145698
+  epoch 9 step 200 mse=0.069449 lr=0.000869406
+epoch  9/10 train_mse=0.086372  val MSE=0.0213288 MAE=0.0811257 within_tol=0.2342
+  -> new best (val MSE=0.0213288)
+  epoch 10 step 100 mse=0.091331 lr=0.000370063
+  epoch 10 step 200 mse=0.071877 lr=0.000210498
+epoch 10/10 train_mse=0.085698  val MSE=0.0212535 MAE=0.0805407 within_tol=0.2389
+  -> new best (val MSE=0.0212535)
+loaded best.bin (step=2320 val_mse=0.0212535) for final eval
+created[0] target: 0.0000 1.0000 1.0000  created: -0.1642 0.9686 0.9809
+created[1] target: 0.0000 1.0000 0.0000  created: -0.2282 0.9758 0.1428
+created[2] target: 0.0000 1.0000 0.0000  created: -0.1963 0.9734 -0.0737
+================================================================
+FINAL test creations: MSE=0.0230940998 MAE=0.0827172758 within_tol(0.01)=0.2308
+================================================================
+exported generation_2/2MC/2MC1/models/create_2mc1_content.lancius (128 rows, normalization folded: raw-in/raw-out)
+verify-lancius: max|diff| = 4.663e-15 maxrel = 4.454e-15
+auto-resuming from generation_2/2MC/2MC1/training_create_pred/last.bin (step=2320 best_mse=0.0212535); use a fresh --save-dir to train from scratch
+================================================================
+  Lancius CREATION trainer  65 -> 4096 -> 7168 -> 3 (conditional, masked inputs)
+  (29.659M params)  MSE objective, linear creation head
+  schedule: steps/epoch=232 total=4640 (partial tail batch dropped)
+================================================================
+  epoch 11 step 100 mse=0.086589 lr=0.00494809
+  epoch 11 step 200 mse=0.059528 lr=0.00460319
+epoch 11/20 train_mse=0.086269  val MSE=0.0212102 MAE=0.080199 within_tol=0.2352
+  -> new best (val MSE=0.0212102)
+  epoch 12 step 100 mse=0.077848 lr=0.00415153
+  epoch 12 step 200 mse=0.069920 lr=0.00381423
+epoch 12/20 train_mse=0.084268  val MSE=0.0208481 MAE=0.0788791 within_tol=0.2514
+  -> new best (val MSE=0.0208481)
+auto-resuming from generation_2/2MC/2MC1/training_create_pred/last.bin (step=2784 best_mse=0.0208481); use a fresh --save-dir to train from scratch
+================================================================
+  Lancius CREATION trainer  65 -> 4096 -> 7168 -> 3 (conditional, masked inputs)
+  (29.659M params)  MSE objective, linear creation head
+  schedule: steps/epoch=232 total=4640 (partial tail batch dropped)
+================================================================
+  epoch 13 step 100 mse=0.103309 lr=0.00675696
+  epoch 13 step 200 mse=0.067114 lr=0.00611522
+epoch 13/20 train_mse=0.084072  val MSE=0.0202845 MAE=0.0809513 within_tol=0.2090
+  -> new best (val MSE=0.0202845)
+  epoch 14 step 100 mse=0.072870 lr=0.00529834
+  epoch 14 step 200 mse=0.071938 lr=0.00470624
+epoch 14/20 train_mse=0.081223  val MSE=0.0200146 MAE=0.0800184 within_tol=0.2384
+  -> new best (val MSE=0.0200146)
+  epoch 15 step 100 mse=0.059437 lr=0.00396534
+  epoch 15 step 200 mse=0.086910 lr=0.00343838
+epoch 15/20 train_mse=0.079275  val MSE=0.0193312 MAE=0.0750238 within_tol=0.2892
+  -> new best (val MSE=0.0193312)
+  epoch 16 step 100 mse=0.066736 lr=0.00279286
+  epoch 16 step 200 mse=0.077454 lr=0.00234481
+epoch 16/20 train_mse=0.077536  val MSE=0.0189423 MAE=0.0737252 within_tol=0.3016
+  -> new best (val MSE=0.0189423)
+  epoch 17 step 100 mse=0.068840 lr=0.00181155
+  epoch 17 step 200 mse=0.073548 lr=0.00145416
+epoch 17/20 train_mse=0.076469  val MSE=0.0189337 MAE=0.0735699 within_tol=0.2984
+  epoch 18 step 100 mse=0.068490 lr=0.00104712
+  epoch 18 step 200 mse=0.089522 lr=0.000789712
+epoch 18/20 train_mse=0.075721  val MSE=0.0187477 MAE=0.0726086 within_tol=0.3207
+  -> new best (val MSE=0.0187477)
+  epoch 19 step 100 mse=0.090345 lr=0.000519538
+  epoch 19 step 200 mse=0.052281 lr=0.000368865
+epoch 19/20 train_mse=0.075263  val MSE=0.0186233 MAE=0.0714009 within_tol=0.3210
+  -> new best (val MSE=0.0186233)
+  epoch 20 step 100 mse=0.076793 lr=0.000242626
+  epoch 20 step 200 mse=0.074709 lr=0.000202626
+epoch 20/20 train_mse=0.074966  val MSE=0.0185707 MAE=0.0718876 within_tol=0.3174
+  -> new best (val MSE=0.0185707)
+loaded best.bin (step=4640 val_mse=0.0185707) for final eval
+created[0] target: 0.0000 1.0000 1.0000  created: -0.1249 0.9824 0.9376
+created[1] target: 0.0000 1.0000 0.0000  created: -0.1845 0.9898 0.1130
+created[2] target: 0.0000 1.0000 0.0000  created: -0.1222 0.9920 -0.0558
+================================================================
+FINAL test creations: MSE=0.0202639627 MAE=0.0734818092 within_tol(0.01)=0.3329
+================================================================
+exported generation_2/2MC/2MC1/models/create_2mc1_content.lancius (128 rows, normalization folded: raw-in/raw-out)
+verify-lancius: max|diff| = 4.996e-15 maxrel = 4.766e-15
