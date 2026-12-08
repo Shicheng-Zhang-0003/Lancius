@@ -382,19 +382,28 @@ training machinery:
 | Creation | `examples/train_create.c`, `generation_2/2MC/` (track plan) |
 | Proof discipline | `docs/DESPOT_TRUTH_V2.md`, `make check*` gates |
 
-## Appendix D: frontier program implementation status (2026-12-06)
+## Appendix D: frontier program implementation status (2026-12-07)
 
 - **R1 verify-while-generating**: LANDED (partial) — sequential SPRT
   ledger over claimed values in 2M8's generative FDE (first-occurrence
   and saturated fast paths preserved; borderline repeats must cross
   the Wald boundary A≈4.50).
-- **R2 certificate-carrying features**: IN PROGRESS — augmented-row
-  format + bottleneck ablation landed in 2MC1 (shuffle-all collapses
-  balanced-acc to chance in all 8 families; family-mode = 0.500
-  exactly). A creation-only 30.1M pooled-I7 model trained 2026-12-07
-  (masked MSE 0.082–0.137/family, bacc 0.86–0.95, permutation control
-  collapses to ~0.5 — sparse-row limit unchanged). Corpus generator
-  v1 (content block) is the next step.
+- **R2 certificate-carrying features**: LANDED (first positive
+  result) — content corpus v1 + predicate-only creation in 2MC1.
+  Rows carry parameters, candidate claim, canonical steps and
+  residual evals on the spare coords; the creation model
+  (65→4096→7168→3, 29.66M, `--mask-inputs "53,57,61"`) predicts only
+  the three derivation predicates. On the algorithm-held-out test it
+  agrees with the exact oracle at 0.989 (bacc 0.993, false-valid
+  1.5%). Label-1 producibility — the sparse model's recorded failure
+  (0/13,287) — is recovered: 936 created, 0.935 recall. Content
+  permutation collapses bacc 0.993 → 0.816, below the 0.849
+  content-free prior, so the falsification criterion (controls don't
+  collapse) is not met; the literal ≤0.65 gate is unreachable on
+  this schema because unmasked sparse coords alone give 0.849.
+  Exported graph matches the checkpoint at 5.9e-15 and ignores the
+  raw masked coords exactly (mask folded into the weights). Creation
+  remains advisory; the exact checker still decides.
 - **R3 clone-correlation evidence**: LANDED (estimator form) —
   latent-logit intraclass ρ̂ with n_eff = n/(1+(n−1)ρ̂) on the
   posterior path; aliased clones remain one observation.
