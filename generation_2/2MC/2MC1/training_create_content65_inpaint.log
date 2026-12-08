@@ -1,0 +1,25 @@
+================================================================
+  Lancius CREATION trainer  65 -> 4096 -> 7168 -> 65 (inpaint)
+  (30.104M params)  MSE objective, linear creation head
+  schedule: steps/epoch=232 total=1856 (partial tail batch dropped)
+================================================================
+  epoch 1 step 100 mse=0.098224 lr=0.0199709
+  epoch 1 step 200 mse=0.035210 lr=0.0196893
+epoch  1/8 train_mse=0.179649  val MSE=0.311627 MAE=0.169382 within_tol=0.4496
+  -> new best (val MSE=0.311627)
+  epoch 2 step 100 mse=0.036121 lr=0.0188746
+  epoch 2 step 200 mse=0.034153 lr=0.0179459
+epoch  2/8 train_mse=0.047477  val MSE=0.175579 MAE=0.1281 within_tol=0.4824
+  -> new best (val MSE=0.175579)
+  epoch 3 step 100 mse=0.027369 lr=0.0163609
+  epoch 3 step 200 mse=0.030369 lr=0.0149349
+epoch  3/8 train_mse=0.039199  val MSE=0.131753 MAE=0.111464 within_tol=0.4947
+  -> new best (val MSE=0.131753)
+  epoch 4 step 100 mse=0.037166 lr=0.0128356
+  epoch 4 step 200 mse=0.040238 lr=0.0111428
+auto-resuming from generation_2/2MC/2MC1/training_create_content/last.bin (step=696 best_mse=0.131753); use a fresh --save-dir to train from scratch
+================================================================
+  Lancius CREATION trainer  65 -> 4096 -> 7168 -> 65 (inpaint)
+  (30.104M params)  MSE objective, linear creation head
+  schedule: steps/epoch=232 total=1856 (partial tail batch dropped)
+================================================================
