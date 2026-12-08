@@ -125,6 +125,16 @@ rows (permutation control collapses balanced-acc to ~0.5, as the
 ablation predicted). Content conditioning (augmented rows) is still
 the open 2MC2+ step; creation here remains advisory, never acceptance.
 
+Per-algo worst cases (test, n>=100): `algebra/partial_fractions`
+bacc 0.956 / false-valid 0.088 / label-1 recall 0.500 (n=305, only
+10 label-1 rows), `calculus/inflection_cubic` bacc 0.959 (n=180).
+These are inside the passing per-family aggregates; they identify
+where content-conditioned creation is still weakest. Data audit:
+test is algorithm-disjoint from train/val (36 held-out algos), but
+8 rows (0.075%, 2 number-theory instances duplicated across two
+equivalent algos) are byte-identical to train rows; removing them
+changes no reported pooled metric at 4 d.p.
+
 Reproduce:
 ```bash
 python3 generation_2/2MC/2MC1/scripts/prepare_corpus_2mc1.py
@@ -245,7 +255,7 @@ advisory (creation proposes and ranks, exact checkers accept).
 | Training | batch 256, lr 0.02 warmup+cosine, SGDM 0.9, wd 1e-4, clip 5.0, seed 20261207; 10 epochs from scratch, then warm restart to 20 epochs (2,320 → 4,640 steps) |
 | Checkpoint selection | best val MSE, step 4,640: 0.0185707 |
 | Final test | predicate MSE 0.020264, MAE 0.073482, within-0.01 0.3329 |
-| Export | `models/create_2mc1_content.lancius` (raw-in/raw-out, normalization + mask folded); verify maxrel **4.8e-15** |
+| Export | `models/create_2mc1_content.lancius` (raw-in/raw-out, normalization folded, masked cols sliced out of graph); verify maxrel **4.8e-15** |
 
 Per-family held-out test (algorithm-held-out; predicate MSE over the
 three created coords in raw units):
@@ -285,7 +295,7 @@ balanced accuracy by ≥0.10 and land at/below the content-free prior
 acceptance gate; creation remains advisory and the exact checker
 still decides.
 
-### Stress test (2026-12-07): 27/27 PASS
+### Stress test (2026-12-07): 28/28 PASS
 
 `scripts/stress_creation_2mc1_pred.py` on the final 29.66M
 checkpoint (`training_create_pred/best.bin`, step 4,640):
@@ -314,7 +324,19 @@ checkpoint (`training_create_pred/best.bin`, step 4,640):
   (0/10,733 mismatches).
 - **Exported graph:** matches checkpoint forward at maxrel
   **5.9e-15**; scrambling raw coords 53/57/61 through the exported
-  graph changes outputs by exactly 0 (mask folded into the weights).
+  graph changes outputs by exactly 0 (masked cols sliced out of the
+  graph, so NaN/Inf at masked raw coords cannot leak); non-finite
+  masked raw values confirmed finite+identical through the export.
+
+Per-algo worst cases (test, n>=100): `algebra/partial_fractions`
+bacc 0.956 / false-valid 0.088 / label-1 recall 0.500 (n=305, only
+10 label-1 rows), `calculus/inflection_cubic` bacc 0.959 (n=180).
+These are inside the passing per-family aggregates; they identify
+where content-conditioned creation is still weakest. Data audit:
+test is algorithm-disjoint from train/val (36 held-out algos), but
+8 rows (0.075%, 2 number-theory instances duplicated across two
+equivalent algos) are byte-identical to train rows; removing them
+changes no reported pooled metric at 4 d.p.
 
 Reproduce:
 ```bash

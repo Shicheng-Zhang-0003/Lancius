@@ -22,7 +22,8 @@ Self-contained battery (exit 0 iff all gated checks pass):
      coords reproduces every sparse label exactly.
   8. Exported graph: harness-compared against checkpoint forward
      (maxrel <= 1e-9); raw masked coords 53/57/61 scrambled via the
-     exported graph change nothing (mask folded into weights).
+     exported graph change nothing; NaN/Inf masked raw values also
+     cannot leak (masked columns sliced out of the graph).
 
 Usage: python3 generation_2/2MC/2MC1/scripts/stress_creation_2mc1_pred.py
 Requires build/lib/liblancius.a (make build/bin/train_create).
@@ -313,6 +314,12 @@ def main() -> int:
             d = float(np.max(np.abs(out2 - out))) / (1.0 + float(np.max(np.abs(out))))
             check("exported masked-coord invariance", d <= 1e-9,
                   f"maxreldiff={d:.3g}")
+            Xbad = sub.copy()
+            Xbad[:, PRED] = np.array([np.nan, np.inf, -np.inf])
+            outb, relb = export_forward(Xbad)
+            check("exported ignores non-finite masked coords",
+                  bool(np.all(np.isfinite(outb))) and relb <= 1e-9,
+                  f"maxrel={relb:.3g} finite={bool(np.all(np.isfinite(outb)))}")
             tt = time.time()
             export_forward(sub)
             check("exported forward timing (512 rows)", True,
