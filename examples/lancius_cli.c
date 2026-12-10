@@ -2,7 +2,7 @@
  *
  * Verbs:
  *   help | doctor | status | models | demo | datasets | train | run | info |
- *   convert | export | eval | tui
+ *   convert | export | eval | generate | tui
  *
  * Design notes (binding):
  * - Generic framework operations only. No truth-algebra opcodes, no verifier
@@ -16,6 +16,7 @@
  */
 #define _POSIX_C_SOURCE 200112L
 #include <lancius.h>
+#include <lancius/lancius_serialize_v2.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +55,7 @@ static void print_usage(void) {
     printf("  lancius train mnist|cifar10|verifier [--dry]\n");
     printf("  lancius run <model.lancius> [--input f.bin] [--mode wave|static] [--fill random|zero|one] [--topk K] [--show N]\n");
     printf("  lancius eval <model.lancius> [--mode wave|static]   run vendored micromodel end to end (R2-6 gate)\n");
+    printf("  lancius generate <decode.lancius> --prompt ID[,ID...] [--tokens N] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty F]\n");
     printf("  lancius info <model.lancius> [--nodes]\n");
     printf("  lancius convert onnx2lancius <in.onnx> <out.lancius>\n");
     printf("  lancius convert lancius2onnx <in.lancius> <out.onnx>\n");
@@ -269,6 +271,7 @@ static int cmd_datasets(int argc, char **argv);
 static int cmd_info(int argc, char **argv);
 static int cmd_run(int argc, char **argv);
 static int cmd_eval(int argc, char **argv);
+static int cmd_generate(int argc, char **argv);
 static int cmd_train(int argc, char **argv);
 static int cmd_convert(int argc, char **argv);
 static int cmd_export(int argc, char **argv);
@@ -1328,6 +1331,379 @@ static int cmd_eval(int argc, char **argv) {
     return 0;
 }
 
+/* ---------------- generate ---------------- */
+
+static void print_generate_help(void) {
+    printf("usage: lancius generate <decode.lancius> --prompt ID[,ID...] [options]\n");
+    printf("  runs a 1-token decode graph through the KV-cache decode session and\n");
+    printf("  samples new token ids; the model is inspected, not name-annotated.\n");
+    printf("  --prompt IDS   comma/space separated token ids (default: one --bos token)\n");
+    printf("  --bos ID       token used when --prompt is empty (default 0)\n");
+    printf("  --tokens N     maximum new tokens (default 16)\n");
+    printf("  --temp T       temperature; <= 0 is greedy (default 0)\n");
+    printf("  --top-k K      keep the K best logits; 0 disables (default 0)\n");
+    printf("  --top-p P      nucleus mass in (0,1]; 1 disables (default 1.0)\n");
+    printf("  --min-p P      keep tokens with prob >= P * max prob; 0 disables (default 0)\n");
+    printf("  --repeat-penalty F  HF-style repetition penalty; 1 disables (default 1)\n");
+    printf("  --presence-penalty F  subtract F once per seen token (default 0)\n");
+    printf("  --frequency-penalty F subtract F per occurrence (default 0)\n");
+    printf("  --seed S       sampler seed (default 42)\n");
+    printf("  --eos ID       stop when this token is generated (default: never)\n");
+    printf("  --max-seq N    bound the cache; default: model position table\n");
+    printf("  --vocab FILE   token table (one per line) for text prompt/output\n");
+    printf("  --bytes        byte-level text I/O instead of --vocab (256 ids)\n");
+    printf("  --prompt-text S  prompt given as text, encoded with --vocab/--bytes\n");
+    printf("examples:\n");
+    printf("  lancius generate copy_decode.lancius --prompt 9,1,8 --tokens 3\n");
+    printf("  lancius generate chat.lancius --prompt 1,5,2 --temp 0.8 --top-k 40 --top-p 0.95\n");
+    printf("  lancius generate bytes.lancius --bytes --prompt-text hello --tokens 32\n");
+    printf("  (get a decode model with: train_generate --export-decode copy.lancius)\n");
+}
+
+static int parse_token_list(const char *s, uint32_t **out, size_t *out_n) {
+    uint32_t *v = NULL;
+    size_t n = 0, cap = 0;
+    const char *p = s;
+    if (!s || !out || !out_n) return -1;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (!*p) break;
+        if (!isdigit((unsigned char)*p)) { free(v); return -1; }
+        errno = 0;
+        {
+            char *end = NULL;
+            unsigned long long u = strtoull(p, &end, 10);
+            if (end == p || errno == ERANGE || u > UINT32_MAX) { free(v); return -1; }
+            if (*end && !isspace((unsigned char)*end) && *end != ',') { free(v); return -1; }
+            if (n == cap) {
+                size_t ncap = cap ? cap * 2 : 16;
+                uint32_t *nv = (uint32_t *)realloc(v, ncap * sizeof(*v));
+                if (!nv) { free(v); return -1; }
+                v = nv;
+                cap = ncap;
+            }
+            v[n++] = (uint32_t)u;
+            p = end;
+        }
+    }
+    if (n == 0) { free(v); return -1; }
+    *out = v;
+    *out_n = n;
+    return 0;
+}
+
+static int cmd_generate(int argc, char **argv) {
+    const char *model = NULL;
+    const char *prompt_s = NULL;
+    const char *prompt_text = NULL;
+    const char *vocab_path = NULL;
+    int bytes_mode = 0;
+    size_t max_new = 16;
+    double temperature = 0.0;
+    size_t top_k = 0;
+    double top_p = 1.0;
+    double rep_pen = 1.0, pres_pen = 0.0, freq_pen = 0.0, min_p = 0.0;
+    uint64_t seed = 42;
+    uint32_t bos = 0;
+    uint32_t eos = 0;
+    int has_eos = 0;
+    size_t max_seq = 0;
+    uint32_t *tokens = NULL;
+    size_t prompt_len = 0;
+    uint32_t *out = NULL;
+    size_t out_len = 0;
+    lancius_graph *g = NULL;
+    lancius_decode_session *sess = NULL;
+    lancius_tokenizer *tk = NULL;
+    int rc = 1;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_s = argv[++i];
+        else if (strcmp(argv[i], "--prompt-text") == 0 && i + 1 < argc) prompt_text = argv[++i];
+        else if (strcmp(argv[i], "--vocab") == 0 && i + 1 < argc) vocab_path = argv[++i];
+        else if (strcmp(argv[i], "--bytes") == 0) bytes_mode = 1;
+        else if (strcmp(argv[i], "--bos") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            unsigned long long v;
+            i++;
+            errno = 0;
+            v = strtoull(argv[i], &ep, 10);
+            if (!ep || *ep || errno == ERANGE || v > UINT32_MAX) {
+                printf("FAIL: bad --bos '%s'\n", argv[i]);
+                return 2;
+            }
+            bos = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            long v;
+            i++;
+            v = strtol(argv[i], &ep, 10);
+            if (!ep || *ep || v < 0 || v > 1000000) {
+                printf("FAIL: bad --tokens '%s' (want 0..1000000)\n", argv[i]);
+                return 2;
+            }
+            max_new = (size_t)v;
+        }
+        else if ((strcmp(argv[i], "--temp") == 0 || strcmp(argv[i], "--temperature") == 0) && i + 1 < argc) {
+            char *ep = NULL;
+            i++;
+            temperature = strtod(argv[i], &ep);
+            if (!ep || *ep || !isfinite(temperature) || temperature < 0.0) {
+                printf("FAIL: bad --temp '%s' (want a finite value >= 0)\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            long v;
+            i++;
+            v = strtol(argv[i], &ep, 10);
+            if (!ep || *ep || v < 0 || v > 1000000) {
+                printf("FAIL: bad --top-k '%s' (want 0..1000000)\n", argv[i]);
+                return 2;
+            }
+            top_k = (size_t)v;
+        }
+        else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            i++;
+            top_p = strtod(argv[i], &ep);
+            if (!ep || *ep || !isfinite(top_p) || top_p <= 0.0 || top_p > 1.0) {
+                printf("FAIL: bad --top-p '%s' (want (0,1])\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--repeat-penalty") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            i++;
+            rep_pen = strtod(argv[i], &ep);
+            if (!ep || *ep || !isfinite(rep_pen) || rep_pen < 1.0) {
+                printf("FAIL: bad --repeat-penalty '%s' (want >= 1)\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            i++;
+            pres_pen = strtod(argv[i], &ep);
+            if (!ep || *ep || !isfinite(pres_pen)) {
+                printf("FAIL: bad --presence-penalty '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--frequency-penalty") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            i++;
+            freq_pen = strtod(argv[i], &ep);
+            if (!ep || *ep || !isfinite(freq_pen)) {
+                printf("FAIL: bad --frequency-penalty '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            i++;
+            min_p = strtod(argv[i], &ep);
+            if (!ep || *ep || !isfinite(min_p) || min_p < 0.0 || min_p > 1.0) {
+                printf("FAIL: bad --min-p '%s' (want [0,1])\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            i++;
+            errno = 0;
+            seed = strtoull(argv[i], &ep, 10);
+            if (!ep || *ep || errno == ERANGE) {
+                printf("FAIL: bad --seed '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--eos") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            unsigned long long v;
+            i++;
+            errno = 0;
+            v = strtoull(argv[i], &ep, 10);
+            if (!ep || *ep || errno == ERANGE || v > UINT32_MAX) {
+                printf("FAIL: bad --eos '%s'\n", argv[i]);
+                return 2;
+            }
+            eos = (uint32_t)v;
+            has_eos = 1;
+        }
+        else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) {
+            char *ep = NULL;
+            long v;
+            i++;
+            v = strtol(argv[i], &ep, 10);
+            if (!ep || *ep || v < 0 || v > 1000000) {
+                printf("FAIL: bad --max-seq '%s' (want 0..1000000)\n", argv[i]);
+                return 2;
+            }
+            max_seq = (size_t)v;
+        }
+        else if (is_help_arg(argv[i])) {
+            print_generate_help();
+            return 0;
+        }
+        else if (argv[i][0] == '-') {
+            printf("FAIL: unknown option '%s'\n", argv[i]);
+            print_generate_help();
+            return 2;
+        }
+        else if (!model) model = argv[i];
+        else {
+            printf("FAIL: unexpected argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!model) {
+        print_generate_help();
+        return 2;
+    }
+    if (!file_exists(model)) {
+        printf("FAIL: missing model %s\n", model);
+        return 1;
+    }
+
+    g = lancius_graph_load_v2(model);
+    if (!g) {
+        printf("FAIL: load %s: %s\n", model, lancius_error_string(lancius_get_error()));
+        return 1;
+    }
+    sess = lancius_decode_session_create(g, max_seq);
+    if (!sess) {
+        printf("FAIL: not a decode graph: %s\n", lancius_error_string(lancius_get_error()));
+        goto done;
+    }
+
+    if (vocab_path && bytes_mode) {
+        printf("FAIL: --vocab and --bytes are mutually exclusive\n");
+        goto done;
+    }
+    if (vocab_path) tk = lancius_tokenizer_load(vocab_path);
+    else if (bytes_mode) tk = lancius_tokenizer_byte_level();
+    if ((vocab_path || bytes_mode) && !tk) {
+        printf("FAIL: tokenizer: %s\n", lancius_error_string(lancius_get_error()));
+        goto done;
+    }
+
+    if (prompt_text) {
+        if (prompt_s) {
+            printf("FAIL: --prompt and --prompt-text are mutually exclusive\n");
+            goto done;
+        }
+        if (!tk) {
+            printf("FAIL: --prompt-text needs --vocab FILE or --bytes\n");
+            goto done;
+        }
+        size_t len = strlen(prompt_text);
+        tokens = (uint32_t *)malloc((len ? len : 1) * sizeof(*tokens));
+        if (!tokens) { printf("FAIL: out of memory\n"); goto done; }
+        if (lancius_tokenizer_encode(tk, prompt_text, len, tokens, len, &prompt_len) != 0) {
+            printf("FAIL: cannot encode prompt text: %s\n", lancius_error_string(lancius_get_error()));
+            goto done;
+        }
+        if (prompt_len == 0) {
+            printf("FAIL: prompt text encoded to zero tokens\n");
+            goto done;
+        }
+    } else if (prompt_s) {
+        if (parse_token_list(prompt_s, &tokens, &prompt_len) != 0) {
+            printf("FAIL: bad --prompt '%s' (want integer ids separated by commas)\n", prompt_s);
+            goto done;
+        }
+    } else {
+        tokens = (uint32_t *)malloc(sizeof(*tokens));
+        if (!tokens) { printf("FAIL: out of memory\n"); goto done; }
+        tokens[0] = bos;
+        prompt_len = 1;
+    }
+
+    {
+        size_t vocab = lancius_decode_session_vocab(sess);
+        size_t cap = lancius_decode_session_max_seq(sess);
+        for (size_t i = 0; i < prompt_len; i++) {
+            if (tokens[i] >= vocab) {
+                printf("FAIL: prompt token %u is outside the vocabulary [0,%zu)\n", tokens[i], vocab);
+                goto done;
+            }
+        }
+        if (prompt_len > cap) {
+            printf("FAIL: prompt length %zu exceeds the model position bound %zu\n", prompt_len, cap);
+            goto done;
+        }
+        /* Generation calls logits_fn for n = prompt_len .. prompt_len+max_new-1,
+         * so the largest position fed is prompt_len+max_new-2. */
+        if (max_new > 0 && prompt_len + max_new - 1 > cap) {
+            printf("FAIL: prompt %zu + new %zu needs position bound %zu, model allows %zu\n",
+                   prompt_len, max_new, prompt_len + max_new - 1, cap);
+            goto done;
+        }
+        if (prompt_len > SIZE_MAX - max_new) {
+            printf("FAIL: generation length overflows\n");
+            goto done;
+        }
+        out = (uint32_t *)malloc((prompt_len + max_new) * sizeof(*out));
+        if (!out) { printf("FAIL: out of memory\n"); goto done; }
+
+        lancius_sampler_t samp;
+        lancius_sampler_seed(&samp, seed);
+        lancius_sample_config_t cfg = {temperature, top_k, top_p,
+                                       rep_pen, pres_pen, freq_pen, min_p};
+        if (lancius_generate(&samp, lancius_decode_logits_fn, sess, vocab,
+                             tokens, prompt_len, max_new, &cfg,
+                             eos, has_eos, out, prompt_len + max_new, &out_len) != 0) {
+            printf("FAIL: generation: %s\n", lancius_error_string(lancius_get_error()));
+            goto done;
+        }
+
+        printf("model: %s (vocab=%zu max_seq=%zu layers=%zu)\n",
+               model, vocab, cap, lancius_decode_session_layer_count(sess));
+        printf("prompt:");
+        for (size_t i = 0; i < prompt_len; i++) printf(" %u", tokens[i]);
+        printf("\noutput:");
+        for (size_t i = 0; i < out_len; i++) printf(" %u", out[i]);
+        printf("\ngenerated:");
+        for (size_t i = prompt_len; i < out_len; i++) printf(" %u", out[i]);
+        printf("\n");
+        if (tk) {
+            size_t cap_t = out_len * 4 + 16;
+            char *text = NULL;
+            size_t text_len = 0;
+            for (int tries = 0; tries < 20 && cap_t <= (1u << 26); tries++) {
+                text = (char *)malloc(cap_t);
+                if (!text) break;
+                if (lancius_tokenizer_decode(tk, out, out_len, text, cap_t, &text_len) == 0) break;
+                free(text);
+                text = NULL;
+                if (lancius_get_error() != LANCIUS_ERROR_LIMIT) break;
+                lancius_clear_error();
+                cap_t *= 2;
+            }
+            if (!text) {
+                printf("FAIL: cannot decode output text: %s\n", lancius_error_string(lancius_get_error()));
+                goto done;
+            }
+            printf("text: ");
+            fwrite(text, 1, text_len, stdout);
+            if (text_len == 0 || text[text_len - 1] != '\n') printf("\n");
+            free(text);
+        }
+    }
+    rc = 0;
+
+done:
+    free(out);
+    free(tokens);
+    if (tk) lancius_tokenizer_destroy(tk);
+    if (sess) lancius_decode_session_destroy(sess);
+    if (g) lancius_graph_destroy(g);
+    return rc;
+}
+
 /* ---------------- convert / export ---------------- */
 
 static void print_convert_help(void) {
@@ -1503,6 +1879,14 @@ static void print_verb_help(const char *verb) {
         print_run_help();
         return;
     }
+    if (strcmp(verb, "eval") == 0) {
+        printf("usage: lancius eval <model.lancius> [--mode wave|static]\n");
+        return;
+    }
+    if (strcmp(verb, "generate") == 0) {
+        print_generate_help();
+        return;
+    }
     if (strcmp(verb, "info") == 0) {
         print_info_help();
         return;
@@ -1612,6 +1996,7 @@ static void tui_menu(void) {
     printf(" 8 info            inspect a model file\n");
     printf(" 9 convert/export  onnx <-> lancius, lancius -> pytorch\n");
     printf("10 eval              vendored micromodel end-to-end\n");
+    printf("11 generate          sample tokens from a decode graph (KV cache)\n");
     printf(" 0 quit\n");
     tui_line();
 }
@@ -1628,6 +2013,7 @@ static void tui_help(void) {
     printf(" 6 run: needs a model path; defaults fill=random mode=wave work offline.\n");
     printf(" 7 info: needs a model path; --nodes lists every tensor.\n");
     printf(" 8 convert/export: needs python onnx+numpy (and torch for pytorch trace).\n");
+    printf("11 generate: needs a 1-token decode model; prompts are numeric token ids.\n");
     printf("tips: empty answer goes back, 0 quits from anywhere, answers are trimmed.\n");
 }
 
@@ -1836,6 +2222,28 @@ static int tui_do_convert(void) {
     return 2;
 }
 
+static int tui_do_generate(void) {
+    char model[512], prompt[512], nbuf[32], tbuf[32];
+    char *av[8];
+    int ac = 0;
+    if (!tui_prompt("decode model (.lancius)", model, sizeof(model))) return 0;
+    if (tui_back_word(model)) return 0;
+    if (!tui_prompt("prompt token ids (comma separated, empty = bos)", prompt, sizeof(prompt))) return 0;
+    if (tui_back_word(prompt)) return 0;
+    if (!tui_prompt_def("new tokens", "8", nbuf, sizeof(nbuf))) return 0;
+    if (!tui_prompt_def("temperature (0 = greedy)", "0", tbuf, sizeof(tbuf))) return 0;
+    av[ac++] = model;
+    if (prompt[0]) {
+        av[ac++] = "--prompt";
+        av[ac++] = prompt;
+    }
+    av[ac++] = "--tokens";
+    av[ac++] = nbuf;
+    av[ac++] = "--temp";
+    av[ac++] = tbuf;
+    return cmd_generate(ac, av);
+}
+
 static int cmd_tui(void) {
     char buf[256];
     int last = 0;
@@ -1879,7 +2287,10 @@ static int cmd_tui(void) {
             last = tui_do_convert();
             tui_pause();
         } else if (strcmp(buf, "10") == 0) {
-            last = run_shell("./train_micromodel");
+            last = cmd_eval(0, NULL);
+            tui_pause();
+        } else if (strcmp(buf, "11") == 0) {
+            last = tui_do_generate();
             tui_pause();
         } else {
             printf("unknown selection '%s' (try help)\n", buf);
@@ -1938,13 +2349,10 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "train") == 0) return cmd_train(argc - 2, argv + 2);
     if (strcmp(argv[1], "run") == 0) return cmd_run(argc - 2, argv + 2);
     if (strcmp(argv[1], "eval") == 0) return cmd_eval(argc - 2, argv + 2);
+    if (strcmp(argv[1], "generate") == 0) return cmd_generate(argc - 2, argv + 2);
     if (strcmp(argv[1], "info") == 0) return cmd_info(argc - 2, argv + 2);
     if (strcmp(argv[1], "convert") == 0) return cmd_convert(argc - 2, argv + 2);
     if (strcmp(argv[1], "export") == 0) return cmd_export(argc - 2, argv + 2);
-    if (strcmp(argv[1], "generate") == 0) {
-        printf("FAIL: language generation scrapped in v12R2 (mute mathematician). Use `lancius eval`.\n");
-        return 2;
-    }
     if (strcmp(argv[1], "tui") == 0) {
         if (argc >= 3 && is_help_arg(argv[2])) {
             printf("usage: lancius tui\n");
