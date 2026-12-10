@@ -80,7 +80,15 @@ typedef enum {
     /* Fused linear+bias+activation (graph-optimizer output; persists,
      * differentiates by decomposition in the autodiff clone). */
     LANCIUS_OP_LINEAR_TANH,
-    LANCIUS_OP_LINEAR_GELU
+    LANCIUS_OP_LINEAR_GELU,
+    /* Generation/creation line, appended; prior ids unchanged.
+     * CE_TOKENS is the sparse (integer-target) cross-entropy a real LM
+     * trains with: one-hot [R,V] targets at V=32k would be gigabytes per
+     * batch. WHERE is the mask primitive for causal/padding selection.
+     * CE_TOKENS_BWD is a training artifact, never persisted. */
+    LANCIUS_OP_CE_TOKENS,
+    LANCIUS_OP_CE_TOKENS_BWD,
+    LANCIUS_OP_WHERE
 } lancius_opcode;
 
 typedef struct lancius_node {
@@ -215,6 +223,15 @@ static inline size_t lancius_node_bytes(const lancius_node* n) {
 lancius_graph* lancius_graph_create(void);
 void lancius_graph_destroy(lancius_graph* g);
 
+/*
+ * Mixed-precision storage policy: set the storage dtype of every
+ * non-INPUT/CONST/NOP node in `g` (FP32 halves activation memory; FP64 is the
+ * default). Compute stays exact: the scheduler runs each FP32-stored op in
+ * FP64 on widened inputs and rounds the result back to FP32. Returns the
+ * number of nodes changed, or 0 with a thread-local error for a bad dtype.
+ */
+size_t lancius_graph_set_activation_dtype(lancius_graph* g, lancius_dtype dtype);
+
 lancius_node* lancius_input(lancius_graph* g, size_t r, size_t c);
 lancius_node* lancius_input_4d(lancius_graph* g, size_t n, size_t c, size_t h, size_t w);
 lancius_node* lancius_input_3d(lancius_graph* g, size_t d0, size_t d1, size_t d2);
@@ -296,6 +313,19 @@ lancius_node* lancius_rmsnorm_bwd(lancius_graph* g, const lancius_node* grad, co
 lancius_node* lancius_rmsnorm_bwd_gamma(lancius_graph* g, const lancius_node* grad, const lancius_node* x, const lancius_node* gamma);
 lancius_node* lancius_gelu_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* x);
 lancius_node* lancius_cross_entropy(lancius_graph* g, const lancius_node* logits, const lancius_node* targets);
+/* Sparse/integer-target cross-entropy: logits [R,C], token ids [R] or [R,1]
+ * (integer-valued doubles). Rows whose id equals ignore_index contribute
+ * nothing; the scalar output is the mean over valid rows. This is the loss
+ * real language-model training uses; the one-hot form above is O(R*C) memory. */
+lancius_node* lancius_cross_entropy_tokens(lancius_graph* g, const lancius_node* logits,
+                                           const lancius_node* ids, double ignore_index);
+lancius_node* lancius_cross_entropy_tokens_bwd(lancius_graph* g, const lancius_node* logits,
+                                               const lancius_node* ids, const lancius_node* grad_out,
+                                               double ignore_index);
+/* Elementwise select: out = cond != 0 ? a : b. Exact-shape operands only
+ * (use broadcast_to_shape explicitly); differentiable w.r.t. a and b. */
+lancius_node* lancius_where(lancius_graph* g, const lancius_node* cond,
+                            const lancius_node* a, const lancius_node* b);
 lancius_node* lancius_permute(lancius_graph* g, const lancius_node* in, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);
 lancius_node* lancius_matmul_batched(lancius_graph* g, const lancius_node* a, const lancius_node* b);
 lancius_node* lancius_cross_entropy_bwd(lancius_graph* g, const lancius_node* logits, const lancius_node* targets, const lancius_node* grad_out);
