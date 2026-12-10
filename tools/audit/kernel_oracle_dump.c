@@ -425,6 +425,49 @@ int main(int argc, char** argv) {
         free(qall); free(k); free(v); free(ofull); free(ostep);
     }
 
+    /* ---- sparse token cross-entropy: forward + backward ---- */
+    {
+        size_t rows=8, classes=5;
+        rseed(1020);
+        double* logits = rndarr(rows*classes, -3, 3);
+        double* ids = (double*)malloc(rows*sizeof(double));
+        for (size_t r=0;r<rows;r++) ids[r] = (double)((int)(u01()*classes));
+        ids[2] = -100.0;  /* ignore_index rows */
+        ids[6] = -100.0;
+        const double ignore_index = -100.0, grad_out = 0.75;
+        double loss = 0.0; size_t valid = 0;
+        if (kernel_ce_tokens_fwd(&loss, logits, ids, rows, classes, ignore_index, &valid) != 0) {
+            fprintf(stderr, "FATAL: ce_tokens_fwd failed\n"); exit(2);
+        }
+        double* dl = (double*)malloc(rows*classes*sizeof(double));
+        if (kernel_ce_tokens_bwd(dl, logits, ids, rows, classes, grad_out, ignore_index) != 0) {
+            fprintf(stderr, "FATAL: ce_tokens_bwd failed\n"); exit(2);
+        }
+        wmeta("ce_tokens", (size_t[]){rows, classes, valid}, 3);
+        wdbl("ce_tokens_logits", logits, rows*classes);
+        wdbl("ce_tokens_ids", ids, rows);
+        { FILE* f = of("ce_tokens_loss", ".out.bin"); fwrite(&loss, sizeof(double), 1, f); fclose(f); }
+        odbl("ce_tokens_dlogits", dl, rows*classes);
+        free(logits); free(ids); free(dl);
+    }
+
+    /* ---- GQA single-query decode against a KV cache ---- */
+    {
+        size_t S=5, HQ=4, HKV=2, D=3;
+        rseed(1021);
+        double* q = rndarr(HQ*D, -1, 1);
+        double* kc = rndarr(S*HKV*D, -1, 1);
+        double* vc = rndarr(S*HKV*D, -1, 1);
+        double* o = calloc_d(HQ*D);
+        kernel_gqa_kv_cache(o, q, kc, vc, S, HQ, HKV, D);
+        wmeta("gqa_kv", (size_t[]){S,HQ,HKV,D}, 4);
+        wdbl("gqa_kv_q", q, HQ*D);
+        wdbl("gqa_kv_k", kc, S*HKV*D);
+        wdbl("gqa_kv_v", vc, S*HKV*D);
+        odbl("gqa_kv", o, HQ*D);
+        free(q); free(kc); free(vc); free(o);
+    }
+
     printf("kernel_oracle_dump: dumps in %s, final err=%d\n", DIR, (int)lancius_get_error());
     return 0;
 }
