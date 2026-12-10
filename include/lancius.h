@@ -19,6 +19,11 @@
 #include "lancius/lancius_threadpool.h"
 #include "lancius/lancius_vision_ops.h"
 #include "lancius/lancius_transformer.h"
+#include "lancius/lancius_sampling.h"
+#include "lancius/lancius_decode.h"
+#include "lancius/lancius_tokenizer.h"
+#include "lancius/lancius_safetensors.h"
+#include "lancius/lancius_losses.h"
 #include "lancius/lancius_train.h"
 #include "lancius/lancius_sandbox.h"
 
