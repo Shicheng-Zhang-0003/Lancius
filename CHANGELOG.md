@@ -2,6 +2,135 @@
 
 ## Unreleased
 
+**Creation line I: sparse token CE, WHERE, sampling, and KV-cache decode.**
+The training system can now train a token language model and generate from it
+without one-hot targets:
+
+- `LANCIUS_OP_CE_TOKENS` / `CE_TOKENS_BWD` (ids 74/75): integer-target
+  cross-entropy. Forward is the mean NLL over valid rows; `ignore_index`
+  is carried in the node attribute. Corrupt ids (non-integer, out of
+  vocabulary), non-finite logits, and an all-ignored batch fail loud as
+  `NUMERICAL`; they are never silently skipped. The VJP is
+  `(softmax - onehot) * grad_out / valid_rows`, gradient-checked against
+  central differences at <2e-5 in `audit_creation_ops`. At V=32768 a
+  160-row batch needs 1.2 KiB of ids instead of 40 MiB of one-hot rows.
+- `LANCIUS_OP_WHERE` (id 76): exact-shape elementwise select, VJP masks the
+  gradient to the selected operand. Serialized and round-trip audited.
+- Op registry (`lancius_op_registry.h`, `lancius_op_table.def`): one
+  X-macro row per opcode with name/arity/rank/flags. `lancius_op_is_backward`
+  and `lancius_op_is_persistable` are now table lookups instead of a
+  hand-maintained switch, and a compile-time assert pins the IR and
+  model-format ids. `audit_creation_ops` walks every id and checks flag
+  agreement, uniqueness of names, and model-format coverage.
+- Host-side sampling (`lancius_sampling.h`): deterministic xorshift64*
+  sampler with greedy, temperature, top-k, top-p (renormalized nucleus), and
+  min-p decoding, plus HF-style repetition/presence/frequency penalties
+  applied against the token history before truncation. `-INFINITY` logits are
+  treated as masked entries (grammar filters rely on it); NaN and +inf are
+  still rejected, and an all-masked row fails loud. The generation loop
+  (`lancius_generate`) now has streaming (`lancius_generate_stream`),
+  constrained (`lancius_generate_constrained` with a logits filter for
+  grammar/allow-list decoding), and judge-and-select
+  (`lancius_generate_best_of`) variants. Sampling is a session policy, not a
+  graph op, so changing it never re-exports a model.
+- Judge losses (`lancius_losses.h`): `lancius_bce_with_logits` (stable
+  max/abs form) and `lancius_margin_ranking` composed from differentiable
+  primitives, so a recognition model trains through the ordinary autodiff
+  path. Both are forward-checked against closed forms and gradient-checked
+  against central differences in `audit_creation_ops`.
+- Likelihood scoring (`lancius_decode_score_sequence`): sums next-token
+  log-probabilities of a sequence under a decode session; usable as the
+  score callback for best-of-N reranking.
+- Batched decode: `lancius_kv_cache_create_batched` stores
+  `[batch, max_seq, heads, dim]` with independent per-sequence lengths
+  (`append_at`, `append_batched`, `seq_len_at`, `buffer_at`);
+  `kernel_attention_kv_cache_batched` / `kernel_gqa_kv_cache_batched` run one
+  query per sequence; the scheduler routes `[batch,H,D]` attention/GQA and
+  per-sequence RoPE positions; the decode session gains
+  `lancius_decode_session_create_batched` / `step_batched`; and
+  `lancius_generate_batched` drives it with per-row EOS. Audited
+  bit-identical to per-sequence sessions and generation.
+- `train_create_judge`: one shared transformer body with a creation head
+  (sparse CE) and a judgement head (BCE-with-logits), trained jointly on a
+  valid/corrupted equation corpus; then the decode session is used for
+  judge-guided best-of-N. The gate requires held-out judge accuracy >= 0.95,
+  best-of accuracy >= 0.9, and best-of >= raw sampling.
+- Mixed-precision storage (`lancius_graph_set_activation_dtype`,
+  `lancius_ir_autodiff_mixed`): intermediate activations can be stored as
+  FP32 (halving their memory) while every op still computes in FP64 on
+  widened operands. Weights, the loss, and harvested gradients stay FP64, so
+  there is no loss scaling and each op is exact. FP64 consumers of FP32
+  activations are widened transparently, and the wrapper only rewrites the
+  executing node's own operands, so parallel wave execution is safe.
+  `audit_mixed_precision` proves forward equivalence, bit-exact FP32
+  rounding, gradient agreement with the FP64 graph, matching SGD
+  trajectories, and bit-identical serial/parallel execution.
+- HTTP serving (`serve_lancius`): a POSIX-socket inference server over a saved
+  decode graph with `GET /health`, `POST /generate` (sampling options,
+  best-of), and `POST /score` (sequence log-probability). Hand-written HTTP
+  and JSON layers, no server or JSON library; the decode session is
+  mutex-guarded and reset per request. `tools/audit/audit_serve.py` gates the
+  contract, including concurrent requests and clean SIGTERM/SIGINT shutdown.
+- KV-cache execution: `ATTENTION` with a bound cache now appends prefill K/V
+  when `q_seq == kv_seq` and appends the current token before attending when
+  `q_seq == 1`; RoPE positions come from the cache's active length during
+  decode (0 during prefill). Prefill and single-token decode are bit-identical
+  to full-context attention on the same inputs (`audit_creation_ops`).
+- `GQA` now has the same cache contract: the cache stores KV heads
+  (`kernel_gqa_kv_cache`), prefill appends the prompt and decode appends one
+  token before attending over the grouped history. Verified against
+  full-context GQA and against a NumPy grouped softmax in the external oracle.
+- Decode session (`lancius_decode.h`): introspects a 1-token graph for its
+  token/position inputs and `[1,V]` output, binds one KV cache per
+  ATTENTION/GQA node, and binds the same cache to the RoPE nodes feeding each
+  layer so decode rotations use the absolute position instead of 0. Exposes
+  `step` plus a `lancius_logits_fn` adapter. No model-format change: a decode
+  graph can be saved with the v2 writer, reloaded, and driven generically.
+  `train_generate` now saves and reloads its decode graph on every run before
+  generating.
+- `train_generate`: end-to-end gate that trains the induction/copy task with
+  sparse CE (4 epochs, ~20s), then builds a 1-token decode graph sharing the
+  trained buffers, saves it, reloads it, constructs a decode session, and
+  drives it through `lancius_generate`. It requires held-out induction
+  accuracy >= 0.95, generated-copy accuracy >= 0.95, and 64/64 token parity
+  between cache decode and teacher-forced greedy decode. Wired into
+  `make check`; the new audit also runs in `make check-sanitizers`.
+- Op-coverage audit (`tools/audit/audit_op_registry.py`): source-level check
+  that the IR enum, the metadata table, the autodiff VJP phase, the model-format
+  ids, and the v2 loader cases stay in agreement. Wired into `make check`.
+- `lancius generate <decode.lancius> --prompt IDS [--tokens N] [--temp T]
+  [--top-k K] [--top-p P] [--seed S] [--eos ID] [--max-seq N] [--vocab FILE |
+  --bytes] [--prompt-text S]`: loads a saved 1-token decode graph, creates a
+  decode session, samples, and prints the prompt / full output / generated
+  ids. With `--vocab` or `--bytes` it also prints decoded text and accepts
+  `--prompt-text`. It refuses out-of-vocabulary prompts, position overflow,
+  malformed ids, and non-decode graphs before generating.
+  `tools/audit/audit_cli_generate.sh` gates the verb with deterministic echo
+  fixtures (id and byte level) plus error-contract checks; wired into
+  `make check`.
+- Tokenizer (`lancius_tokenizer.h`): byte-level (id == byte, vocab 256) and
+  vocabulary-file (one token per line with `\\ \n \r \t \xHH` escapes,
+  greedy longest match) encode/decode. Strict: duplicate/empty tokens,
+  unknown ids, unencodable text, and short buffers fail loud.
+- `train_text_lm`: byte-level LM on real text (default
+  `data_text/prm800k_phase1_train.jsonl`, 128 KiB). Trains with sparse CE,
+  measures held-out bits per byte (gate <= 5.0; 2 epochs reach ~1.8 vs 8.0
+  uniform), exports/reloads the decode graph, and samples 56 bytes through
+  a decode session. Wired into `make check` and the sanitizer sweep.
+- Weight interop (`lancius_safetensors.h`): strict safetensors reader/writer.
+  The reader validates the JSON header (duplicate names, overlapping ranges,
+  out-of-bounds offsets, unknown dtypes and size mismatches all fail loud),
+  converts F64/F32/F16/BF16/I64/I32/I16/I8/U8/BOOL to FP64, and can bind a
+  named tensor straight into a graph INPUT node. The writer emits aligned
+  headers atomically (mkstemp + rename). `tools/audit/audit_safetensors.py`
+  proves both directions against a NumPy-built file in `make check`.
+
+Boundary: FP64 only; one cache per layer; cached-attention backward is not
+defined (inference path); no batched/streaming decode, FP32 cache, or
+serving. The tokenizer has no BPE training and the CLI still speaks token
+ids unless `--vocab`/`--bytes` is given. safetensors support is FP64
+conversion only (no zero-copy F32 execution).
+
 **2M5 new mathematics: evidence-theoretic gate + traversal.** The AFDE
 gate moves from fixed thresholds to SPRT (Wald) evidence accumulation
 over clone verdicts with a HARQ-style discounted ledger across FDE

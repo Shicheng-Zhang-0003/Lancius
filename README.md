@@ -171,8 +171,10 @@ Widened FFI error codes (`GRAPH_CYCLE`/`OVERFLOW`/`NUMERICAL`/
 - Dedicated **KV-cache runtime object** with `lancius_input_3d()`, and a
   265-check transformer known-answer audit (LayerNorm, RMSNorm, GELU, SwiGLU,
   RoPE, full causal attention, KV-cache step parity, GQA). Generation demos
-  scrapped in v12R2 (mute mathematician does not speak); kernels stay as
-  exact math primitives.
+  were scrapped in v12R2 (mute mathematician does not speak); the kernels
+  stayed as exact math primitives, and the creation line now builds
+  single-sequence generation on them again (`lancius generate`,
+  `train_generate`, `train_text_lm`).
 - FP32 foundation: FP32 buffers, FP64-accumulation matmul kernel, scheduler
   dispatch, serialization roundtrip, and path audit. FP32 remains
   matmul-scoped.
@@ -222,12 +224,14 @@ The following remain intentionally deferred:
 - ~~per-axis N-dim broadcast grad reduction~~ — **closed in R3-1 and verified in
   V7**: `SUM_AXIS_ND` is trainable, its VJP is exact against central differences
   at ~1e-9, and it runs through every rank (see `docs/DESPOT_TRUTH_V2.md` §16)
-- full FP32 operator coverage (transformer math ops are FP64-only; no generation path by design)
+- full FP32 operator coverage (transformer math ops and decode are FP64-only)
 - FP32 KV-cache storage
 - general ONNX converter usability beyond LeNet-class graphs
 - dynamic shape execution
 - GPU acceleration
-- language generation / production serving (scrapped in v12R2: mute mathematician scores, never speaks)
+- production serving / streaming / batched generation (single-sequence token
+  generation exists and is gated through `lancius generate`; see
+  `train_generate` and `lancius_sampling.h`)
 - final binary compatibility guarantees
 
 ### New in Hardening Batches V4/V5 + Despot V6
@@ -618,11 +622,13 @@ The following table describes the current status of major subsystems.
 | Dataset acquisition | Development | `tools/data/manage_datasets.py` downloads datasets with capped Python URL reads and contained archive extraction |
 | Core tensor ops | Development | Add/Sub/Mul (N-dim broadcast-correct), MatMul, ReLU, Softmax (zero-sum guarded), Sum, Broadcast, Transpose |
 | Vision ops | Development | Conv2D, MaxPool2D, Flatten, fused Conv2D+ReLU; `FLATTEN`/`RESHAPE` verify element equality |
-| Training ops | Development | N-dim broadcast reduction (`SUM_AXIS_ND`) with an exact VJP proven against central differences, batched-matmul/GELU/LayerNorm/RMSNorm backward incl. gamma/beta (finite-diff ~1e-9..1e-11), global-norm clip, XOR convergence + checkpoint-resume gates; attention/GQA/SwiGLU/RoPE backward staged (fail loud) |
-| Transformer kernels | Experimental | LayerNorm, RMSNorm, GELU, RoPE, Attention, KV-cache attention, SwiGLU, GQA (validated shapes; math primitives only, no generation flows) |
-| KV-cache runtime | Experimental | Stateful cache object, FP64-only for now; step parity audited, generation demos scrapped |
-| Language generation | Scrapped | No prefill/generation demos, no streaming generation, no `generate` verb (`lancius generate` fails loud → use `lancius eval`) |
-| FP32 execution | Experimental | FP32 matmul kernel (FP64 accumulation), scheduler dispatch, serialization; matmul-scoped |
+| Training ops | Development | N-dim broadcast reduction (`SUM_AXIS_ND`) with an exact VJP proven against central differences, batched-matmul/GELU/LayerNorm/RMSNorm backward incl. gamma/beta (finite-diff ~1e-9..1e-11), sparse token cross-entropy (`CE_TOKENS`, integer targets, ignore-index, exact VJP), global-norm clip, XOR convergence + checkpoint-resume gates; attention/GQA/SwiGLU/RoPE backward staged (fail loud) |
+| Transformer kernels | Experimental | LayerNorm, RMSNorm, GELU, RoPE, Attention, KV-cache attention, SwiGLU, GQA (validated shapes; audited KV-cache prefill/decode) |
+| KV-cache runtime | Experimental | Stateful cache object, FP64-only; single-sequence and batched (`[batch,max_seq,H,D]` with per-sequence lengths); one cache per attention layer; prefill/decode parity audited (attention, GQA, RoPE positions); cached-attention backward is not defined |
+| Language generation | Experimental | Host-side greedy/temperature/top-k/top-p/min-p sampling with repetition/presence/frequency penalties, streaming, grammar-filtered (constrained) and judge-and-select (best-of-N) generation loops, a decode session that introspects a saved 1-token graph and binds per-layer KV caches (attention, GQA, RoPE positions), byte-level and vocab-file tokenizers, and the `lancius generate` CLI verb (ids or text); `train_generate` and `train_text_lm` train with sparse CE and generate through it. No serving or batched decode |
+| Weight interop | Experimental | safetensors read/write (`lancius_safetensors.h`): F64/F32/F16/BF16 and integer/bool tensors convert to FP64, named tensors bind into graph INPUT nodes, hostile headers fail loud; cross-checked against NumPy in `make check` |
+| HTTP serving | Experimental | `serve_lancius`: POSIX-socket JSON server over a saved decode graph (`GET /health`, `POST /generate`, `POST /score`); hand-written HTTP/JSON, one mutex-serialized session reset per request; no auth/TLS/multi-model |
+| FP32 execution | Experimental | FP32 matmul kernel (FP64 accumulation), scheduler dispatch, serialization; plus mixed-precision storage: FP32-stored activations still compute in FP64 (`lancius_graph_set_activation_dtype`, `lancius_ir_autodiff_mixed`), with weights/gradients/loss in FP64 |
 | Stable C API | Partial | Opaque handles, widened error codes (`GRAPH_CYCLE`/`OVERFLOW`/`NUMERICAL`/`INVALID_HANDLE`); builders still cover core inference only; `read_output` FP64-only |
 | Model format v2 | Development | CRC required by default (`LANCIUS_ALLOW_LEGACY_UNVERIFIED=1` opts into legacy); sparse-ID bounds |
 | ONNX conversion | Experimental | Strict LeNet-class path: correct Reshape/Gemm semantics, symmetric Conv/Pool only, static batch |
