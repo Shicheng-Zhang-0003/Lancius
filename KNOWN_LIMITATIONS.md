@@ -143,6 +143,12 @@ and do NOT abort.
     Conv with `dilations!=1`/`group!=1`/`auto_pad!=NOTSET` raises;
     MaxPool with `pads!=0`/`dilations!=1`/`ceil_mode!=0`/`auto_pad` raises.
     MatMul is 2D-only (N-D batch would silently collapse — rejected by scope).
+-   safetensors interop is conversion-only (`lancius_safetensors.h`):
+    every tensor is read into a fresh FP64 buffer, so there is no zero-copy
+    F32/BF16 view and no mmap of huge checkpoints. The reader is strict
+    (duplicate names, overlapping or out-of-bounds ranges, unknown dtypes
+    and size mismatches are rejected) and single-threaded. It moves weights,
+    not architectures: you still build the graph yourself.
 -   Converter: Reshape carries the data input only (shape tensors never
      emitted; 1D helpers would be unloadable); Relu/Add/Flatten/MatMul
      ndim follows data rank; `allowzero=1` explicit-0 and `0+-1` mixes
@@ -328,3 +334,62 @@ by a failing test -- is the part worth keeping.
 PyTorch and have no NumPy fallback, because torch is the independent engine for
 those layers; a NumPy reimplementation of SGD checked against a NumPy
 reimplementation of SGD would agree with itself.
+
+## Creation/generation line (post-v13R1)
+
+The training system can train a token LM with sparse targets and generate
+from it through audited KV-cache decode. The exact boundary:
+
+-   `CE_TOKENS` targets are integer-valued doubles in `[0, classes)` or the
+    node's `ignore_index`. Non-integer ids, out-of-vocabulary ids,
+    non-finite logits, and batches with zero valid rows return `NUMERICAL`;
+    they are never silently skipped. The loss is the mean NLL over valid
+    rows. The VJP is `(softmax - onehot) * grad_out / valid_rows`.
+-   `CE_TOKENS_BWD` is a training artifact: the saver may write it, the v2
+    loader rejects it like every other backward-only op.
+-   `WHERE` requires exact-shape `cond/a/b` operands (broadcast explicitly
+    with `lancius_broadcast_to_shape`). The condition carries no gradient.
+-   Sampling is host-side (`lancius_sampling.h`), deterministic per seed with
+    xorshift64*, and not thread-safe; use one sampler per generation thread.
+    Temperature <= 0 means greedy and ignores top-k/top-p/min-p (history
+    penalties still apply). `lancius_generate_stream` delivers tokens through
+    a callback; `lancius_generate` is the callback-free wrapper.
+-   `lancius_generate` is a single-sequence callback loop. It re-feeds the
+    whole sequence if the caller rewinds; it does not batch, stream, or
+    maintain the KV cache itself.
+-   KV-cache decode is FP64-only and needs one cache per attention layer.
+    The scheduler appends on prefill when `q_seq == kv_seq` and on decode
+    when `q_seq == 1`; RoPE positions are taken from the cache during decode.
+    `ATTENTION` and `GQA` share this contract (a GQA cache stores KV heads).
+    Enabling the cache changes append state, so an execution must not be
+    retried after a failed append without resetting the cache.
+-   Batched decode exists at the API level (`lancius_kv_cache_create_batched`,
+    `lancius_decode_session_create_batched`, `lancius_generate_batched`): the
+    cache keeps independent per-sequence lengths and every sequence advances
+    one token per step. There is no paged/block table, no continuous batching
+    with per-request eviction, no FP32 cache, and rows that finish early keep
+    consuming cache slots until the batch ends.
+-   `lancius_decode_session_create` inspects the graph rather than reading
+    names: it needs one unconsumed rank-2 `[1,V]` output, a token-id operand
+    of an EMBEDDING whose weight has `V` rows, and either a second
+    (position) embedding or an explicit `max_seq`. If the vocabulary size
+    equals the position-table size, the two embeddings are ambiguous and
+    creation fails loud. Only 1-token attention nodes are accepted.
+-   Backward through cached attention is not defined. KV-cache
+    `READ`/`WRITE` opcodes still fail loud in autodiff; training uses the
+    ordinary attention VJPs.
+-   No FP32 cache, GPU cache, paged cache, continuous batching, serving,
+    streaming API, or batched decode. `lancius generate` is a single-sequence
+    CLI over the decode session; it prints token ids unless `--vocab` or
+    `--bytes` is given. The tokenizer only encodes/decodes (byte level or a
+    static vocabulary file): there is no BPE/SentencePiece training.
+-   Mixed precision is storage-only (`lancius_ir_autodiff_mixed`): FP32
+    activations are widened and computed in FP64, so memory drops but speed
+    does not improve. There is no BF16/FP16 compute path, no tensor-core
+    path, and no loss scaling (none is needed while compute is FP64). The
+    FP32 KV cache is still unsupported.
+-   Serving (`serve_lancius`) is a single-model, single-process HTTP/1.1
+    server: Content-Length bodies only, no TLS, no authentication, no
+    keep-alive, no request queue depth beyond thread-per-connection, and one
+    decode session serialized by a mutex. It is a local inference endpoint,
+    not a production gateway.
