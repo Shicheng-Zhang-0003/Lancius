@@ -34,15 +34,20 @@ LIB    = $(LIBD)/liblancius.a
 SRCS = src/core/lancius_arena.c \
        src/core/lancius_serialize.c \
        src/core/lancius_serialize_v2.c \
+       src/core/lancius_safetensors.c \
        src/core/lancius_stable_api.c \
        src/core/lancius_error.c \
        src/ir/lancius_ir.c \
+       src/ir/lancius_op_registry.c \
        src/runtime/lancius_scheduler.c \
        src/runtime/lancius_memory_planner.c \
        src/math/lancius_autodiff.c \
        src/math/lancius_kernels.c \
        src/runtime/lancius_threadpool.c \
        src/runtime/lancius_transformer.c \
+       src/runtime/lancius_sampling.c \
+       src/runtime/lancius_decode.c \
+       src/runtime/lancius_tokenizer.c \
        src/runtime/lancius_vision_ops.c \
        src/compiler/lancius_bytecode.c \
        src/compiler/lancius_optimizer.c \
@@ -50,6 +55,7 @@ SRCS = src/core/lancius_arena.c \
        src/core/lancius_validate.c \
        src/compiler/lancius_quantize.c \
        src/train/lancius_train.c \
+       src/train/lancius_losses.c \
        src/train/lancius_framework.c \
        src/runtime/lancius_sandbox.c
 
@@ -111,6 +117,12 @@ $(eval $(call LINK,trainlib_dump,tools/audit/trainlib_dump.c,-fopenmp -lpthread)
 $(eval $(call LINK,audit_sandbox,examples/audit_sandbox.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_sum_axis_nd,examples/audit_sum_axis_nd.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_v7_hardening,examples/audit_v7_hardening.c,-fopenmp -lpthread))
+$(eval $(call LINK,audit_creation_ops,examples/audit_creation_ops.c,-fopenmp -lpthread))
+$(eval $(call LINK,train_generate,examples/train_generate.c,-fopenmp -lpthread))
+$(eval $(call LINK,train_text_lm,examples/train_text_lm.c,-fopenmp -lpthread))
+$(eval $(call LINK,train_create_judge,examples/train_create_judge.c,-fopenmp -lpthread))
+$(eval $(call LINK,audit_mixed_precision,examples/audit_mixed_precision.c,-fopenmp -lpthread))
+$(eval $(call LINK,serve_lancius,examples/serve_lancius.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_train_bwd,examples/audit_train_bwd.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_train_converge,examples/audit_train_converge.c,-fopenmp -lpthread))
 $(eval $(call LINK,bench_kernels,examples/bench_kernels.c,-fopenmp -lpthread))
@@ -165,7 +177,7 @@ BINS = $(addprefix $(BIN)/,lancius train_mnist train_cifar10 fuzz_lancius \
         audit_fault_injection audit_despot_probe train_verifier_head \
         distill_prm800k audit_train_lib audit_train_framework train_seq_copy trainlib_dump audit_sandbox \
         train_micromodel eval_verifier audit_sum_axis_nd audit_train_bwd \
-        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c compact_corpus)
+        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c compact_corpus audit_creation_ops train_generate train_text_lm train_create_judge audit_mixed_precision serve_lancius)
 
 all: $(LIB) $(BINS)
 	@echo "build ready."
@@ -197,11 +209,12 @@ help:
 	@echo "  make help          this map"
 	@echo
 	@echo "run:"
-	@echo "  lancius                        the CLI: build/bin/lancius run|info|eval <model>"
+	@echo "  lancius                        the CLI: build/bin/lancius run|info|eval|generate <model>"
 	@echo "  train_verifier                 unified verifier trainer (CE, persistent graph)"
 	@echo "  train_mnist train_cifar10 train_micromodel train_verifier_head"
 	@echo "  train_i3 train_i4 train_i5 train_i6            cell-year decision-surface trainers"
 	@echo "  train_create                                   creation trainer (MSE generation/autoencode)"
+	@echo "  train_generate train_text_lm                   sparse-CE LM trainers + decode export"
 	@echo "  train_unified                                  joint judgement+creation trainer (on-policy)"
 	@echo "  eval_verifier                  score a .lancius verifier"
 	@echo "  distill_prm800k                standalone PRM distiller (links nothing)"
@@ -281,6 +294,7 @@ check: all
 	$(BIN)/audit_regression_13c
 	$(BIN)/audit_transformer_known_answer
 	$(BIN)/audit_fp32_path
+	$(BIN)/audit_mixed_precision
 	$(BIN)/audit_fault_injection
 	$(BIN)/audit_despot_probe
 	$(BIN)/train_verifier_head
@@ -292,11 +306,19 @@ check: all
 	$(BIN)/audit_train_converge
 	$(BIN)/audit_sandbox
 	$(BIN)/audit_v7_hardening
+	$(BIN)/audit_creation_ops
+	$(BIN)/train_generate
+	$(BIN)/train_text_lm
+	$(BIN)/train_create_judge
 	$(BIN)/train_micromodel
 	$(BIN)/eval_verifier
 	python3 tools/audit/audit_text_pipeline.py
 	python3 tools/audit/audit_abi.py
 	python3 tools/audit/audit_binding_smoke.py
+	python3 tools/audit/audit_op_registry.py
+	python3 tools/audit/audit_safetensors.py
+	python3 tools/audit/audit_serve.py
+	tools/audit/audit_cli_generate.sh
 	$(BIN)/lancius info test_model.lancius
 	$(BIN)/lancius run test_model.lancius --mode static --fill zero
 	$(BIN)/lancius eval test_model.lancius --mode static
@@ -317,11 +339,11 @@ SAN_AUDITS = stress_test test_torture fuzz_lancius test_path_bg test_grad_check 
              audit_internals audit_ffi audit_stable_lifetime audit_threadpool_parity audit_nan_injection \
              audit_memory_pool test_diamond_memory audit_flash_attention audit_modern_llm \
              audit_known_answer audit_regression_13c \
-             audit_transformer_known_answer audit_fp32_path \
+             audit_transformer_known_answer audit_fp32_path audit_mixed_precision \
              audit_fault_injection audit_despot_probe audit_train_lib \
              audit_sum_axis_nd audit_train_bwd audit_train_converge \
              audit_sandbox audit_v7_hardening train_micromodel eval_verifier \
-             train_verifier_head
+             train_verifier_head audit_creation_ops train_text_lm train_create_judge
 # Despot V9: distill_prm800k is standalone (no liblancius.a) so it is not part
 # of the instrumented-library gate; it runs under --selftest in make check.
 

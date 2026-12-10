@@ -422,6 +422,49 @@ close("lancius_lr_warmup_cosine(0 warmup) == plain cosine", vals[33:44], wu0, to
 check("lr_cosine endpoints exact: lr(0)=max, lr(total)=min",
       abs(cos0[0] - 0.1) < 1e-16 and abs(cos0[10]) < 1e-16)
 
+# ---------------------------------------------------------------- sparse CE
+try:
+    rows, classes, valid = meta("ce_tokens")
+    logits = din("ce_tokens_logits").reshape(rows, classes)
+    ids = din("ce_tokens_ids")
+    loss = dout("ce_tokens_loss")[0]
+    mask = ids != -100.0
+    check("CE_TOKENS reports the valid (non-ignored) row count",
+          valid == int(mask.sum()), f"{valid} != {mask.sum()}")
+    sel = logits[mask]
+    z = sel - sel.max(axis=1, keepdims=True)
+    lse = np.log(np.exp(z).sum(axis=1))
+    want_loss = np.mean(lse - z[np.arange(z.shape[0]), ids[mask].astype(int)])
+    close("CE_TOKENS forward == mean NLL with ignore_index (NumPy)", loss, want_loss)
+    p = np.exp(z) / np.exp(z).sum(axis=1, keepdims=True)
+    want_d = np.zeros_like(logits)
+    want_d[mask] = p
+    want_d[np.arange(rows)[mask], ids[mask].astype(int)] -= 1.0
+    want_d *= 0.75 / mask.sum()
+    close("CE_TOKENS backward == (softmax - onehot) * grad_out / valid", 
+          dout("ce_tokens_dlogits").reshape(rows, classes), want_d)
+except FileNotFoundError:
+    check("ce_tokens dump present", False, "probe block missing")
+
+# ---------------------------------------------------------------- GQA kv decode
+try:
+    S_, HQ_, HKV_, D_ = meta("gqa_kv")
+    q_ = din("gqa_kv_q").reshape(HQ_, D_)
+    k_ = din("gqa_kv_k").reshape(S_, HKV_, D_)
+    v_ = din("gqa_kv_v").reshape(S_, HKV_, D_)
+    got_ = dout("gqa_kv").reshape(HQ_, D_)
+    group = HQ_ // HKV_
+    want = np.zeros_like(got_)
+    for hq in range(HQ_):
+        hk = hq // group
+        sc = k_[:, hk, :] @ q_[hq] / math.sqrt(D_)
+        p = np.exp(sc - sc.max())
+        p /= p.sum()
+        want[hq] = p @ v_[:, hk, :]
+    close("GQA kv-cache decode step vs NumPy grouped softmax", got_, want)
+except FileNotFoundError:
+    check("gqa_kv dump present", False, "probe block missing")
+
 # ---------------------------------------------------------------- summary
 # ---------------- GQA group mapping, forced by construction ----------------
 try:
