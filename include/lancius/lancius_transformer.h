@@ -36,6 +36,64 @@ lancius_kv_cache* lancius_kv_cache_create(
     lancius_dtype dtype
 );
 
+/*
+ * Batched cache: `batch` independent sequences sharing one allocation.
+ * Storage is [batch, max_seq_len, n_heads, head_dim] and each sequence keeps
+ * its own length, so sequences may be at different positions.
+ *
+ * The scalar accessors (seq_len/next_position/k_buffer/...) describe
+ * sequence 0; the *_at variants address one sequence. The legacy append
+ * requires batch == 1; use lancius_kv_cache_append_batched otherwise.
+ */
+lancius_kv_cache* lancius_kv_cache_create_batched(
+    size_t max_seq_len,
+    size_t n_heads,
+    size_t head_dim,
+    lancius_dtype dtype,
+    size_t batch
+);
+
+/* 1 for a single-sequence cache, N for a batched one. */
+size_t lancius_kv_cache_batch(const lancius_kv_cache* cache);
+
+/* Length of sequence `index` (0 when out of range). */
+size_t lancius_kv_cache_seq_len_at(const lancius_kv_cache* cache, size_t index);
+
+/* Next position (= current length) of sequence `index`. */
+size_t lancius_kv_cache_next_position_at(const lancius_kv_cache* cache, size_t index);
+
+/* K/V buffer of sequence `index` ([max_seq_len, n_heads, head_dim]), with its
+ * active length written to *active_seq_len when non-NULL. */
+const void* lancius_kv_cache_k_buffer_at(const lancius_kv_cache* cache, size_t index,
+                                         size_t* active_seq_len);
+const void* lancius_kv_cache_v_buffer_at(const lancius_kv_cache* cache, size_t index,
+                                         size_t* active_seq_len);
+
+/* Append `num_tokens` to EVERY sequence from k/v laid out as
+ * [batch, num_tokens, n_heads, head_dim]. Fails (changing nothing) if any
+ * sequence would overflow its capacity. */
+int lancius_kv_cache_append_batched(
+    lancius_kv_cache* cache,
+    const void* k,
+    const void* v,
+    size_t num_tokens
+);
+
+/* Append `num_tokens` to sequence `index` only (k/v are
+ * [num_tokens, n_heads, head_dim]). This is how a prompt is prefilled into
+ * one slot of a batched cache. */
+int lancius_kv_cache_append_at(
+    lancius_kv_cache* cache,
+    size_t index,
+    const void* k,
+    const void* v,
+    size_t num_tokens
+);
+
+/* Borrowed per-sequence length array ([batch]); valid until the next append
+ * or reset. */
+const size_t* lancius_kv_cache_seq_lens(const lancius_kv_cache* cache);
+
 void lancius_kv_cache_destroy(lancius_kv_cache* cache);
 
 void lancius_kv_cache_reset(lancius_kv_cache* cache);
