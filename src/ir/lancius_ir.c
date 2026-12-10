@@ -1,4 +1,5 @@
 #include "lancius/lancius_ir.h"
+#include "lancius/lancius_op_registry.h"
 #include "lancius/lancius_validate.h"
 #include "lancius/lancius_checked.h"
 #include <stdlib.h>
@@ -52,8 +53,25 @@ static void lancius_ensure_runtime_capacity(lancius_graph* g, uint32_t id) {
 
 static lancius_node* alloc_node(lancius_graph* g, lancius_opcode op, uint8_t ndim, uint32_t in_count);
 
-lancius_graph* lancius_graph_create(void) {
-    /* A4: graph_create error instrumentation */
+size_t lancius_graph_set_activation_dtype(lancius_graph* g, lancius_dtype dtype) {
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return 0; }
+    if (dtype != LANCIUS_DTYPE_FP64 && dtype != LANCIUS_DTYPE_FP32) {
+        lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE);
+        return 0;
+    }
+    size_t changed = 0;
+    for (uint32_t i = 0; i < g->node_count; i++) {
+        lancius_node* n = g->nodes[i];
+        if (!n) continue;
+        if (n->op == LANCIUS_OP_INPUT || n->op == LANCIUS_OP_CONST || n->op == LANCIUS_OP_NOP) continue;
+        n->dtype = dtype;
+        if (n->rt) n->rt->dtype = dtype;
+        changed++;
+    }
+    return changed;
+}
+
+lancius_graph* lancius_graph_create(void) {    /* A4: graph_create error instrumentation */
     lancius_graph* g = (lancius_graph*)calloc(1, sizeof(lancius_graph));
     if (!g) {
         lancius_set_error(LANCIUS_ERROR_OOM);
@@ -704,6 +722,75 @@ lancius_node* lancius_cross_entropy_bwd(lancius_graph* g, const lancius_node* lo
     return n;
 }
 
+/* Sparse token cross-entropy. ids carries integer-valued doubles in [0,C)
+ * or ignore_index; shape [R] or [R,1]. Output is the scalar mean loss. */
+lancius_node* lancius_cross_entropy_tokens(lancius_graph* g, const lancius_node* logits,
+                                           const lancius_node* ids, double ignore_index) {
+    if (!g || !logits || !ids) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (logits->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (ids->ndim < 1 || ids->ndim > 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (logits->shape[0] == 0 || logits->shape[1] == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    size_t id_elems = 0;
+    if (!lancius_node_elements_checked(ids, &id_elems)) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    if (id_elems != logits->shape[0]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    if (!isfinite(ignore_index)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_CE_TOKENS, 2, 2);
+    if (n) {
+        n->shape[0] = 1; n->shape[1] = 1;
+        n->inputs[0] = logits; n->inputs[1] = ids;
+        n->attr_val = ignore_index;
+    }
+    return n;
+}
+
+lancius_node* lancius_cross_entropy_tokens_bwd(lancius_graph* g, const lancius_node* logits,
+                                               const lancius_node* ids, const lancius_node* grad_out,
+                                               double ignore_index) {
+    if (!g || !logits || !ids || !grad_out) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (logits->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (ids->ndim < 1 || ids->ndim > 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    size_t id_elems = 0;
+    if (!lancius_node_elements_checked(ids, &id_elems) || id_elems != logits->shape[0]) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+    size_t ge = 0;
+    if (!lancius_node_elements_checked(grad_out, &ge) || ge != 1) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+    if (!isfinite(ignore_index)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_CE_TOKENS_BWD, 2, 3);
+    if (n) {
+        memcpy(n->shape, logits->shape, sizeof(size_t) * 2);
+        n->inputs[0] = logits; n->inputs[1] = ids; n->inputs[2] = grad_out;
+        n->attr_val = ignore_index;
+    }
+    return n;
+}
+
+/* Elementwise select with exact-shape operands. */
+lancius_node* lancius_where(lancius_graph* g, const lancius_node* cond,
+                            const lancius_node* a, const lancius_node* b) {
+    if (!g || !cond || !a || !b) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (cond->ndim < 1 || cond->ndim > 4) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (cond->ndim != a->ndim || cond->ndim != b->ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    for (uint8_t i = 0; i < cond->ndim; i++) {
+        if (cond->shape[i] != a->shape[i] || cond->shape[i] != b->shape[i]) {
+            lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH);
+            return NULL;
+        }
+    }
+    size_t elems = 0;
+    if (!lancius_node_elements_checked(cond, &elems) || elems == 0) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL;
+    }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_WHERE, cond->ndim, 3);
+    if (n) {
+        memcpy(n->shape, cond->shape, sizeof(size_t) * cond->ndim);
+        n->inputs[0] = cond; n->inputs[1] = a; n->inputs[2] = b;
+    }
+    return n;
+}
+
 lancius_node* lancius_embedding(lancius_graph* g, const lancius_node* indices, const lancius_node* weight) {
     if (!indices || !weight) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
     if (indices->ndim != 2 || weight->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
@@ -1340,30 +1427,13 @@ lancius_node* lancius_attention_sdpa(lancius_graph* g, const lancius_node* q, co
 }
 
 int lancius_op_is_backward(lancius_opcode op) {
-    switch (op) {
-        case LANCIUS_OP_RELU_BWD: case LANCIUS_OP_SOFTMAX_BWD:
-        case LANCIUS_OP_CROSS_ENTROPY_BWD: case LANCIUS_OP_TANH_BWD:
-        case LANCIUS_OP_MSE_BWD: case LANCIUS_OP_CONV2D_BWD:
-        case LANCIUS_OP_CONV2D_BWD_W: case LANCIUS_OP_MAXPOOL2D_BWD:
-        case LANCIUS_OP_LAYERNORM_BWD: case LANCIUS_OP_LAYERNORM_BWD_GAMMA:
-        case LANCIUS_OP_LAYERNORM_BWD_BETA: case LANCIUS_OP_RMSNORM_BWD:
-        case LANCIUS_OP_RMSNORM_BWD_GAMMA: case LANCIUS_OP_GELU_BWD:
-        case LANCIUS_OP_EMBEDDING_BWD: case LANCIUS_OP_EXP_BWD:
-        case LANCIUS_OP_LOG_BWD: case LANCIUS_OP_SIGMOID_BWD:
-        case LANCIUS_OP_SLICE_BWD: case LANCIUS_OP_DROPOUT_BWD:
-        case LANCIUS_OP_SWIGLU_BWD_GATE: case LANCIUS_OP_SWIGLU_BWD_UP:
-        case LANCIUS_OP_ROPE_BWD: case LANCIUS_OP_ATTENTION_BWD_Q:
-        case LANCIUS_OP_ATTENTION_BWD_K: case LANCIUS_OP_ATTENTION_BWD_V:
-        case LANCIUS_OP_GQA_BWD_Q: case LANCIUS_OP_GQA_BWD_K:
-        case LANCIUS_OP_GQA_BWD_V:
-            return 1;
-        default:
-            return 0;
-    }
+    const lancius_op_info* info = lancius_op_info_get(op);
+    return info && (info->flags & LANCIUS_OPF_BACKWARD);
 }
 
 int lancius_op_is_persistable(lancius_opcode op) {
-    return op >= 0 && op <= LANCIUS_OP_LINEAR_GELU && !lancius_op_is_backward(op);
+    const lancius_op_info* info = lancius_op_info_get(op);
+    return info && (info->flags & LANCIUS_OPF_PERSISTABLE);
 }
 
 /* ---- Fused linear+bias+activation ---- */

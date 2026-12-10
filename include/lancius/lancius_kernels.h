@@ -53,10 +53,27 @@ void kernel_attention(double* out, const double* q, const double* k, const doubl
 
 void kernel_attention_kv_cache(double* out, const double* q, const double* k_cache, const double* v_cache, size_t seq_len, size_t n_heads, size_t head_dim);
 
+/* Batched single-query attention over per-sequence caches.
+ * out/q: [batch, n_heads, head_dim]; k_cache/v_cache: [batch, max_seq_len,
+ * n_heads, head_dim]; seq_lens[b] is sequence b's cached length (>= 1). */
+void kernel_attention_kv_cache_batched(double* out, const double* q,
+                                       const double* k_cache, const double* v_cache,
+                                       const size_t* seq_lens, size_t max_seq_len,
+                                       size_t batch, size_t n_heads, size_t head_dim);
+
 
 void kernel_rmsnorm(double* out, const double* in, const double* gamma, size_t num_instances, size_t hidden_size, double eps);
 void kernel_swiglu(double* out, const double* gate, const double* up, size_t elements);
 void kernel_gqa(double* out, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim);
+void kernel_gqa_kv_cache(double* out, const double* q, const double* k_cache, const double* v_cache, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim);
+
+/* Batched GQA decode, same layout as kernel_attention_kv_cache_batched but
+ * with the query heads grouped over the cached KV heads. */
+void kernel_gqa_kv_cache_batched(double* out, const double* q,
+                                 const double* k_cache, const double* v_cache,
+                                 const size_t* seq_lens, size_t max_seq_len,
+                                 size_t batch, size_t n_heads_q, size_t n_heads_kv,
+                                 size_t head_dim);
 
 /* R3-2 training backwards. Closed-form VJPs recomputed from (grad, fwd
  * inputs) with the same eps/degenerate contracts as forward. NaN
@@ -88,6 +105,19 @@ void kernel_layernorm_bwd_gamma(double* dgamma, const double* grad, const double
 void kernel_layernorm_bwd_beta(double* dbeta, const double* grad, size_t num_instances, size_t hidden_size);
 void kernel_rmsnorm_bwd(double* dx, const double* grad, const double* x, const double* gamma, size_t num_instances, size_t hidden_size, double eps);
 void kernel_rmsnorm_bwd_gamma(double* dgamma, const double* grad, const double* x, const double* gamma, size_t num_instances, size_t hidden_size, double eps);
+
+/* Sparse/integer-target cross-entropy (generation/creation line).
+ * logits is [rows, classes]; ids is [rows] integer-valued doubles, either
+ * in [0, classes) or equal to ignore_index. Forward computes the mean
+ * negative log-likelihood over valid rows; backward writes dL/dlogits
+ * scaled by grad_out (a scalar). Both return 0 on success, -1 with a
+ * thread-local error on corrupt ids, non-finite logits, or zero valid rows. */
+int kernel_ce_tokens_fwd(double* out_loss, const double* logits, const double* ids,
+                         size_t rows, size_t classes, double ignore_index,
+                         size_t* out_valid_rows);
+int kernel_ce_tokens_bwd(double* dlogits, const double* logits, const double* ids,
+                         size_t rows, size_t classes, double grad_out,
+                         double ignore_index);
 
 
 

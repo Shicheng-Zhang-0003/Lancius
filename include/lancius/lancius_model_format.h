@@ -124,7 +124,11 @@ typedef enum {
     LANCIUS_MODEL_OP_GQA_BWD_K = 70,
     LANCIUS_MODEL_OP_GQA_BWD_V = 71,
     LANCIUS_MODEL_OP_LINEAR_TANH = 72,
-    LANCIUS_MODEL_OP_LINEAR_GELU = 73
+    LANCIUS_MODEL_OP_LINEAR_GELU = 73,
+    /* Generation/creation line appended; ids match lancius_opcode. */
+    LANCIUS_MODEL_OP_CE_TOKENS = 74,
+    LANCIUS_MODEL_OP_CE_TOKENS_BWD = 75,
+    LANCIUS_MODEL_OP_WHERE = 76
 } lancius_model_op;
 
 /*

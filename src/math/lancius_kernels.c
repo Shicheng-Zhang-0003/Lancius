@@ -666,6 +666,104 @@ void kernel_swiglu(double* out, const double* gate, const double* up, size_t ele
     }
 }
 
+/* Single-query GQA decode step against a KV cache of `seq_len` keys/values
+ * per kv head. q is [1, n_heads_q, head_dim]; the cache is
+ * [seq_len, n_heads_kv, head_dim]; out is [1, n_heads_q, head_dim]. */
+void kernel_gqa_kv_cache(double* out, const double* q, const double* k_cache, const double* v_cache,
+                         size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
+    if (!out || !q || !k_cache || !v_cache) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (seq_len == 0 || n_heads_q == 0 || n_heads_kv == 0 || head_dim == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (n_heads_q % n_heads_kv != 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (n_heads_kv > SIZE_MAX / head_dim) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
+    if (seq_len > SIZE_MAX / sizeof(double)) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
+    double scale = 1.0 / sqrt((double)head_dim);
+    size_t hidden_q = n_heads_q * head_dim;
+    size_t hidden_kv = n_heads_kv * head_dim;
+    size_t group = n_heads_q / n_heads_kv;
+    if (hidden_q > SIZE_MAX / sizeof(double)) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
+
+    memset(out, 0, hidden_q * sizeof(double));
+    double* scores = (double*)malloc(seq_len * sizeof(double));
+    if (!scores) { lancius_set_error(LANCIUS_ERROR_OOM); return; }
+
+    for (size_t hq = 0; hq < n_heads_q; hq++) {
+        size_t hk = hq / group;
+        double max_val = -INFINITY;
+        for (size_t j = 0; j < seq_len; j++) {
+            double sum = 0.0;
+            for (size_t d = 0; d < head_dim; d++) {
+                sum += q[hq * head_dim + d] * k_cache[j * hidden_kv + hk * head_dim + d];
+            }
+            scores[j] = sum * scale;
+            if (scores[j] > max_val) max_val = scores[j];
+        }
+        if (max_val != max_val) {
+            lancius_set_error(LANCIUS_ERROR_NUMERICAL);
+            continue; /* out for this head stays zero */
+        }
+        if (max_val == -INFINITY) continue; /* all -inf (fully masked): zeros */
+        double sum_exp = 0.0;
+        for (size_t j = 0; j < seq_len; j++) {
+            scores[j] = exp(scores[j] - max_val);
+            sum_exp += scores[j];
+        }
+        if (sum_exp != sum_exp) {
+            lancius_set_error(LANCIUS_ERROR_NUMERICAL);
+            continue;
+        }
+        if (!(sum_exp > 0.0)) continue;
+        for (size_t d = 0; d < head_dim; d++) {
+            double acc = 0.0;
+            for (size_t j = 0; j < seq_len; j++) {
+                acc += scores[j] * v_cache[j * hidden_kv + hk * head_dim + d];
+            }
+            out[hq * head_dim + d] = acc / sum_exp;
+        }
+    }
+    free(scores);
+}
+
+void kernel_attention_kv_cache_batched(double* out, const double* q,
+                                       const double* k_cache, const double* v_cache,
+                                       const size_t* seq_lens, size_t max_seq_len,
+                                       size_t batch, size_t n_heads, size_t head_dim) {
+    if (!out || !q || !k_cache || !v_cache || !seq_lens) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (batch == 0 || max_seq_len == 0 || n_heads == 0 || head_dim == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (n_heads > SIZE_MAX / head_dim) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
+    size_t hidden = n_heads * head_dim;
+    if (max_seq_len > SIZE_MAX / hidden) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
+    size_t stride = max_seq_len * hidden;
+    for (size_t b = 0; b < batch; b++) {
+        if (seq_lens[b] == 0 || seq_lens[b] > max_seq_len) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+        kernel_attention_kv_cache(out + b * hidden, q + b * hidden,
+                                  k_cache + b * stride, v_cache + b * stride,
+                                  seq_lens[b], n_heads, head_dim);
+        if (lancius_get_error() != LANCIUS_ERROR_OK) return;
+    }
+}
+
+void kernel_gqa_kv_cache_batched(double* out, const double* q,
+                                 const double* k_cache, const double* v_cache,
+                                 const size_t* seq_lens, size_t max_seq_len,
+                                 size_t batch, size_t n_heads_q, size_t n_heads_kv,
+                                 size_t head_dim) {
+    if (!out || !q || !k_cache || !v_cache || !seq_lens) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (batch == 0 || max_seq_len == 0 || n_heads_q == 0 || n_heads_kv == 0 || head_dim == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (n_heads_q % n_heads_kv != 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (n_heads_q > SIZE_MAX / head_dim || n_heads_kv > SIZE_MAX / head_dim) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
+    size_t hidden_q = n_heads_q * head_dim;
+    size_t hidden_kv = n_heads_kv * head_dim;
+    if (max_seq_len > SIZE_MAX / hidden_kv) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
+    size_t stride = max_seq_len * hidden_kv;
+    for (size_t b = 0; b < batch; b++) {
+        if (seq_lens[b] == 0 || seq_lens[b] > max_seq_len) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+        kernel_gqa_kv_cache(out + b * hidden_q, q + b * hidden_q,
+                            k_cache + b * stride, v_cache + b * stride,
+                            seq_lens[b], n_heads_q, n_heads_kv, head_dim);
+        if (lancius_get_error() != LANCIUS_ERROR_OK) return;
+    }
+}
+
 void kernel_gqa(double* out, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
     if (!out || !q || !k || !v) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
     if (seq_len == 0 || n_heads_q == 0 || n_heads_kv == 0 || head_dim == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
@@ -1277,4 +1375,115 @@ void kernel_linear_tanh(double* out, const double* a, const double* w, const dou
 
 void kernel_linear_gelu(double* out, const double* a, const double* w, const double* bias, size_t M, size_t K, size_t N) {
     kernel_linear_act(out, a, w, bias, M, K, N, 1);
+}
+
+/* ---- Sparse/integer-target cross-entropy (generation line) ---- */
+/*
+ * The one-hot CROSS_ENTROPY path needs [R,C] targets. At a real LM's
+ * vocabulary this is gigabytes per batch, so this pair takes the target
+ * class index directly. Contract:
+ *   - ids are integer-valued doubles in [0, classes) or ignore_index
+ *   - forward is the mean NLL over valid rows (ignore rows contribute 0)
+ *   - backward writes dL/dlogits = grad_out * (softmax - onehot) / valid
+ *   - non-finite logits, corrupt ids, and zero valid rows are NUMERICAL
+ *     (silent skips would train on a lie)
+ */
+static int ce_tokens_validate_id(double idv, size_t classes, double ignore_index, size_t* out_id, int* out_ignore) {
+    *out_ignore = 0;
+    if (idv == ignore_index) { *out_ignore = 1; return 0; }
+    if (!isfinite(idv) || idv < 0.0 || idv >= (double)classes) {
+        lancius_set_error(LANCIUS_ERROR_NUMERICAL);
+        return -1;
+    }
+    if (floor(idv) != idv) {
+        lancius_set_error(LANCIUS_ERROR_NUMERICAL);
+        return -1;
+    }
+    *out_id = (size_t)idv;
+    return 0;
+}
+
+int kernel_ce_tokens_fwd(double* out_loss, const double* logits, const double* ids,
+                         size_t rows, size_t classes, double ignore_index,
+                         size_t* out_valid_rows) {
+    if (!out_loss || !logits || !ids) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (rows == 0 || classes == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+
+    size_t valid = 0;
+    double total = 0.0;
+    for (size_t r = 0; r < rows; r++) {
+        size_t target = 0;
+        int ignore = 0;
+        if (ce_tokens_validate_id(ids[r], classes, ignore_index, &target, &ignore) != 0) return -1;
+        if (ignore) continue;
+
+        const double* row = logits + r * classes;
+        double m = row[0];
+        if (!isfinite(m)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        for (size_t c = 1; c < classes; c++) {
+            if (!isfinite(row[c])) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+            if (row[c] > m) m = row[c];
+        }
+        double sum = 0.0;
+        for (size_t c = 0; c < classes; c++) sum += exp(row[c] - m);
+        if (!(sum > 0.0) || !isfinite(sum)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+
+        /* Shifted log-prob: keeps precision when all logits share a large offset. */
+        double log_prob = (row[target] - m) - log(sum);
+        if (!isfinite(log_prob)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        total -= log_prob;
+        valid++;
+    }
+    if (valid == 0) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+
+    *out_loss = total / (double)valid;
+    if (!isfinite(*out_loss)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+    if (out_valid_rows) *out_valid_rows = valid;
+    return 0;
+}
+
+int kernel_ce_tokens_bwd(double* dlogits, const double* logits, const double* ids,
+                         size_t rows, size_t classes, double grad_out,
+                         double ignore_index) {
+    if (!dlogits || !logits || !ids) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (rows == 0 || classes == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    if (!isfinite(grad_out)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+
+    /* First pass: validate + count, so the mean scale is known before writing. */
+    size_t valid = 0;
+    for (size_t r = 0; r < rows; r++) {
+        size_t target = 0;
+        int ignore = 0;
+        if (ce_tokens_validate_id(ids[r], classes, ignore_index, &target, &ignore) != 0) return -1;
+        if (!ignore) valid++;
+    }
+    if (valid == 0) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+
+    const double scale = grad_out / (double)valid;
+    for (size_t r = 0; r < rows; r++) {
+        size_t target = 0;
+        int ignore = 0;
+        if (ce_tokens_validate_id(ids[r], classes, ignore_index, &target, &ignore) != 0) return -1;
+        double* drow = dlogits + r * classes;
+        if (ignore) {
+            memset(drow, 0, classes * sizeof(double));
+            continue;
+        }
+        const double* row = logits + r * classes;
+        double m = row[0];
+        if (!isfinite(m)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        for (size_t c = 1; c < classes; c++) {
+            if (!isfinite(row[c])) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+            if (row[c] > m) m = row[c];
+        }
+        double sum = 0.0;
+        for (size_t c = 0; c < classes; c++) sum += exp(row[c] - m);
+        if (!(sum > 0.0) || !isfinite(sum)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+
+        for (size_t c = 0; c < classes; c++) {
+            drow[c] = (exp(row[c] - m) / sum) * scale;
+        }
+        drow[target] -= scale;
+    }
+    return 0;
 }

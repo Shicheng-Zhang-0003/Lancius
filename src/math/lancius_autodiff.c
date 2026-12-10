@@ -305,6 +305,13 @@ break;
                 break;
             }
             case LANCIUS_OP_ATTENTION: n = lancius_attention(tg->graph, in0, in1, in2); break;
+            /* Generation line: clone exactly; VJPs are below. */
+            case LANCIUS_OP_CE_TOKENS:
+                n = lancius_cross_entropy_tokens(tg->graph, in0, in1, old->attr_val);
+                break;
+            case LANCIUS_OP_WHERE:
+                n = lancius_where(tg->graph, in0, in1, in2);
+                break;
             case LANCIUS_OP_NOP: n = NULL; break; /* NOP: no forward clone, no backward */
             /* Despot truth: _BWD nodes must never appear in the forward graph.
              * Fail loud instead of silently cloning them. */
@@ -543,6 +550,45 @@ break;
             accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_gqa_bwd_q(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
             accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_gqa_bwd_k(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
             accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, lancius_gqa_bwd_v(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
+        } else if (fwd_n->op == LANCIUS_OP_CE_TOKENS) {
+            /* Sparse cross-entropy: dL/dlogits = (softmax - onehot)/valid.
+             * The id tensor is integer-valued and carries no gradient. */
+            lancius_node* logits_full = fwd_to_full[fwd_n->inputs[0]->id];
+            lancius_node* ids_full = fwd_to_full[fwd_n->inputs[1]->id];
+            if (!logits_full || !ids_full) {
+                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
+            }
+            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+                       lancius_cross_entropy_tokens_bwd(tg->graph, logits_full, ids_full,
+                                                        grad_out, fwd_n->attr_val),
+                       fwd_to_full);
+        } else if (fwd_n->op == LANCIUS_OP_WHERE) {
+            /* out = cond ? a : b  =>  ga = where(cond, g, 0), gb = where(cond, 0, g) */
+            lancius_node* cond_full = fwd_to_full[fwd_n->inputs[0]->id];
+            if (!cond_full || !grad_out) {
+                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
+            }
+            lancius_node* zero_scalar = lancius_const_scalar(tg->graph, 0.0, grad_out->ndim);
+            if (!zero_scalar) {
+                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
+            }
+            lancius_node* zeros = lancius_broadcast_to_shape(tg->graph, zero_scalar,
+                                                             grad_out->shape, grad_out->ndim);
+            if (!zeros) {
+                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
+            }
+            lancius_node* ga = lancius_where(tg->graph, cond_full, grad_out, zeros);
+            lancius_node* gb = lancius_where(tg->graph, cond_full, zeros, grad_out);
+            if (!ga || !gb) {
+                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
+            }
+            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, ga, fwd_to_full);
+            accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, gb, fwd_to_full);
 } else if (fwd_n->op == LANCIUS_OP_LINEAR_TANH || fwd_n->op == LANCIUS_OP_LINEAR_GELU) {
             /* Fused linear+act: VJP through the decomposition
              * (pre-activation grad via the activation BWD, then matmul
@@ -957,4 +1003,37 @@ void lancius_training_graph_destroy(lancius_training_graph* tg) {
     free(tg->grad_nodes);
     lancius_graph_destroy(tg->graph);
     free(tg);
+}
+
+static void set_node_dtype(lancius_node* n, lancius_dtype dtype) {
+    if (!n) return;
+    n->dtype = dtype;
+    if (n->rt) n->rt->dtype = dtype;
+}
+
+lancius_training_graph* lancius_ir_autodiff_mixed(lancius_graph* fwd_g, lancius_node* loss_node,
+                                                 lancius_dtype activation_dtype) {
+    lancius_training_graph* tg = lancius_ir_autodiff(fwd_g, loss_node);
+    if (!tg) return NULL;
+    if (activation_dtype == LANCIUS_DTYPE_FP64) return tg;
+    if (activation_dtype != LANCIUS_DTYPE_FP32) {
+        lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE);
+        lancius_training_graph_destroy(tg);
+        return NULL;
+    }
+
+    lancius_graph* bg = tg->graph;
+    for (uint32_t i = 0; i < bg->node_count; i++) {
+        lancius_node* n = bg->nodes[i];
+        if (!n) continue;
+        if (n->op == LANCIUS_OP_INPUT || n->op == LANCIUS_OP_CONST || n->op == LANCIUS_OP_NOP) continue;
+        set_node_dtype(n, activation_dtype);
+    }
+
+    /* The harvest interface stays FP64: the loss and every accumulated
+     * gradient are read as doubles by the trainer. */
+    set_node_dtype(tg->loss_node, LANCIUS_DTYPE_FP64);
+    for (uint32_t i = 0; i < tg->max_id; i++)
+        if (tg->grad_nodes[i]) set_node_dtype(tg->grad_nodes[i], LANCIUS_DTYPE_FP64);
+    return tg;
 }
