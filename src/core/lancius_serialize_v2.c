@@ -385,6 +385,7 @@ lancius_graph* lancius_graph_load_v2(const char* path) {
         lancius_node* in0 = rn.input_count > 0 ? map_get(&map, in_ids[0]) : NULL;
         lancius_node* in1 = rn.input_count > 1 ? map_get(&map, in_ids[1]) : NULL;
         lancius_node* in2 = rn.input_count > 2 ? map_get(&map, in_ids[2]) : NULL;
+        lancius_node* in3 = rn.input_count > 3 ? map_get(&map, in_ids[3]) : NULL;
 
         lancius_node* concat_ins[16];
         uint32_t concat_n = 0;
@@ -543,7 +544,9 @@ break;
                 break;
 
             case LANCIUS_MODEL_OP_ATTENTION:
-                n = lancius_attention(g, in0, in1, in2);
+                /* The optional 4th input is an additive [seq,seq] mask. */
+                n = (rn.input_count >= 4) ? lancius_attention_masked(g, in0, in1, in2, in3)
+                                          : lancius_attention(g, in0, in1, in2);
                 break;
 
             case LANCIUS_MODEL_OP_RMSNORM:
