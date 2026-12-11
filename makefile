@@ -123,6 +123,7 @@ $(eval $(call LINK,train_text_lm,examples/train_text_lm.c,-fopenmp -lpthread))
 $(eval $(call LINK,train_create_judge,examples/train_create_judge.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_mixed_precision,examples/audit_mixed_precision.c,-fopenmp -lpthread))
 $(eval $(call LINK,serve_lancius,examples/serve_lancius.c,-fopenmp -lpthread))
+$(eval $(call LINK,audit_checkpointing,examples/audit_checkpointing.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_train_bwd,examples/audit_train_bwd.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_train_converge,examples/audit_train_converge.c,-fopenmp -lpthread))
 $(eval $(call LINK,bench_kernels,examples/bench_kernels.c,-fopenmp -lpthread))
@@ -177,7 +178,7 @@ BINS = $(addprefix $(BIN)/,lancius train_mnist train_cifar10 fuzz_lancius \
         audit_fault_injection audit_despot_probe train_verifier_head \
         distill_prm800k audit_train_lib audit_train_framework train_seq_copy trainlib_dump audit_sandbox \
         train_micromodel eval_verifier audit_sum_axis_nd audit_train_bwd \
-        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c compact_corpus audit_creation_ops train_generate train_text_lm train_create_judge audit_mixed_precision serve_lancius)
+        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c compact_corpus audit_creation_ops train_generate train_text_lm train_create_judge audit_mixed_precision serve_lancius audit_checkpointing)
 
 all: $(LIB) $(BINS)
 	@echo "build ready."
@@ -295,6 +296,7 @@ check: all
 	$(BIN)/audit_transformer_known_answer
 	$(BIN)/audit_fp32_path
 	$(BIN)/audit_mixed_precision
+	$(BIN)/audit_checkpointing
 	$(BIN)/audit_fault_injection
 	$(BIN)/audit_despot_probe
 	$(BIN)/train_verifier_head
@@ -339,7 +341,7 @@ SAN_AUDITS = stress_test test_torture fuzz_lancius test_path_bg test_grad_check 
              audit_internals audit_ffi audit_stable_lifetime audit_threadpool_parity audit_nan_injection \
              audit_memory_pool test_diamond_memory audit_flash_attention audit_modern_llm \
              audit_known_answer audit_regression_13c \
-             audit_transformer_known_answer audit_fp32_path audit_mixed_precision \
+             audit_transformer_known_answer audit_fp32_path audit_mixed_precision audit_checkpointing \
              audit_fault_injection audit_despot_probe audit_train_lib \
              audit_sum_axis_nd audit_train_bwd audit_train_converge \
              audit_sandbox audit_v7_hardening train_micromodel eval_verifier \
