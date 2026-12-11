@@ -1,6 +1,8 @@
 #ifndef LANCIUS_FRAMEWORK_H
 #define LANCIUS_FRAMEWORK_H
 
+#include "lancius/lancius_distributed.h"
+
 /*
  * Lancius training framework: modules with named parameters and
  * buffers, state-dict serialization, stateful optimizers with
@@ -243,10 +245,14 @@ struct lancius_trainer {
     void (*log_fn)(void* ctx, long step, double loss, double lr);
     void* log_ctx;
     long log_every;
+    lancius_dist* dist;               /* borrowed (may be NULL): average grads */
 };
 
 lancius_trainer_t* lancius_trainer_create(lancius_module_t* module);
 void lancius_trainer_destroy(lancius_trainer_t* tr);  /* does not free module/opt/sched/ema */
+/* Data parallel: gradients are all-reduced (mean) across the ring after the
+   accumulation window and before clipping/optimizer step. */
+void lancius_trainer_set_distributed(lancius_trainer_t* tr, lancius_dist* dist);
 /* Scale every param grad by f (used internally for accumulation). */
 void lancius_module_scale_grads(lancius_module_t* mod, double f);
 /* One micro-batch: zero-on-window-start, step_fn, accumulate; when the

@@ -12,6 +12,7 @@
  */
 #include "lancius/lancius_framework.h"
 #include "lancius/lancius_train.h"
+#include "lancius/lancius_distributed.h"
 #include "lancius/lancius_error.h"
 
 #include <math.h>
@@ -797,6 +798,43 @@ static int collect_trainable_grads(lancius_module_t* mod, double*** ptrs, size_t
     return 0;
 }
 
+void lancius_trainer_set_distributed(lancius_trainer_t* tr, lancius_dist* dist) {
+    if (tr) tr->dist = dist;
+}
+
+/* Average every trainable gradient across the ring (in place). */
+static int trainer_allreduce_grads(lancius_trainer_t* tr) {
+    if (!tr->dist || lancius_dist_world_size(tr->dist) <= 1) return 0;
+    double** ptrs = NULL; size_t* ns = NULL; size_t cnt = 0;
+    if (collect_trainable_grads(tr->module, &ptrs, &ns, &cnt) != 0) return -1;
+    size_t total = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        if (ns[i] > SIZE_MAX - total) { free(ptrs); free(ns); lancius_set_error(LANCIUS_ERROR_OVERFLOW); return -1; }
+        total += ns[i];
+    }
+    if (total == 0) { free(ptrs); free(ns); return 0; }
+    if (total > SIZE_MAX / sizeof(double)) { free(ptrs); free(ns); lancius_set_error(LANCIUS_ERROR_OVERFLOW); return -1; }
+    double* flat = (double*)malloc(total * sizeof(double));
+    if (!flat) { free(ptrs); free(ns); lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+    size_t off = 0;
+    for (size_t i = 0; i < cnt; i++) { memcpy(flat + off, ptrs[i], ns[i] * sizeof(double)); off += ns[i]; }
+    /* One collective for the whole model keeps the ring traffic bounded. */
+    if (lancius_allreduce(tr->dist, flat, total, LANCIUS_DIST_SUM) != 0) {
+        free(flat); free(ptrs); free(ns);
+        return -1;
+    }
+    double inv = 1.0 / (double)lancius_dist_world_size(tr->dist);
+    off = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        for (size_t k = 0; k < ns[i]; k++) ptrs[i][k] = flat[off + k] * inv;
+        off += ns[i];
+    }
+    free(flat);
+    free(ptrs);
+    free(ns);
+    return 0;
+}
+
 int lancius_trainer_step_on_batch(lancius_trainer_t* tr, const void* batch_rows, size_t nrows, double* loss_out) {
     if (!tr || !tr->module || !tr->step_fn || tr->accum_steps < 1) {
         lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1;
@@ -812,6 +850,7 @@ int lancius_trainer_step_on_batch(lancius_trainer_t* tr, const void* batch_rows,
     if (loss_out) *loss_out = loss;
     if (tr->accum_count < tr->accum_steps) return 0;
     lancius_module_scale_grads(tr->module, 1.0 / (double)tr->accum_steps);
+    if (trainer_allreduce_grads(tr) != 0) return -1;
     if (tr->clip > 0.0) {
         double** ptrs = NULL; size_t* ns = NULL; size_t cnt = 0;
         if (collect_trainable_grads(tr->module, &ptrs, &ns, &cnt) != 0) return -1;
