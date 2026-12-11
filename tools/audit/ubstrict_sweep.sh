@@ -29,7 +29,7 @@ audit_threadpool_parity audit_nan_injection audit_memory_pool test_diamond_memor
 audit_flash_attention audit_modern_llm audit_known_answer audit_regression_13c \
 audit_transformer_known_answer audit_fp32_path audit_fault_injection \
 audit_despot_probe audit_train_lib audit_sum_axis_nd audit_train_bwd \
-audit_train_converge audit_sandbox audit_v7_hardening audit_creation_ops audit_mixed_precision audit_checkpointing train_micromodel \
+audit_train_converge audit_sandbox audit_v7_hardening audit_creation_ops audit_mixed_precision audit_checkpointing audit_distributed train_micromodel \
 eval_verifier train_verifier_head"
 
 echo "=== running under -fno-sanitize-recover=all ==="
