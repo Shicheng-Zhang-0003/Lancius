@@ -251,7 +251,7 @@ static int audit_masked_attention(void) {
         lancius_node* v3 = lancius_input_3d(g3, S, H, D);
         lancius_node* m3 = lancius_input(g3, S, S);
         lancius_node* a3 = (q3 && k3 && v3 && m3) ? lancius_attention_masked(g3, q3, k3, v3, m3) : NULL;
-        const char* path = "/tmp/opencode/audit_masked_attn.lancius";
+        const char* path = "/tmp/audit_masked_attn.lancius";
         int ok = 0;
         if (a3 && lancius_graph_save_v2(g3, path) == 0) {
             lancius_graph* lg = lancius_graph_load_v2(path);

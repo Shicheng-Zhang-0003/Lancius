@@ -463,7 +463,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "decode build failed: %s\n", lancius_error_string(lancius_get_error()));
         return 1;
     }
-    const char* dpath = decode_export_path ? decode_export_path : "/tmp/opencode/mathmind_decode.lancius";
+    const char* dpath = decode_export_path ? decode_export_path : "/tmp/mathmind_decode.lancius";
     if (lancius_graph_save_v2(dec.g, dpath) != 0) { fprintf(stderr, "decode export failed\n"); return 1; }
     lancius_graph* dloaded = lancius_graph_load_v2(dpath);
     if (!dloaded) { fprintf(stderr, "decode reload failed\n"); return 1; }

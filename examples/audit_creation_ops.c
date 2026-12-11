@@ -1027,7 +1027,7 @@ static void audit_serialize_new_ops(void) {
     memcpy(logits->runtime_data, logits_data, sizeof(logits_data));
     memcpy(ids->runtime_data, ids_data, sizeof(ids_data));
 
-    const char* path = "/tmp/opencode/audit_ce_tokens_roundtrip.lancius";
+    const char* path = "/tmp/audit_ce_tokens_roundtrip.lancius";
     check(lancius_graph_save_v2(g, path) == 0, "CE_TOKENS graph saves");
     lancius_graph* loaded = lancius_graph_load_v2(path);
     check(loaded != NULL, "CE_TOKENS graph loads");
@@ -1085,7 +1085,7 @@ static void audit_serialize_new_ops(void) {
         lancius_node* bw = lancius_cross_entropy_tokens_bwd(gb, xb, ib, gs, kIgnore);
         check(xb && ib && gs && bw, "backward-op graph builds");
         if (xb && ib && gs && bw) {
-            const char* bpath = "/tmp/opencode/audit_ce_tokens_bwd_reject.lancius";
+            const char* bpath = "/tmp/audit_ce_tokens_bwd_reject.lancius";
             check(lancius_graph_save_v2(gb, bpath) == 0, "backward-op graph saves");
             lancius_clear_error();
             lancius_graph* bad = lancius_graph_load_v2(bpath);
@@ -1381,7 +1381,7 @@ static void write_bytes_file(const char* path, const char* bytes, size_t n) {
 
 static void audit_tokenizer(void) {
     printf("[10/14] tokenizer\n");
-    const char* path = "/tmp/opencode/audit_tokenizer_vocab.txt";
+    const char* path = "/tmp/audit_tokenizer_vocab.txt";
 
     lancius_tokenizer* bt = lancius_tokenizer_byte_level();
     check(bt != NULL, "byte-level tokenizer creates");
@@ -1462,7 +1462,7 @@ static void audit_tokenizer(void) {
     check(lancius_tokenizer_load(path) == NULL, "short hex escape rejected");
     remove(path);
     lancius_clear_error();
-    check(lancius_tokenizer_load("/tmp/opencode/no_such_vocab.txt") == NULL, "missing vocab rejected");
+    check(lancius_tokenizer_load("/tmp/no_such_vocab.txt") == NULL, "missing vocab rejected");
     check(lancius_get_error() == LANCIUS_ERROR_IO, "missing vocab error is IO");
 }
 
@@ -1481,8 +1481,8 @@ static void write_st_raw(const char* path, const char* json, const void* data, s
 
 static void audit_safetensors(void) {
     printf("[11/14] safetensors read/write\n");
-    const char* path = "/tmp/opencode/audit_st.safetensors";
-    const char* bad = "/tmp/opencode/audit_st_bad.safetensors";
+    const char* path = "/tmp/audit_st.safetensors";
+    const char* bad = "/tmp/audit_st_bad.safetensors";
 
     double w64[4] = {1.5, -2.25, 3.0, 0.125};
     float w32[3] = {0.5f, -1.0f, 2.0f};
