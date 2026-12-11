@@ -468,6 +468,31 @@ int main(int argc, char** argv) {
         free(q); free(kc); free(vc); free(o);
     }
 
+    /* ---- int8 matmul (quantized weight, dynamically quantized activations) ---- */
+    {
+        size_t M=3, K=70, N=9;
+        rseed(1022);
+        double* ad = rndarr(M*K, -1, 1);
+        double* bd = rndarr(K*N, -1, 1);
+        double max_a=0.0, max_b=0.0;
+        for (size_t i=0;i<M*K;i++) { double t=fabs(ad[i]); if (t>max_a) max_a=t; }
+        for (size_t i=0;i<K*N;i++) { double t=fabs(bd[i]); if (t>max_b) max_b=t; }
+        double scale_a = max_a > 0.0 ? max_a/127.0 : 1.0;
+        double scale_b = max_b > 0.0 ? max_b/127.0 : 1.0;
+        int8_t* a8 = (int8_t*)malloc(M*K);
+        int8_t* b8 = (int8_t*)malloc(K*N);
+        for (size_t i=0;i<M*K;i++) { double q=round(ad[i]/scale_a); if(q>127)q=127; if(q<-128)q=-128; a8[i]=(int8_t)q; }
+        for (size_t i=0;i<K*N;i++) { double q=round(bd[i]/scale_b); if(q>127)q=127; if(q<-128)q=-128; b8[i]=(int8_t)q; }
+        double* o = calloc_d(M*N);
+        kernel_matmul_int8(o, a8, b8, M, K, N, scale_a, scale_b);
+        wmeta("matmul_int8", (size_t[]){M,K,N}, 3);
+        wdbl("matmul_int8_a", ad, M*K);
+        wdbl("matmul_int8_b", bd, K*N);
+        { FILE* f = of("matmul_int8_scale", ".in.bin"); double sc[2] = {scale_a, scale_b}; fwrite(sc, sizeof(double), 2, f); fclose(f); }
+        odbl("matmul_int8", o, M*N);
+        free(ad); free(bd); free(a8); free(b8); free(o);
+    }
+
     printf("kernel_oracle_dump: dumps in %s, final err=%d\n", DIR, (int)lancius_get_error());
     return 0;
 }

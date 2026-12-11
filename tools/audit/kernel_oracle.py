@@ -465,6 +465,23 @@ try:
 except FileNotFoundError:
     check("gqa_kv dump present", False, "probe block missing")
 
+# ---------------------------------------------------------------- int8 matmul
+try:
+    M_, K_, N_ = meta("matmul_int8")
+    a_ = din("matmul_int8_a").reshape(M_, K_)
+    b_ = din("matmul_int8_b").reshape(K_, N_)
+    sa_, sb_ = np.fromfile(os.path.join(DUMPS, "matmul_int8_scale.in.bin"), dtype=np.float64)
+    got_ = dout("matmul_int8").reshape(M_, N_)
+    a8_ = np.clip(np.round(a_ / sa_), -128, 127).astype(np.int64)
+    b8_ = np.clip(np.round(b_ / sb_), -128, 127).astype(np.int64)
+    want_ = (a8_ @ b8_).astype(np.float64) * (sa_ * sb_)
+    close("INT8 matmul == int64 reference on quantized operands", got_, want_, tol=1e-12)
+    exact_ = a_ @ b_
+    rel_ = np.linalg.norm(got_ - exact_) / np.linalg.norm(exact_)
+    check("INT8 matmul within quantization error of FP64", rel_ < 0.02, f"rel {rel_:.3e}")
+except FileNotFoundError:
+    check("matmul_int8 dump present", False, "probe block missing")
+
 # ---------------------------------------------------------------- summary
 # ---------------- GQA group mapping, forced by construction ----------------
 try:
