@@ -531,9 +531,20 @@ break;
                 n = lancius_transpose_batched(g, in0);
                 break;
 
-            case LANCIUS_MODEL_OP_RESHAPE:
-                n = lancius_reshape(g, in0, rn.ndim, sh[0], sh[1], sh[2], sh[3]);
+            case LANCIUS_MODEL_OP_RESHAPE: {
+                /* One zero among the stored axes is an inferred dim (the
+                 * sentinel lancius_reshape_infer keeps); all-zero axes are a
+                 * legacy record and mean the literal shape. */
+                int zeros = 0, nonzero = 0;
+                for (uint8_t _i = 0; _i < rn.ndim; _i++) {
+                    if (rn.axes[_i] == 0) zeros++; else nonzero++;
+                }
+                if (zeros == 1 && nonzero > 0)
+                    n = lancius_reshape_infer(g, in0, rn.ndim, rn.axes[0], rn.axes[1], rn.axes[2], rn.axes[3]);
+                else
+                    n = lancius_reshape(g, in0, rn.ndim, sh[0], sh[1], sh[2], sh[3]);
                 break;
+            }
 
             case LANCIUS_MODEL_OP_LAYERNORM:
                 n = lancius_layernorm(g, in0, in1, in2);

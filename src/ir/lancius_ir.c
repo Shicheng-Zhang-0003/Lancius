@@ -664,10 +664,48 @@ lancius_node* lancius_reshape(lancius_graph* g, const lancius_node* in, uint8_t 
     lancius_node* n = alloc_node(g, LANCIUS_OP_RESHAPE, ndim, 1);
     if (n) {
         n->shape[0] = s0; if(ndim>1) n->shape[1] = s1; if(ndim>2) n->shape[2] = s2; if(ndim>3) n->shape[3] = s3;
+        /* Keep the literal spec so dynamic-shape propagation can re-derive
+         * the output from a respecialized input. */
+        for (uint8_t i = 0; i < ndim; i++) n->axes[i] = resh_out_shape[i];
         n->inputs[0] = in;
     }
     return n;
 }
+lancius_node* lancius_reshape_infer(lancius_graph* g, const lancius_node* in, uint8_t ndim, size_t s0, size_t s1, size_t s2, size_t s3) {
+    if (!in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (ndim == 0 || ndim > 4) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    size_t spec[4] = {s0, s1, s2, s3};
+    int zeros = 0, zero_at = -1;
+    size_t known = 1;
+    for (uint8_t i = 0; i < ndim; i++) {
+        if (spec[i] == 0) { zeros++; zero_at = i; continue; }
+        if (known > SIZE_MAX / spec[i]) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return NULL; }
+        known *= spec[i];
+    }
+    if (zeros > 1 || known == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    size_t in_elems = 0;
+    if (!lancius_node_elements_checked(in, &in_elems) || in_elems == 0) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    size_t concrete[4] = {s0, s1, s2, s3};
+    if (zeros == 1) {
+        if (in_elems % known != 0) { lancius_set_error(LANCIUS_ERROR_RESHAPE_MISMATCH); return NULL; }
+        concrete[zero_at] = in_elems / known;
+        if (concrete[zero_at] == 0) { lancius_set_error(LANCIUS_ERROR_RESHAPE_MISMATCH); return NULL; }
+    }
+    if (lancius_validate_reshape(in_elems, concrete, ndim) != LANCIUS_ERROR_OK) {
+        lancius_set_error(LANCIUS_ERROR_RESHAPE_MISMATCH);
+        return NULL;
+    }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_RESHAPE, ndim, 1);
+    if (n) {
+        for (uint8_t i = 0; i < ndim; i++) {
+            n->shape[i] = concrete[i];
+            n->axes[i] = spec[i]; /* 0 stays a sentinel for re-derivation */
+        }
+        n->inputs[0] = in;
+    }
+    return n;
+}
+
 lancius_node* lancius_conv2d_bwd_w(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_in, uint32_t k_h, uint32_t k_w, uint32_t stride, uint32_t pad) {
     if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
     if (!grad || !fwd_in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
