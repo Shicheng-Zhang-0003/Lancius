@@ -47,13 +47,62 @@
 #define TOKENS_MAX 4096
 
 typedef struct {
+    uint32_t prompt[TOKENS_MAX];
+    size_t prompt_len;
+    size_t max_new;
+    size_t top_k;
+    size_t best_of;
+    double temperature;
+    double top_p;
+    double min_p;
+    double repetition_penalty;
+    double presence_penalty;
+    double frequency_penalty;
+    uint64_t seed;
+    int has_seed;
+    uint32_t eos;
+    int has_eos;
+} gen_req_t;
+
+typedef struct engine_request {
+    gen_req_t params;
+    uint32_t out[TOKENS_MAX];
+    size_t out_len;
+    uint64_t used_seed;
+    int rc;
+    int finished;
+    pthread_cond_t done;
+    struct engine_request* next;
+} engine_request;
+
+typedef struct {
+    engine_request* req; /* NULL when free */
+    uint32_t tokens[TOKENS_MAX];
+    size_t tokens_len;
+    size_t fed;
+    lancius_sampler_t samp;
+} engine_slot;
+
+typedef struct {
     lancius_graph* g;
     lancius_decode_session* sess;
     lancius_tokenizer* tk;
     pthread_mutex_t mu;
+    pthread_cond_t work;
+    pthread_cond_t slot_free;
     size_t vocab;
     size_t max_seq;
     size_t layers;
+    size_t batch;
+    int engine;              /* batch > 1: requests are queued to a worker */
+    engine_request* q_head;
+    engine_request* q_tail;
+    engine_slot* slots;
+    size_t active;
+    pthread_t worker;
+    int worker_started;
+    size_t conn_count;
+    pthread_cond_t conn_done;
     volatile sig_atomic_t stop;
     int listen_fd;
     uint64_t req_counter;
@@ -364,24 +413,6 @@ static ssize_t read_request(int fd, char* buf, size_t cap) {
 
 /* ---------------- request handling ---------------- */
 
-typedef struct {
-    uint32_t prompt[TOKENS_MAX];
-    size_t prompt_len;
-    size_t max_new;
-    size_t top_k;
-    size_t best_of;
-    double temperature;
-    double top_p;
-    double min_p;
-    double repetition_penalty;
-    double presence_penalty;
-    double frequency_penalty;
-    uint64_t seed;
-    int has_seed;
-    uint32_t eos;
-    int has_eos;
-} gen_req_t;
-
 static int parse_uint_token(double v, uint32_t* out, size_t vocab) {
     if (!(v >= 0.0) || v != floor(v) || v >= (double)vocab) return -1;
     *out = (uint32_t)v;
@@ -468,6 +499,180 @@ static int decode_score_cb(void* ctx, const uint32_t* tokens, size_t n_tokens, d
     return lancius_decode_score_sequence((lancius_decode_session*)ctx, tokens, n_tokens, score_out);
 }
 
+/* ---------------- continuous-batching engine (--batch > 1) ----------------
+ *
+ * Up to `batch` requests share one batched decode session. Every step feeds
+ * one token per slot (prompt prefill or the last sampled token) and samples
+ * for slots whose prompt is fully fed. Finished slots are reset (their paged
+ * blocks return to the pool) and immediately reused by queued requests.
+ * Each request has its own sampler, so its output does not depend on what
+ * else was batched with it.
+ */
+
+static lancius_sample_config_t req_cfg(const gen_req_t* r) {
+    lancius_sample_config_t cfg = {r->temperature, r->top_k, r->top_p,
+                                   r->repetition_penalty, r->presence_penalty,
+                                   r->frequency_penalty, r->min_p};
+    return cfg;
+}
+
+static void req_complete(engine_request* r, int rc) {
+    r->rc = rc;
+    r->finished = 1;
+    pthread_cond_signal(&r->done);
+}
+
+/* srv->mu held. */
+static void engine_admit(server_t* s) {
+    for (size_t b = 0; b < s->batch && s->q_head; b++) {
+        engine_slot* sl = &s->slots[b];
+        if (sl->req) continue;
+        engine_request* r = s->q_head;
+        s->q_head = r->next;
+        if (!s->q_head) s->q_tail = NULL;
+        r->next = NULL;
+        if (lancius_decode_session_reset_at(s->sess, b) != 0) {
+            req_complete(r, -1);
+            continue;
+        }
+        sl->req = r;
+        sl->tokens_len = r->params.prompt_len;
+        memcpy(sl->tokens, r->params.prompt, r->params.prompt_len * sizeof(uint32_t));
+        sl->fed = 0;
+        lancius_sampler_seed(&sl->samp, r->used_seed);
+        s->active++;
+    }
+}
+
+/* srv->mu held. */
+static void engine_finish(server_t* s, size_t b, int rc) {
+    engine_slot* sl = &s->slots[b];
+    engine_request* r = sl->req;
+    if (!r) return;
+    if (rc == 0) {
+        r->out_len = sl->tokens_len;
+        memcpy(r->out, sl->tokens, sl->tokens_len * sizeof(uint32_t));
+    }
+    req_complete(r, rc);
+    (void)lancius_decode_session_reset_at(s->sess, b);
+    sl->req = NULL;
+    s->active--;
+}
+
+static void* engine_thread(void* arg) {
+    server_t* s = (server_t*)arg;
+    size_t B = s->batch, V = s->vocab;
+    uint32_t* tok = (uint32_t*)malloc(B * sizeof(uint32_t));
+    size_t* pos = (size_t*)malloc(B * sizeof(size_t));
+    double* logits = (double*)malloc(B * V * sizeof(double));
+    if (!tok || !pos || !logits) { free(tok); free(pos); free(logits); return NULL; }
+
+    for (;;) {
+        pthread_mutex_lock(&s->mu);
+        engine_admit(s);
+        while (!s->stop && s->active == 0 && !s->q_head)
+            pthread_cond_wait(&s->work, &s->mu);
+        if (s->stop) {
+            while (s->q_head) {
+                engine_request* r = s->q_head;
+                s->q_head = r->next;
+                req_complete(r, -1);
+            }
+            for (size_t b = 0; b < B; b++) if (s->slots[b].req) engine_finish(s, b, -1);
+            pthread_mutex_unlock(&s->mu);
+            break;
+        }
+        for (size_t b = 0; b < B; b++) {
+            engine_slot* sl = &s->slots[b];
+            if (sl->req) {
+                tok[b] = sl->tokens[sl->fed];
+                pos[b] = sl->fed;
+            } else {
+                (void)lancius_decode_session_reset_at(s->sess, b);
+                tok[b] = 0;
+                pos[b] = 0;
+            }
+        }
+        pthread_mutex_unlock(&s->mu);
+
+        if (lancius_decode_session_step_batched(s->sess, tok, pos, logits) != 0) {
+            pthread_mutex_lock(&s->mu);
+            for (size_t b = 0; b < B; b++) if (s->slots[b].req) engine_finish(s, b, -1);
+            pthread_mutex_unlock(&s->mu);
+            continue;
+        }
+
+        for (size_t b = 0; b < B; b++) {
+            engine_slot* sl = &s->slots[b];
+            if (!sl->req) continue;
+            sl->fed++;
+            if (sl->fed < sl->req->params.prompt_len) continue; /* still prefilling */
+            uint32_t next = 0;
+            lancius_sample_config_t cfg = req_cfg(&sl->req->params);
+            if (lancius_sample_token_with_history(&sl->samp, logits + b * V, V, &cfg,
+                                                  sl->tokens, sl->fed, &next) != 0) {
+                pthread_mutex_lock(&s->mu);
+                engine_finish(s, b, -1);
+                pthread_mutex_unlock(&s->mu);
+                continue;
+            }
+            sl->tokens[sl->tokens_len++] = next;
+            size_t generated = sl->tokens_len - sl->req->params.prompt_len;
+            int eos = sl->req->params.has_eos && next == sl->req->params.eos;
+            if (eos || generated >= sl->req->params.max_new) {
+                pthread_mutex_lock(&s->mu);
+                engine_finish(s, b, 0);
+                pthread_mutex_unlock(&s->mu);
+            }
+        }
+    }
+    free(tok);
+    free(pos);
+    free(logits);
+    return NULL;
+}
+
+static void respond_generation(int fd, server_t* srv, const uint32_t* out, size_t out_len,
+                               size_t prompt_len, uint64_t seed, int has_best, double best) {
+    sb_t b = {0};
+    sb_str(&b, "{\"tokens\":");
+    sb_token_array(&b, out, out_len);
+    sb_str(&b, ",\"generated\":");
+    sb_token_array(&b, out + prompt_len, out_len - prompt_len);
+    sb_str(&b, ",\"seed\":");
+    sb_u64(&b, seed);
+    if (has_best) {
+        sb_str(&b, ",\"best_score\":");
+        char tmp[40];
+        int n = snprintf(tmp, sizeof(tmp), "%.17g", best);
+        sb_put(&b, tmp, (size_t)n);
+    }
+    if (srv->tk) {
+        size_t tcap = (out_len - prompt_len) * 8 + 16;
+        char* text = NULL;
+        size_t text_len = 0;
+        for (int tries = 0; tries < 16; tries++) {
+            text = (char*)malloc(tcap);
+            if (!text) break;
+            if (lancius_tokenizer_decode(srv->tk, out + prompt_len, out_len - prompt_len,
+                                         text, tcap, &text_len) == 0) break;
+            free(text);
+            text = NULL;
+            if (lancius_get_error() != LANCIUS_ERROR_LIMIT) break;
+            lancius_clear_error();
+            tcap *= 2;
+        }
+        if (text) {
+            sb_str(&b, ",\"text\":");
+            sb_json_string(&b, text, text_len);
+            free(text);
+        }
+    }
+    sb_str(&b, "}");
+    respond(fd, 200, "OK", b.buf ? b.buf : "{\"error\":\"internal\"}");
+    free(b.buf);
+}
+
 static void handle_generate(int fd, server_t* srv, const char* body, size_t len) {
     gen_req_t r;
     if (parse_generate_json(body, len, srv, &r) != 0) {
@@ -480,6 +685,41 @@ static void handle_generate(int fd, server_t* srv, const char* body, size_t len)
     }
     size_t room = srv->max_seq - r.prompt_len;
     if (r.max_new > room) r.max_new = room;
+    if (r.max_new > TOKENS_MAX - r.prompt_len) r.max_new = TOKENS_MAX - r.prompt_len;
+    if (r.max_new == 0) {
+        respond_error(fd, 400, "Bad Request", "no room left to generate");
+        return;
+    }
+
+    if (srv->engine) {
+        if (r.best_of > 1) {
+            respond_error(fd, 400, "Bad Request", "best_of is not available with --batch > 1");
+            return;
+        }
+        engine_request* req = (engine_request*)calloc(1, sizeof(*req));
+        if (!req) { respond_error(fd, 500, "Internal Server Error", "out of memory"); return; }
+        if (pthread_cond_init(&req->done, NULL) != 0) { free(req); respond_error(fd, 500, "Internal Server Error", "cond init failed"); return; }
+        req->params = r;
+        pthread_mutex_lock(&srv->mu);
+        if (srv->stop) {
+            pthread_mutex_unlock(&srv->mu);
+            pthread_cond_destroy(&req->done);
+            free(req);
+            respond_error(fd, 503, "Service Unavailable", "shutting down");
+            return;
+        }
+        req->used_seed = r.has_seed ? r.seed : ((uint64_t)time(NULL) ^ (++srv->req_counter * 0x9E3779B97F4A7C15ull));
+        if (srv->q_tail) srv->q_tail->next = req; else srv->q_head = req;
+        srv->q_tail = req;
+        pthread_cond_signal(&srv->work);
+        while (!req->finished) pthread_cond_wait(&req->done, &srv->mu);
+        pthread_mutex_unlock(&srv->mu);
+        if (req->rc != 0) respond_error(fd, 500, "Internal Server Error", "generation failed");
+        else respond_generation(fd, srv, req->out, req->out_len, r.prompt_len, req->used_seed, 0, 0.0);
+        pthread_cond_destroy(&req->done);
+        free(req);
+        return;
+    }
 
     size_t cap = r.prompt_len + r.max_new;
     uint32_t* out = (uint32_t*)malloc((cap ? cap : 1) * sizeof(uint32_t));
@@ -520,47 +760,15 @@ static void handle_generate(int fd, server_t* srv, const char* body, size_t len)
         return;
     }
 
-    sb_t b = {0};
-    sb_str(&b, "{\"tokens\":");
-    sb_token_array(&b, out, out_len);
-    sb_str(&b, ",\"generated\":");
-    sb_token_array(&b, out + r.prompt_len, out_len - r.prompt_len);
-    sb_str(&b, ",\"seed\":");
-    sb_u64(&b, seed);
-    if (r.best_of > 1) {
-        sb_str(&b, ",\"best_score\":");
-        char tmp[40];
-        int n = snprintf(tmp, sizeof(tmp), "%.17g", best);
-        sb_put(&b, tmp, (size_t)n);
-    }
-    if (srv->tk) {
-        size_t tcap = (out_len - r.prompt_len) * 8 + 16;
-        char* text = NULL;
-        size_t text_len = 0;
-        for (int tries = 0; tries < 16; tries++) {
-            text = (char*)malloc(tcap);
-            if (!text) break;
-            if (lancius_tokenizer_decode(srv->tk, out + r.prompt_len, out_len - r.prompt_len,
-                                         text, tcap, &text_len) == 0) break;
-            free(text);
-            text = NULL;
-            if (lancius_get_error() != LANCIUS_ERROR_LIMIT) break;
-            lancius_clear_error();
-            tcap *= 2;
-        }
-        if (text) {
-            sb_str(&b, ",\"text\":");
-            sb_json_string(&b, text, text_len);
-            free(text);
-        }
-    }
-    sb_str(&b, "}");
+    respond_generation(fd, srv, out, out_len, r.prompt_len, seed, r.best_of > 1, best);
     free(out);
-    respond(fd, 200, "OK", b.buf ? b.buf : "{\"error\":\"internal\"}");
-    free(b.buf);
 }
 
 static void handle_score(int fd, server_t* srv, const char* body, size_t len) {
+    if (srv->engine) {
+        respond_error(fd, 501, "Not Implemented", "/score is not available with --batch > 1");
+        return;
+    }
     uint32_t tokens[TOKENS_MAX];
     size_t n = 0;
     jp j = {body, body + len};
@@ -626,6 +834,8 @@ static void handle_health(int fd, server_t* srv) {
     sb_u64(&b, srv->max_seq);
     sb_str(&b, ",\"layers\":");
     sb_u64(&b, srv->layers);
+    sb_str(&b, ",\"batch\":");
+    sb_u64(&b, srv->batch);
     sb_str(&b, ",\"tokenizer\":");
     sb_str(&b, srv->tk ? (lancius_tokenizer_is_byte_level(srv->tk) ? "\"bytes\"" : "\"vocab\"") : "null");
     sb_str(&b, "}");
@@ -678,12 +888,19 @@ static void handle_conn(int fd, server_t* srv) {
 
 static void* conn_thread(void* arg) {
     conn_t* c = (conn_t*)arg;
-    struct timeval tv = {30, 0};
-    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    handle_conn(c->fd, c->srv);
-    close(c->fd);
+    server_t* srv = c->srv;
+    int fd = c->fd;
     free(c);
+    struct timeval tv = {30, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    handle_conn(fd, srv);
+    close(fd);
+    /* The server outlives every connection: main waits for this count. */
+    pthread_mutex_lock(&srv->mu);
+    if (srv->conn_count > 0) srv->conn_count--;
+    if (srv->conn_count == 0) pthread_cond_signal(&srv->conn_done);
+    pthread_mutex_unlock(&srv->mu);
     return NULL;
 }
 
@@ -695,15 +912,19 @@ int main(int argc, char** argv) {
     const char* vocab_path = NULL;
     int bytes_mode = 0;
     int port = 8080;
+    size_t batch = 1;
+    size_t paged_block = 0;
     size_t max_seq = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = (int)strtol(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--max-seq") && i + 1 < argc) max_seq = (size_t)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = (size_t)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--paged") && i + 1 < argc) paged_block = (size_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--vocab") && i + 1 < argc) vocab_path = argv[++i];
         else if (!strcmp(argv[i], "--bytes")) bytes_mode = 1;
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            printf("usage: serve_lancius <decode.lancius> [--host H] [--port N] [--max-seq N] [--vocab FILE | --bytes]\n");
+            printf("usage: serve_lancius <decode.lancius> [--host H] [--port N] [--batch B] [--paged BLOCK] [--max-seq N] [--vocab FILE | --bytes]\n");
             return 0;
         }
         else if (!model) model = argv[i];
@@ -711,16 +932,24 @@ int main(int argc, char** argv) {
     }
     if (!model) { fprintf(stderr, "usage: serve_lancius <decode.lancius> [options]\n"); return 2; }
     if (port < 0 || port > 65535) { fprintf(stderr, "bad port\n"); return 2; }
+    if (batch == 0) { fprintf(stderr, "bad batch\n"); return 2; }
 
     server_t* srv = &g_srv;
     memset(srv, 0, sizeof(*srv));
     srv->listen_fd = -1;
     if (pthread_mutex_init(&srv->mu, NULL) != 0) { fprintf(stderr, "mutex init failed\n"); return 1; }
+    if (pthread_cond_init(&srv->work, NULL) != 0 || pthread_cond_init(&srv->conn_done, NULL) != 0) {
+        fprintf(stderr, "cond init failed\n"); return 1;
+    }
 
     srv->g = lancius_graph_load_v2(model);
     if (!srv->g) { fprintf(stderr, "load %s: %s\n", model, lancius_error_string(lancius_get_error())); return 1; }
-    srv->sess = lancius_decode_session_create(srv->g, max_seq);
-    if (!srv->sess) { fprintf(stderr, "not a decode graph: %s\n", lancius_error_string(lancius_get_error())); return 1; }
+    srv->sess = (batch > 1 || paged_block)
+        ? lancius_decode_session_create_batched_paged(srv->g, max_seq, batch, paged_block)
+        : lancius_decode_session_create(srv->g, max_seq);
+    if (!srv->sess) { fprintf(stderr, "not a decode graph (batch %zu): %s\n", batch, lancius_error_string(lancius_get_error())); return 1; }
+    srv->batch = batch;
+    srv->engine = batch > 1;
     if (vocab_path && bytes_mode) { fprintf(stderr, "--vocab and --bytes are mutually exclusive\n"); return 2; }
     if (vocab_path) srv->tk = lancius_tokenizer_load(vocab_path);
     else if (bytes_mode) srv->tk = lancius_tokenizer_byte_level();
@@ -748,8 +977,19 @@ int main(int argc, char** argv) {
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
-    printf("serving %s on http://%s:%d (vocab=%zu max_seq=%zu layers=%zu tokenizer=%s)\n",
+    if (srv->engine) {
+        srv->slots = (engine_slot*)calloc(batch, sizeof(engine_slot));
+        if (!srv->slots) { fprintf(stderr, "slots alloc failed\n"); return 1; }
+        if (pthread_create(&srv->worker, NULL, engine_thread, srv) != 0) {
+            fprintf(stderr, "worker start failed\n");
+            return 1;
+        }
+        srv->worker_started = 1;
+    }
+
+    printf("serving %s on http://%s:%d (vocab=%zu max_seq=%zu layers=%zu batch=%zu paged=%zu tokenizer=%s)\n",
            model, host, (int)ntohs(addr.sin_port), srv->vocab, srv->max_seq, srv->layers,
+           srv->batch, paged_block,
            srv->tk ? (lancius_tokenizer_is_byte_level(srv->tk) ? "bytes" : "vocab") : "none");
     fflush(stdout);
 
@@ -766,8 +1006,14 @@ int main(int argc, char** argv) {
         if (!c) { close(cfd); continue; }
         c->fd = cfd;
         c->srv = srv;
+        pthread_mutex_lock(&srv->mu);
+        srv->conn_count++;
+        pthread_mutex_unlock(&srv->mu);
         pthread_t th;
         if (pthread_create(&th, NULL, conn_thread, c) != 0) {
+            pthread_mutex_lock(&srv->mu);
+            srv->conn_count--;
+            pthread_mutex_unlock(&srv->mu);
             close(cfd);
             free(c);
             continue;
@@ -776,6 +1022,13 @@ int main(int argc, char** argv) {
     }
 
     if (lfd >= 0) close(lfd);
+    pthread_mutex_lock(&srv->mu);
+    srv->stop = 1;
+    pthread_cond_broadcast(&srv->work);
+    while (srv->conn_count > 0) pthread_cond_wait(&srv->conn_done, &srv->mu);
+    pthread_mutex_unlock(&srv->mu);
+    if (srv->worker_started) pthread_join(srv->worker, NULL);
+    free(srv->slots);
     lancius_decode_session_destroy(srv->sess);
     lancius_graph_destroy(srv->g);
     if (srv->tk) lancius_tokenizer_destroy(srv->tk);
