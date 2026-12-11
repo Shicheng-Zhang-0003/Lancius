@@ -15,6 +15,7 @@
  *  11. safetensors read/write + hostile headers
  *  12. judge losses (BCE-with-logits, margin ranking) forward + gradient
  *  13. batched KV-cache decode (per-sequence lengths + session parity)
+ *  14. paged KV cache (block pool parity, slot reset, overflow)
  *
  * Exit 0 iff every check passes.
  */
@@ -87,7 +88,7 @@ static int run_loss(lancius_schedule* sched, lancius_arena* scratch, lancius_nod
 
 /* -------------------- 1. registry -------------------- */
 static void audit_registry(void) {
-    printf("[1/13] op registry\n");
+    printf("[1/14] op registry\n");
     size_t n = lancius_op_registry_count();
     check(n == (size_t)LANCIUS_OP_WHERE + 1, "registry covers every enum id");
 
@@ -117,7 +118,7 @@ static void audit_registry(void) {
 
 /* -------------------- 2/3. sparse CE -------------------- */
 static void audit_ce_tokens(void) {
-    printf("[2/13] sparse token cross-entropy (forward)\n");
+    printf("[2/14] sparse token cross-entropy (forward)\n");
     enum { R = 4, C = 5 };
     const double logits_data[R * C] = {
          0.2, -0.4,  1.1,  0.3, -0.7,
@@ -175,7 +176,7 @@ static void audit_ce_tokens(void) {
 }
 
 static void audit_ce_tokens_grad(void) {
-    printf("[3/13] sparse token cross-entropy (gradient)\n");
+    printf("[3/14] sparse token cross-entropy (gradient)\n");
     enum { R = 3, C = 4 };
     const double ids_data[R] = {1.0, kIgnore, 3.0};
     double x_data[R * C] = {
@@ -290,7 +291,7 @@ static void audit_ce_tokens_grad(void) {
 
 /* -------------------- 4. WHERE -------------------- */
 static void audit_where(void) {
-    printf("[4/13] WHERE forward + VJP\n");
+    printf("[4/14] WHERE forward + VJP\n");
     enum { R = 2, C = 3 };
     const double cond_data[R * C] = {1, 0, 1, 1, 0, 0};
     const double a_data[R * C] = {1, 2, 3, 4, 5, 6};
@@ -369,7 +370,7 @@ static void audit_where(void) {
 
 /* -------------------- 5. sampling -------------------- */
 static void audit_sampling(void) {
-    printf("[5/13] sampling contracts\n");
+    printf("[5/14] sampling contracts\n");
     const double logits[4] = {0.1, 2.0, -1.0, 0.5};
     uint32_t tok = 999;
     check(lancius_sample_argmax(logits, 4, &tok) == 0 && tok == 1, "argmax picks the max");
@@ -577,7 +578,7 @@ static int stream_cb(void* ctx, uint32_t token, size_t index) {
 }
 
 static void audit_generate(void) {
-    printf("[6/13] generation loop\n");
+    printf("[6/14] generation loop\n");
     lancius_sampler_t s;
     lancius_sampler_seed(&s, 42);
     lancius_sample_config_t greedy = {0.0, 0, 1.0, 1.0, 0.0, 0.0, 0.0};
@@ -702,7 +703,7 @@ static void fill_rand(double* p, size_t n, unsigned seed) {
 }
 
 static void audit_kv_cache(void) {
-    printf("[7/13] KV-cache prefill + decode parity\n");
+    printf("[7/14] KV-cache prefill + decode parity\n");
     enum { HEADS = 2, DIM = 4, PROMPT = 3 };
 
     double q3[PROMPT * HEADS * DIM], k3[PROMPT * HEADS * DIM], v3[PROMPT * HEADS * DIM];
@@ -935,11 +936,76 @@ static void audit_kv_cache(void) {
         if (g2) lancius_graph_destroy(g2);
         if (gc) lancius_kv_cache_destroy(gc);
     }
+
+    /* FP32 cache storage: half the bytes, widened on read by the scheduler.
+     * The decode output must match the FP64 cache within rounding. */
+    {
+        enum { FH = 2, FD = 4, FT = 4 };
+        lancius_kv_cache* c64 = lancius_kv_cache_create(8, FH, FD, LANCIUS_DTYPE_FP64);
+        lancius_kv_cache* c32 = lancius_kv_cache_create(8, FH, FD, LANCIUS_DTYPE_FP32);
+        check(c64 && c32, "FP32 cache creates");
+        check(c32 && lancius_kv_cache_dtype(c32) == LANCIUS_DTYPE_FP32, "cache reports FP32");
+        lancius_clear_error();
+        check(lancius_kv_cache_create_paged(8, FH, FD, LANCIUS_DTYPE_FP32, 1, 2) == NULL,
+              "paged cache rejects FP32");
+        check(lancius_get_error() == LANCIUS_ERROR_UNSUPPORTED_DTYPE,
+              "paged FP32 error is UNSUPPORTED_DTYPE");
+
+        double hist[FT][FH * FD], qv[FH * FD];
+        fill_rand(&hist[0][0], FT * FH * FD, 301);
+        fill_rand(qv, FH * FD, 302);
+        check(c32 && lancius_kv_cache_append(c32, hist, hist, FT) == 0, "FP32 cache appends");
+        check(c64 && lancius_kv_cache_append(c64, hist, hist, FT) == 0, "FP64 cache appends");
+
+        size_t len32 = 0;
+        const float* kf = c32 ? (const float*)lancius_kv_cache_k_buffer_f32(c32, &len32) : NULL;
+        check(kf && len32 == FT && kf[0] == (float)hist[0][0] && kf[FH * FD] == (float)hist[1][0],
+              "FP32 cache stores rounded values");
+
+        lancius_graph* gf = lancius_graph_create();
+        lancius_node* qf = lancius_input_3d(gf, 1, FH, FD);
+        lancius_node* kf_in = lancius_input_3d(gf, 1, FH, FD);
+        lancius_node* vf = lancius_input_3d(gf, 1, FH, FD);
+        lancius_node* af = (qf && kf_in && vf) ? lancius_attention(gf, qf, kf_in, vf) : NULL;
+        lancius_schedule* sf = lancius_ir_schedule(gf);
+        lancius_arena* arf = lancius_arena_create(16 * 1024 * 1024);
+        check(af && sf && arf, "FP32 cache decode graph builds");
+        if (af && sf && arf && c64 && c32) {
+            double out64[FH * FD], out32[FH * FD];
+            for (int mode = 0; mode < 2; mode++) {
+                lancius_arena_reset(arf);
+                for (uint32_t wi = 0; wi < gf->node_count; wi++) {
+                    lancius_node* nn = gf->nodes[wi];
+                    if (nn->op != LANCIUS_OP_INPUT && nn->op != LANCIUS_OP_CONST) nn->runtime_data = NULL;
+                }
+                lancius_node_bind_transformer_state(af, mode ? c32 : c64);
+                qf->runtime_data = qv;
+                kf_in->runtime_data = qv;
+                vf->runtime_data = qv;
+                lancius_clear_error();
+                lancius_schedule_execute(sf, arf);
+                if (lancius_get_error() != LANCIUS_ERROR_OK) { check(0, "FP32 cache decode executes"); }
+                memcpy(mode ? out32 : out64, af->runtime_data, sizeof(out64));
+            }
+            double worst = 0.0;
+            for (int i = 0; i < FH * FD; i++) {
+                double d = fabs(out64[i] - out32[i]);
+                if (d > worst) worst = d;
+            }
+            check(worst < 1e-5, "FP32 cache decode matches FP64 within rounding");
+            if (worst >= 1e-5) printf("        max abs diff %.3e\n", worst);
+        }
+        if (arf) lancius_arena_destroy(arf);
+        if (sf) lancius_schedule_destroy(sf);
+        lancius_graph_destroy(gf);
+        if (c64) lancius_kv_cache_destroy(c64);
+        if (c32) lancius_kv_cache_destroy(c32);
+    }
 }
 
 /* -------------------- 8. v2 serialization round-trip -------------------- */
 static void audit_serialize_new_ops(void) {
-    printf("[8/13] v2 serialization round-trip\n");
+    printf("[8/14] v2 serialization round-trip\n");
     enum { R = 3, C = 4 };
     const double logits_data[R * C] = {
          0.2, -0.1,  0.7,  0.0,
@@ -1038,7 +1104,7 @@ static void audit_serialize_new_ops(void) {
 
 /* -------------------- 9. decode session -------------------- */
 static void audit_decode_session(void) {
-    printf("[9/13] decode session introspection\n");
+    printf("[9/14] decode session introspection\n");
     enum { DV = 6, DD = 4, DP = 3 };
     double emb[DV * DD], posw[DP * DD], head[DD * DV];
     for (int i = 0; i < DV * DD; i++) emb[i] = 0.01 * (i + 1);
@@ -1264,7 +1330,7 @@ static void audit_decode_session(void) {
  * to logits whose argmax is that same id (one-hot embedding and transposed
  * head). Greedy generation therefore echoes the prompt, which makes
  * `lancius generate` testable without training. */
-static int write_decode_fixture(const char* path, size_t vocab) {
+static int write_decode_fixture(const char* path, size_t vocab, size_t batch) {
     enum { FP = 8 };
     const size_t FD = vocab;
     double* emb = (double*)calloc(vocab * FD, sizeof(double));
@@ -1277,15 +1343,15 @@ static int write_decode_fixture(const char* path, size_t vocab) {
     lancius_graph* g = lancius_graph_create();
     int rc = 1;
     if (!g) goto out;
-    lancius_node* tok = lancius_input(g, 1, 1);
-    lancius_node* pos = lancius_input(g, 1, 1);
+    lancius_node* tok = lancius_input(g, batch, 1);
+    lancius_node* pos = lancius_input(g, batch, 1);
     lancius_node* embW = lancius_input(g, vocab, FD);
     lancius_node* posW = lancius_input(g, FP, FD);
     lancius_node* headW = lancius_input(g, FD, vocab);
     lancius_node* e1 = (tok && embW) ? lancius_embedding(g, tok, embW) : NULL;
     lancius_node* e2 = (pos && posW) ? lancius_embedding(g, pos, posW) : NULL;
     lancius_node* a = (e1 && e2) ? lancius_add(g, e1, e2) : NULL;
-    lancius_node* x = a ? lancius_reshape(g, a, 2, 1, FD, 1, 1) : NULL;
+    lancius_node* x = a ? lancius_reshape(g, a, 2, batch, FD, 1, 1) : NULL;
     if (!x || !headW || !lancius_matmul(g, x, headW)) {
         fprintf(stderr, "fixture build failed: %s\n", lancius_error_string(lancius_get_error()));
         lancius_graph_destroy(g);
@@ -1314,7 +1380,7 @@ static void write_bytes_file(const char* path, const char* bytes, size_t n) {
 }
 
 static void audit_tokenizer(void) {
-    printf("[10/13] tokenizer\n");
+    printf("[10/14] tokenizer\n");
     const char* path = "/tmp/opencode/audit_tokenizer_vocab.txt";
 
     lancius_tokenizer* bt = lancius_tokenizer_byte_level();
@@ -1414,7 +1480,7 @@ static void write_st_raw(const char* path, const char* json, const void* data, s
 }
 
 static void audit_safetensors(void) {
-    printf("[11/13] safetensors read/write\n");
+    printf("[11/14] safetensors read/write\n");
     const char* path = "/tmp/opencode/audit_st.safetensors";
     const char* bad = "/tmp/opencode/audit_st_bad.safetensors";
 
@@ -1645,7 +1711,7 @@ static double loss_grad_max_rel(lancius_graph* g, lancius_node* loss, lancius_no
 }
 
 static void audit_judge_losses(void) {
-    printf("[12/13] judge losses (BCE-with-logits + margin ranking)\n");
+    printf("[12/14] judge losses (BCE-with-logits + margin ranking)\n");
     double x_data[4] = {0.3, -0.7, 1.1, 0.2};
     double w_data[4] = {0.5, -0.3, 0.2, 0.8};
     double y_data[4] = {1.0, 0.0, 1.0, 0.0};
@@ -1773,7 +1839,7 @@ static void destroy_batch_fixture(batch_fixture* r) {
 }
 
 static void audit_batched_decode(void) {
-    printf("[13/13] batched KV-cache decode\n");
+    printf("[13/14] batched KV-cache decode\n");
     enum { H = 2, D = 4, B = 3, MAXS = 8 };
     const size_t HD = H * D;
 
@@ -1974,17 +2040,132 @@ static void audit_batched_decode(void) {
     }
 }
 
+/* -------------------- 14. paged KV cache -------------------- */
+static void clear_activations(lancius_graph* g) {
+    for (uint32_t i = 0; i < g->node_count; i++) {
+        lancius_node* n = g->nodes[i];
+        if (n->op == LANCIUS_OP_INPUT || n->op == LANCIUS_OP_CONST || n->op == LANCIUS_OP_NOP) continue;
+        n->runtime_data = NULL;
+        n->runtime_data_f32 = NULL;
+    }
+}
+
+static void audit_paged_cache(void) {
+    printf("[14/14] paged KV cache\n");
+    enum { H = 2, D = 4, MAXS = 8, NTOK = 5 };
+
+    lancius_kv_cache* cont = lancius_kv_cache_create(MAXS, H, D, LANCIUS_DTYPE_FP64);
+    lancius_kv_cache* paged = lancius_kv_cache_create_paged(MAXS, H, D, LANCIUS_DTYPE_FP64, 1, 3);
+    check(cont && paged, "contiguous and paged caches create");
+    check(lancius_kv_cache_is_paged(paged) == 1 && lancius_kv_cache_is_paged(cont) == 0,
+          "caches report their mode");
+    check(lancius_kv_cache_block_size(paged) == 3 &&
+          lancius_kv_cache_blocks_per_seq(paged) == 3, "paged geometry (8/3 -> 3 blocks)");
+    if (!cont || !paged) { if (cont) lancius_kv_cache_destroy(cont); if (paged) lancius_kv_cache_destroy(paged); return; }
+
+    lancius_graph* g = lancius_graph_create();
+    lancius_node* q = lancius_input_3d(g, 1, H, D);
+    lancius_node* k = lancius_input_3d(g, 1, H, D);
+    lancius_node* v = lancius_input_3d(g, 1, H, D);
+    lancius_node* a = (q && k && v) ? lancius_attention(g, q, k, v) : NULL;
+    lancius_schedule* s = lancius_ir_schedule(g);
+    lancius_arena* ar = lancius_arena_create(16 * 1024 * 1024);
+    check(a && s && ar, "paged parity graph builds");
+
+    double qd[NTOK][H * D], kd[NTOK][H * D], vd[NTOK][H * D];
+    fill_rand(&qd[0][0], NTOK * H * D, 201);
+    fill_rand(&kd[0][0], NTOK * H * D, 202);
+    fill_rand(&vd[0][0], NTOK * H * D, 203);
+
+    if (a && s && ar) {
+        int parity = 1;
+        double worst = 0.0;
+        for (int t = 0; t < NTOK; t++) {
+            /* run the same decode step against each cache */
+            double out_c[H * D], out_p[H * D];
+            for (int mode = 0; mode < 2; mode++) {
+                lancius_kv_cache* c = mode ? paged : cont;
+                lancius_arena_reset(ar);
+                clear_activations(g);
+                lancius_node_bind_transformer_state(a, c);
+                q->runtime_data = qd[t];
+                k->runtime_data = kd[t];
+                v->runtime_data = vd[t];
+                lancius_clear_error();
+                lancius_schedule_execute(s, ar);
+                if (lancius_get_error() != LANCIUS_ERROR_OK) { parity = 0; break; }
+                memcpy(mode ? out_p : out_c, a->runtime_data, sizeof(out_c));
+            }
+            for (int i = 0; i < H * D; i++) {
+                double d = fabs(out_c[i] - out_p[i]);
+                if (d > worst) worst = d;
+            }
+        }
+        check(parity, "paged and contiguous decode both execute");
+        check(parity && worst == 0.0, "paged decode is bit-identical to contiguous");
+        if (worst != 0.0) printf("        max abs diff %.3e\n", worst);
+        check(lancius_kv_cache_seq_len(paged) == NTOK && lancius_kv_cache_seq_len(cont) == NTOK,
+              "both caches hold the same length");
+        check(lancius_kv_cache_blocks_used(paged) == 2, "5 tokens in 3-token blocks use 2 blocks");
+        check(lancius_kv_cache_blocks_capacity(paged) >= 2, "pool grew to fit");
+    }
+
+    /* Reset one slot returns its blocks and clears its length only. */
+    {
+        lancius_kv_cache* bc = lancius_kv_cache_create_paged(MAXS, H, D, LANCIUS_DTYPE_FP64, 3, 2);
+        check(bc != NULL, "batched paged cache creates");
+        if (bc) {
+            double data[2][2][H * D];
+            fill_rand(&data[0][0][0], 2 * 2 * H * D, 210);
+            check(lancius_kv_cache_append_at(bc, 0, data[0], data[1], 2) == 0, "append_at slot 0");
+            check(lancius_kv_cache_append_at(bc, 2, data[0], data[1], 2) == 0, "append_at slot 2");
+            size_t used_before = lancius_kv_cache_blocks_used(bc);
+            check(used_before == 2, "two slots hold one block each");
+            check(lancius_kv_cache_reset_at(bc, 0) == 0, "reset_at slot 0");
+            check(lancius_kv_cache_seq_len_at(bc, 0) == 0 &&
+                  lancius_kv_cache_seq_len_at(bc, 2) == 2, "reset_at cleared only its slot");
+            check(lancius_kv_cache_blocks_used(bc) == used_before - 1, "reset_at returned its block");
+            check(lancius_kv_cache_append_at(bc, 0, data[0], data[1], 2) == 0,
+                  "the freed slot is reusable");
+            lancius_kv_cache_destroy(bc);
+        }
+    }
+
+    /* Overflow and geometry contracts. */
+    if (cont && paged) {
+        double junk[H * D] = {0};
+        while (lancius_kv_cache_seq_len(paged) < MAXS) (void)lancius_kv_cache_append(paged, junk, junk, 1);
+        lancius_clear_error();
+        check(lancius_kv_cache_append(paged, junk, junk, 1) != 0, "paged overflow refused");
+    }
+    lancius_clear_error();
+    check(lancius_kv_cache_create_paged(MAXS, H, D, LANCIUS_DTYPE_FP64, 1, 0) == NULL,
+          "zero block size rejected");
+
+    if (ar) lancius_arena_destroy(ar);
+    if (s) lancius_schedule_destroy(s);
+    lancius_graph_destroy(g);
+    lancius_kv_cache_destroy(cont);
+    lancius_kv_cache_destroy(paged);
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && strcmp(argv[1], "--write-decode-fixture") == 0)
-        return write_decode_fixture(argv[2], 4);
+        return write_decode_fixture(argv[2], 4, 1);
     if (argc == 3 && strcmp(argv[1], "--write-byte-fixture") == 0)
-        return write_decode_fixture(argv[2], 256);
+        return write_decode_fixture(argv[2], 256, 1);
+    if (argc == 4 && strcmp(argv[1], "--write-batch-fixture") == 0) {
+        char* ep = NULL;
+        unsigned long b = strtoul(argv[3], &ep, 10);
+        if (!ep || *ep || b == 0 || b > 64) { fprintf(stderr, "batch must be 1..64\n"); return 2; }
+        return write_decode_fixture(argv[2], 4, (size_t)b);
+    }
     if (argc == 3 && strcmp(argv[1], "--read-safetensors") == 0)
         return dump_safetensors(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--write-safetensors-fixture") == 0)
         return write_safetensors_fixture(argv[2]);
     if (argc != 1) {
-        fprintf(stderr, "usage: audit_creation_ops [--write-decode-fixture PATH | --write-byte-fixture PATH | --read-safetensors PATH | --write-safetensors-fixture PATH]\n");
+        fprintf(stderr, "usage: audit_creation_ops [--write-decode-fixture PATH | --write-byte-fixture PATH | --write-batch-fixture PATH B | --read-safetensors PATH | --write-safetensors-fixture PATH]\n");
         return 2;
     }
     printf("================================================================\n");
@@ -2004,6 +2185,7 @@ int main(int argc, char** argv) {
     audit_safetensors();
     audit_judge_losses();
     audit_batched_decode();
+    audit_paged_cache();
 
     printf("================================================================\n");
     printf("  CREATION AUDIT COMPLETE: %d checks, %d failures\n", g_checks, g_fails);
