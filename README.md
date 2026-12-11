@@ -627,6 +627,7 @@ The following table describes the current status of major subsystems.
 | KV-cache runtime | Experimental | Stateful cache object, FP64 or FP32 storage (contiguous; paged is FP64-only); single-sequence, batched (`[batch,max_seq,H,D]` with per-sequence lengths) and paged (on-demand block pool + block tables); one cache per attention layer; prefill/decode parity audited (attention, GQA, RoPE positions); cached-attention backward is not defined |
 | Language generation | Experimental | Host-side greedy/temperature/top-k/top-p/min-p sampling with repetition/presence/frequency penalties, streaming, grammar-filtered (constrained) and judge-and-select (best-of-N) generation loops, a decode session that introspects a saved 1-token graph and binds per-layer KV caches (attention, GQA, RoPE positions), byte-level and vocab-file tokenizers, and the `lancius generate` CLI verb (ids or text); `train_generate` and `train_text_lm` train with sparse CE and generate through it. No serving or batched decode |
 | Weight interop | Experimental | safetensors read/write (`lancius_safetensors.h`): F64/F32/F16/BF16 and integer/bool tensors convert to FP64, named tensors bind into graph INPUT nodes, hostile headers fail loud; cross-checked against NumPy in `make check` |
+| Distributed execution | Experimental | Hand-written TCP ring (`lancius_distributed.h`): all-reduce (sum/max/min), broadcast, barrier; trainer gradient averaging for data-parallel steps; loopback-audited with real forked ranks. Data parallel only (no pipeline/tensor parallel), no fault tolerance |
 | HTTP serving | Experimental | `serve_lancius`: POSIX-socket JSON server over a saved decode graph (`GET /health`, `POST /generate`, `POST /score`); hand-written HTTP/JSON; mutex-serialized session reset per request, or `--batch B [--paged BLOCK]` continuous-batching engine with per-request samplers; no auth/TLS/multi-model |
 | FP32 execution | Experimental | FP32 matmul kernel (FP64 accumulation), scheduler dispatch, serialization; plus mixed-precision storage: FP32-stored activations still compute in FP64 (`lancius_graph_set_activation_dtype`, `lancius_ir_autodiff_mixed`), with weights/gradients/loss in FP64 |
 | INT8 matmul | Experimental | Homemade AVX2 int8 GEMM with int64 accumulation for quantized-weight matmul; 2D weight quantization + dynamic activation quantization; oracle-checked against int64 NumPy and bounded against FP64 |
@@ -636,7 +637,7 @@ The following table describes the current status of major subsystems.
 | Memory planner | Development | Linear-scan liveness planning and static flat-buffer execution |
 | Threadpool execution | Development | Wave-parallel execution with parity validation; `lancius_pool_wait` timeout support |
 | GPU acceleration | Not supported | CPU-only runtime |
-| Dynamic shapes | Not supported | Static graph execution only |
+| Dynamic shapes | Experimental | Shape propagation after respecializing INPUT nodes (`lancius_node_set_input_shape` + `lancius_graph_propagate_shapes`); literal-attribute ops validated, unsupported ops fail loud; rebuild schedule/plan per shape |
 | Micromodels | Development | Mute-mathematician target <100M params: `train_micromodel` + `eval_verifier` + train-lib + sandbox gates |
 
 The historical RC3.3 I6 verifier used 65 → 4096 → 2560 → 5. RC3.4 publishes

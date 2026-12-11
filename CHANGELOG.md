@@ -65,6 +65,33 @@ without one-hot targets:
   `audit_mixed_precision` proves forward equivalence, bit-exact FP32
   rounding, gradient agreement with the FP64 graph, matching SGD
   trajectories, and bit-identical serial/parallel execution.
+- Dynamic shapes (first slice): `lancius_node_set_input_shape` plus
+  `lancius_graph_propagate_shapes` re-derive every node's shape from new
+  INPUT shapes in topological order. Ops whose output shape is a function of
+  their inputs follow the new shapes; ops with literal shape attributes
+  (broadcast target, slice length, reshape spec) keep the attribute and are
+  accepted only when it stays compatible; unsupported ops (including every
+  *_BWD artifact -- rebuild autodiff per shape) fail loud. RESHAPE now keeps
+  its literal spec in axes[] so propagation can re-validate it.
+  `lancius_reshape_infer` (one dimension given as 0, NumPy -1) keeps its
+  sentinel spec through v2 save/load, so a [B*S,D] flatten respecializes;
+  conv/pool shape rules are included. `audit_dynamic_shapes` (87 checks) uses
+  the builders themselves as the oracle: propagation to shape B must equal a
+  fresh build at B node by node, executed outputs must be bit-identical, and
+  a full training graph is respecialized end to end (propagate, rebuild
+  autodiff, execute) with a bit-identical loss and gradients matching a fresh
+  build (norm-gamma reductions are thread-order dependent, hence a 1e-12
+  bound there). Rebuild the schedule (and static plan) after propagating.
+- Distributed execution (`lancius_distributed.h`): a hand-written TCP ring
+  communicator (no MPI, no network library) with all-reduce (sum/max/min),
+  broadcast and barrier; `lancius_dist_from_env` builds it from
+  `LANCIUS_RANK`/`WORLD`/`HOSTS`/`PORTS` for multi-process launches. The
+  trainer averages gradients across the ring
+  (`lancius_trainer_set_distributed`) before clipping and the optimizer step.
+  `audit_distributed` forks a real 4-rank ring and verifies every collective,
+  proves a 2-rank data-parallel step equals the serial union step exactly,
+  and checks that an unreachable peer fails instead of hanging.
+  `tools/run_distributed.sh` launches ranks locally.
 - HTTP serving (`serve_lancius`): a POSIX-socket inference server over a saved
   decode graph with `GET /health`, `POST /generate` (sampling options,
   best-of), and `POST /score` (sequence log-probability). Hand-written HTTP
