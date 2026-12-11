@@ -19,11 +19,31 @@ struct lancius_kv_cache {
     lancius_dtype dtype;
 
     /*
-     * FP64 contiguous buffers, [batch, max_seq_len, n_heads, head_dim].
+     * Contiguous mode: FP64 buffers [batch, max_seq_len, n_heads, head_dim].
+     * Paged mode: the same k/v fields hold a block pool of
+     * [pool_cap, block_size, n_heads, head_dim].
      */
     double* k;
     double* v;
+    /* FP32 storage (dtype == LANCIUS_DTYPE_FP32): the same logical layout,
+     * half the bytes. The scheduler widens on read. */
+    float* kf;
+    float* vf;
+
+    /* Paged mode only. */
+    int paged;
+    size_t block_size;
+    size_t blocks_per_seq;
+    size_t pool_blocks;   /* high-water mark of handed-out block ids */
+    size_t pool_cap;      /* allocated blocks */
+    uint32_t* block_table; /* [batch * blocks_per_seq], UINT32_MAX = unassigned */
+    uint32_t* free_list;  /* freed block ids */
+    size_t free_count;
 };
+
+static size_t kv_total_blocks(const lancius_kv_cache* c) {
+    return c->batch * c->blocks_per_seq;
+}
 
 static lancius_kv_cache* kv_cache_alloc(size_t max_seq_len, size_t n_heads,
                                         size_t head_dim, lancius_dtype dtype,
@@ -33,11 +53,7 @@ static lancius_kv_cache* kv_cache_alloc(size_t max_seq_len, size_t n_heads,
         return NULL;
     }
 
-    /*
-     * A2 initial KV-cache contract:
-     * FP64 only. FP32 comes later in the A2 FP32 path.
-     */
-    if (dtype != LANCIUS_DTYPE_FP64) {
+    if (dtype != LANCIUS_DTYPE_FP64 && dtype != LANCIUS_DTYPE_FP32) {
         lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE);
         return NULL;
     }
@@ -83,13 +99,19 @@ static lancius_kv_cache* kv_cache_alloc(size_t max_seq_len, size_t n_heads,
     if (total_elems > SIZE_MAX / sizeof(double)) { free(cache); lancius_set_error(LANCIUS_ERROR_OVERFLOW); return NULL; }
 
     cache->seq_lens = (size_t*)calloc(batch, sizeof(size_t));
-    cache->k = (double*)calloc(total_elems, sizeof(double));
-    cache->v = (double*)calloc(total_elems, sizeof(double));
+    if (dtype == LANCIUS_DTYPE_FP32) {
+        cache->kf = (float*)calloc(total_elems, sizeof(float));
+        cache->vf = (float*)calloc(total_elems, sizeof(float));
+    } else {
+        cache->k = (double*)calloc(total_elems, sizeof(double));
+        cache->v = (double*)calloc(total_elems, sizeof(double));
+    }
 
-    if (!cache->seq_lens || !cache->k || !cache->v) {
+    if (!cache->seq_lens || (dtype == LANCIUS_DTYPE_FP32 ? (!cache->kf || !cache->vf)
+                                                        : (!cache->k || !cache->v))) {
         free(cache->seq_lens);
-        free(cache->k);
-        free(cache->v);
+        free(cache->k); free(cache->v);
+        free(cache->kf); free(cache->vf);
         free(cache);
         lancius_set_error(LANCIUS_ERROR_OOM);
         return NULL;
@@ -117,22 +139,161 @@ lancius_kv_cache* lancius_kv_cache_create_batched(
     return kv_cache_alloc(max_seq_len, n_heads, head_dim, dtype, batch);
 }
 
+lancius_kv_cache* lancius_kv_cache_create_paged(
+    size_t max_seq_len,
+    size_t n_heads,
+    size_t head_dim,
+    lancius_dtype dtype,
+    size_t batch,
+    size_t block_size
+) {
+    if (block_size == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    if (dtype != LANCIUS_DTYPE_FP64) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE); return NULL; }
+    lancius_kv_cache* c = kv_cache_alloc(max_seq_len, n_heads, head_dim, dtype, batch);
+    if (!c) return NULL;
+    size_t bps = (max_seq_len + block_size - 1) / block_size;
+    if (bps == 0 || batch > SIZE_MAX / bps) {
+        lancius_kv_cache_destroy(c);
+        lancius_set_error(LANCIUS_ERROR_OVERFLOW);
+        return NULL;
+    }
+    c->block_table = (uint32_t*)malloc(batch * bps * sizeof(uint32_t));
+    c->free_list = (uint32_t*)malloc(batch * bps * sizeof(uint32_t));
+    if (!c->block_table || !c->free_list) {
+        lancius_kv_cache_destroy(c);
+        lancius_set_error(LANCIUS_ERROR_OOM);
+        return NULL;
+    }
+    for (size_t i = 0; i < batch * bps; i++) c->block_table[i] = UINT32_MAX;
+    c->paged = 1;
+    c->block_size = block_size;
+    c->blocks_per_seq = bps;
+    /* The pool starts empty and grows on demand; this is the memory win. */
+    free(c->k);
+    free(c->v);
+    c->k = NULL;
+    c->v = NULL;
+    return c;
+}
+
+int lancius_kv_cache_is_paged(const lancius_kv_cache* cache) {
+    return cache ? cache->paged : 0;
+}
+
+size_t lancius_kv_cache_block_size(const lancius_kv_cache* cache) {
+    return (cache && cache->paged) ? cache->block_size : 0;
+}
+
+size_t lancius_kv_cache_blocks_per_seq(const lancius_kv_cache* cache) {
+    return (cache && cache->paged) ? cache->blocks_per_seq : 0;
+}
+
+const uint32_t* lancius_kv_cache_block_table(const lancius_kv_cache* cache, size_t index) {
+    if (!cache || !cache->paged || index >= cache->batch) return NULL;
+    return cache->block_table + index * cache->blocks_per_seq;
+}
+
+const void* lancius_kv_cache_k_pool(const lancius_kv_cache* cache, size_t* blocks_out) {
+    if (!cache || !cache->paged) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    if (blocks_out) *blocks_out = cache->pool_cap;
+    return cache->k;
+}
+
+const void* lancius_kv_cache_v_pool(const lancius_kv_cache* cache, size_t* blocks_out) {
+    if (!cache || !cache->paged) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    if (blocks_out) *blocks_out = cache->pool_cap;
+    return cache->v;
+}
+
+size_t lancius_kv_cache_blocks_used(const lancius_kv_cache* cache) {
+    return (cache && cache->paged) ? cache->pool_blocks - cache->free_count : 0;
+}
+
+size_t lancius_kv_cache_blocks_capacity(const lancius_kv_cache* cache) {
+    return (cache && cache->paged) ? cache->pool_cap : 0;
+}
+
+/* Pop a free block or grow the pool. Returns -1 when the cache is full. */
+static int paged_block_alloc(lancius_kv_cache* c) {
+    if (c->free_count > 0) return (int)c->free_list[--c->free_count];
+    if (c->pool_blocks >= kv_total_blocks(c)) return -1;
+    if (c->pool_blocks >= c->pool_cap) {
+        size_t cap = c->pool_cap ? c->pool_cap * 2 : 4;
+        if (cap > kv_total_blocks(c)) cap = kv_total_blocks(c);
+        size_t block_elems = c->block_size * c->hidden_size;
+        if (block_elems == 0 || cap > SIZE_MAX / block_elems ||
+            cap * block_elems > SIZE_MAX / sizeof(double)) return -1;
+        double* nk = (double*)realloc(c->k, cap * block_elems * sizeof(double));
+        if (!nk) return -1;
+        c->k = nk;
+        double* nv = (double*)realloc(c->v, cap * block_elems * sizeof(double));
+        if (!nv) return -1;
+        c->v = nv;
+        c->pool_cap = cap;
+    }
+    return (int)c->pool_blocks++;
+}
+
+static int paged_append_at(lancius_kv_cache* c, size_t b, const double* k, const double* v,
+                           size_t num_tokens) {
+    for (size_t t = 0; t < num_tokens; t++) {
+        size_t pos = c->seq_lens[b] + t;
+        size_t bi = pos / c->block_size;
+        size_t slot = pos % c->block_size;
+        uint32_t blk = c->block_table[b * c->blocks_per_seq + bi];
+        if (blk == UINT32_MAX) {
+            int nb = paged_block_alloc(c);
+            if (nb < 0) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+            blk = (uint32_t)nb;
+            c->block_table[b * c->blocks_per_seq + bi] = blk;
+        }
+        size_t dst = (blk * c->block_size + slot) * c->hidden_size;
+        memcpy(c->k + dst, k + t * c->hidden_size, c->hidden_size * sizeof(double));
+        memcpy(c->v + dst, v + t * c->hidden_size, c->hidden_size * sizeof(double));
+    }
+    c->seq_lens[b] += num_tokens;
+    return 0;
+}
+
 void lancius_kv_cache_destroy(lancius_kv_cache* cache) {
     if (!cache) {
         return;
     }
 
     free(cache->seq_lens);
+    free(cache->block_table);
+    free(cache->free_list);
     free(cache->k);
     free(cache->v);
+    free(cache->kf);
+    free(cache->vf);
     free(cache);
+}
+
+int lancius_kv_cache_reset_at(lancius_kv_cache* cache, size_t index) {
+    if (!cache) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (index >= cache->batch) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+    if (cache->paged) {
+        for (size_t i = 0; i < cache->blocks_per_seq; i++) {
+            uint32_t blk = cache->block_table[index * cache->blocks_per_seq + i];
+            if (blk != UINT32_MAX) {
+                cache->block_table[index * cache->blocks_per_seq + i] = UINT32_MAX;
+                cache->free_list[cache->free_count++] = blk;
+            }
+        }
+    }
+    cache->seq_lens[index] = 0;
+    return 0;
 }
 
 void lancius_kv_cache_reset(lancius_kv_cache* cache) {
     if (!cache) {
         return;
     }
-
+    if (cache->paged) {
+        for (size_t b = 0; b < cache->batch; b++) (void)lancius_kv_cache_reset_at(cache, b);
+        return;
+    }
     memset(cache->seq_lens, 0, cache->batch * sizeof(size_t));
 }
 
@@ -152,6 +313,7 @@ size_t lancius_kv_cache_next_position_at(const lancius_kv_cache* cache, size_t i
 const void* lancius_kv_cache_k_buffer_at(const lancius_kv_cache* cache, size_t index,
                                          size_t* active_seq_len) {
     if (!cache || index >= cache->batch) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    if (cache->paged) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP); return NULL; }
     if (active_seq_len) *active_seq_len = cache->seq_lens[index];
     return cache->k + index * cache->max_seq_len * cache->hidden_size;
 }
@@ -159,6 +321,7 @@ const void* lancius_kv_cache_k_buffer_at(const lancius_kv_cache* cache, size_t i
 const void* lancius_kv_cache_v_buffer_at(const lancius_kv_cache* cache, size_t index,
                                          size_t* active_seq_len) {
     if (!cache || index >= cache->batch) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    if (cache->paged) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP); return NULL; }
     if (active_seq_len) *active_seq_len = cache->seq_lens[index];
     return cache->v + index * cache->max_seq_len * cache->hidden_size;
 }
@@ -173,7 +336,7 @@ int lancius_kv_cache_append_batched(
         lancius_set_error(LANCIUS_ERROR_NULL_PTR);
         return -1;
     }
-    if (cache->dtype != LANCIUS_DTYPE_FP64) {
+    if (cache->dtype != LANCIUS_DTYPE_FP64 && cache->dtype != LANCIUS_DTYPE_FP32) {
         lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE);
         return -1;
     }
@@ -200,6 +363,24 @@ int lancius_kv_cache_append_batched(
 
     const double* ks = (const double*)k;
     const double* vs = (const double*)v;
+    if (cache->dtype == LANCIUS_DTYPE_FP32) {
+        if (cache->paged) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE); return -1; }
+        for (size_t b = 0; b < cache->batch; b++) {
+            size_t base = b * cache->max_seq_len * cache->hidden_size
+                        + cache->seq_lens[b] * cache->hidden_size;
+            for (size_t i = 0; i < elems; i++) {
+                cache->kf[base + i] = (float)ks[b * elems + i];
+                cache->vf[base + i] = (float)vs[b * elems + i];
+            }
+            cache->seq_lens[b] += num_tokens;
+        }
+        return 0;
+    }
+    if (cache->paged) {
+        for (size_t b = 0; b < cache->batch; b++)
+            if (paged_append_at(cache, b, ks + b * elems, vs + b * elems, num_tokens) != 0) return -1;
+        return 0;
+    }
     for (size_t b = 0; b < cache->batch; b++) {
         size_t pos = cache->seq_lens[b] * cache->hidden_size;
         memcpy(cache->k + b * cache->max_seq_len * cache->hidden_size + pos,
@@ -227,17 +408,30 @@ int lancius_kv_cache_append_at(
         return -1;
     }
     if (index >= cache->batch) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
-    if (cache->dtype != LANCIUS_DTYPE_FP64) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE); return -1; }
+    if (cache->dtype != LANCIUS_DTYPE_FP64 && cache->dtype != LANCIUS_DTYPE_FP32) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE); return -1; }
     if (num_tokens > cache->max_seq_len) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
     if (cache->seq_lens[index] > cache->max_seq_len - num_tokens) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
     if (cache->hidden_size > SIZE_MAX / num_tokens) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return -1; }
     size_t elems = num_tokens * cache->hidden_size;
     if (elems > SIZE_MAX / sizeof(double)) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return -1; }
+    if (cache->paged) {
+        return paged_append_at(cache, index, (const double*)k, (const double*)v, num_tokens);
+    }
     size_t bytes = elems * sizeof(double);
     size_t base = index * cache->max_seq_len * cache->hidden_size
                 + cache->seq_lens[index] * cache->hidden_size;
-    memcpy(cache->k + base, k, bytes);
-    memcpy(cache->v + base, v, bytes);
+    if (cache->dtype == LANCIUS_DTYPE_FP32) {
+        if (cache->paged) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE); return -1; }
+        const double* kd = (const double*)k;
+        const double* vd = (const double*)v;
+        for (size_t i = 0; i < elems; i++) {
+            cache->kf[base + i] = (float)kd[i];
+            cache->vf[base + i] = (float)vd[i];
+        }
+    } else {
+        memcpy(cache->k + base, k, bytes);
+        memcpy(cache->v + base, v, bytes);
+    }
     cache->seq_lens[index] += num_tokens;
     return 0;
 }
@@ -311,6 +505,22 @@ const void* lancius_kv_cache_v_buffer(
     return cache->v;
 }
 
+lancius_dtype lancius_kv_cache_dtype(const lancius_kv_cache* cache) {
+    return cache ? cache->dtype : LANCIUS_DTYPE_FP64;
+}
+
+const void* lancius_kv_cache_k_buffer_f32(const lancius_kv_cache* cache, size_t* active_seq_len) {
+    if (!cache || cache->dtype != LANCIUS_DTYPE_FP32) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE); return NULL; }
+    if (active_seq_len) *active_seq_len = cache->seq_lens[0];
+    return cache->kf;
+}
+
+const void* lancius_kv_cache_v_buffer_f32(const lancius_kv_cache* cache, size_t* active_seq_len) {
+    if (!cache || cache->dtype != LANCIUS_DTYPE_FP32) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE); return NULL; }
+    if (active_seq_len) *active_seq_len = cache->seq_lens[0];
+    return cache->vf;
+}
+
 void lancius_node_bind_transformer_state(lancius_node* n, void* state) {
     if (!n || !n->rt) {
         lancius_set_error(LANCIUS_ERROR_NULL_PTR);
@@ -343,7 +553,7 @@ int lancius_transformer_apply_rope_token(
         return -1;
     }
 
-    if (cache->dtype != LANCIUS_DTYPE_FP64) {
+    if (cache->dtype != LANCIUS_DTYPE_FP64 && cache->dtype != LANCIUS_DTYPE_FP32) {
         lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE);
         return -1;
     }

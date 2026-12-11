@@ -12,6 +12,13 @@ struct lancius_memory_plan;
 typedef struct { lancius_wave* waves; uint32_t wave_count; struct lancius_memory_plan* plan; void* static_pool; } lancius_schedule;
 
 lancius_schedule* lancius_ir_schedule(const lancius_graph* g);
+/*
+ * Insertion-ordered variant: waves are monotone in the graph's node order and
+ * each node sits strictly after its inputs. This preserves a deliberately
+ * constructed order (e.g. checkpoint recompute just before its VJPs) at the
+ * cost of parallelism. Requires a topologically ordered graph.
+ */
+lancius_schedule* lancius_ir_schedule_ordered(const lancius_graph* g);
 void lancius_schedule_execute(lancius_schedule* schedule, lancius_arena* scratch);
 void lancius_schedule_execute_parallel(lancius_schedule* schedule, lancius_arena* scratch, lancius_pool* pool);
 void lancius_schedule_destroy(lancius_schedule* schedule);

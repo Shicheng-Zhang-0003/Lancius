@@ -36,6 +36,13 @@ lancius_kv_cache* lancius_kv_cache_create(
     lancius_dtype dtype
 );
 
+/* FP64 or FP32 (FP32 stores half the bytes; the scheduler widens on read).
+ * The paged cache is FP64-only. */
+lancius_dtype lancius_kv_cache_dtype(const lancius_kv_cache* cache);
+/* FP32 views; NULL with UNSUPPORTED_DTYPE when the cache is FP64. */
+const void* lancius_kv_cache_k_buffer_f32(const lancius_kv_cache* cache, size_t* active_seq_len);
+const void* lancius_kv_cache_v_buffer_f32(const lancius_kv_cache* cache, size_t* active_seq_len);
+
 /*
  * Batched cache: `batch` independent sequences sharing one allocation.
  * Storage is [batch, max_seq_len, n_heads, head_dim] and each sequence keeps
@@ -93,6 +100,37 @@ int lancius_kv_cache_append_at(
 /* Borrowed per-sequence length array ([batch]); valid until the next append
  * or reset. */
 const size_t* lancius_kv_cache_seq_lens(const lancius_kv_cache* cache);
+
+/* Zero one sequence's length (and, for a paged cache, return its blocks). */
+int lancius_kv_cache_reset_at(lancius_kv_cache* cache, size_t index);
+
+/*
+ * Paged cache: KV blocks are [block_size, n_heads, head_dim] and are
+ * allocated on demand from a pool shared by the batch, so memory tracks
+ * live tokens instead of batch * max_seq_len. Each sequence has a block
+ * table; a slot's blocks are returned to the pool by reset_at.
+ */
+lancius_kv_cache* lancius_kv_cache_create_paged(
+    size_t max_seq_len,
+    size_t n_heads,
+    size_t head_dim,
+    lancius_dtype dtype,
+    size_t batch,
+    size_t block_size
+);
+
+int lancius_kv_cache_is_paged(const lancius_kv_cache* cache);
+size_t lancius_kv_cache_block_size(const lancius_kv_cache* cache);
+/* ceil(max_seq_len / block_size): entries per sequence's block table. */
+size_t lancius_kv_cache_blocks_per_seq(const lancius_kv_cache* cache);
+/* Block table of sequence `index` ([ceil(max_seq/block_size)] entries,
+ * UINT32_MAX = unassigned), or NULL. */
+const uint32_t* lancius_kv_cache_block_table(const lancius_kv_cache* cache, size_t index);
+/* Block pool ([blocks, block_size, n_heads, head_dim]); NULL if not paged. */
+const void* lancius_kv_cache_k_pool(const lancius_kv_cache* cache, size_t* blocks_out);
+const void* lancius_kv_cache_v_pool(const lancius_kv_cache* cache, size_t* blocks_out);
+size_t lancius_kv_cache_blocks_used(const lancius_kv_cache* cache);
+size_t lancius_kv_cache_blocks_capacity(const lancius_kv_cache* cache);
 
 void lancius_kv_cache_destroy(lancius_kv_cache* cache);
 

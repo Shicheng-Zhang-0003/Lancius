@@ -26,6 +26,7 @@ struct lancius_decode_session {
     size_t vocab;
     size_t max_seq;
     size_t batch;
+    size_t paged_block_size; /* 0 = contiguous cache */
     size_t fed;                 /* single-sequence adapter state */
     double* tok_buf;            /* [batch] */
     double* pos_buf;            /* [batch] */
@@ -156,8 +157,11 @@ static int find_attention(lancius_decode_session* s) {
         /* ATTENTION stores every head; GQA stores only the KV heads. */
         size_t heads = (n->op == LANCIUS_OP_GQA) ? (size_t)n->kernel_w : (size_t)n->shape[1];
         if (heads == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
-        lancius_kv_cache* cache = lancius_kv_cache_create_batched(
-            s->max_seq, heads, n->shape[2], LANCIUS_DTYPE_FP64, s->batch);
+        lancius_kv_cache* cache = s->paged_block_size
+            ? lancius_kv_cache_create_paged(s->max_seq, heads, n->shape[2],
+                                            LANCIUS_DTYPE_FP64, s->batch, s->paged_block_size)
+            : lancius_kv_cache_create_batched(s->max_seq, heads, n->shape[2],
+                                              LANCIUS_DTYPE_FP64, s->batch);
         if (!cache) return -1;
         bind_node(s, n, cache);
         s->layers[s->layer_count].attention = n;
@@ -186,12 +190,18 @@ lancius_decode_session* lancius_decode_session_create(lancius_graph* g, size_t m
 }
 
 lancius_decode_session* lancius_decode_session_create_batched(lancius_graph* g, size_t max_seq, size_t batch) {
+    return lancius_decode_session_create_batched_paged(g, max_seq, batch, 0);
+}
+
+lancius_decode_session* lancius_decode_session_create_batched_paged(lancius_graph* g, size_t max_seq,
+                                                                    size_t batch, size_t block_size) {
     if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
     if (batch == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
     lancius_decode_session* s = (lancius_decode_session*)calloc(1, sizeof(*s));
     if (!s) { lancius_set_error(LANCIUS_ERROR_OOM); return NULL; }
     s->g = g;
     s->batch = batch;
+    s->paged_block_size = block_size;
 
     s->out = find_output(g, batch);
     if (!s->out) {
@@ -260,6 +270,15 @@ int lancius_decode_session_reset(lancius_decode_session* s) {
     if (!s) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
     for (size_t i = 0; i < s->layer_count; i++) lancius_kv_cache_reset(s->layers[i].cache);
     s->fed = 0;
+    return 0;
+}
+
+int lancius_decode_session_reset_at(lancius_decode_session* s, size_t index) {
+    if (!s) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (index >= s->batch) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+    for (size_t i = 0; i < s->layer_count; i++)
+        if (lancius_kv_cache_reset_at(s->layers[i].cache, index) != 0) return -1;
+    if (index == 0) s->fed = 0;
     return 0;
 }
 
