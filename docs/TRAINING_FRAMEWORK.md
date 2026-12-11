@@ -43,6 +43,22 @@ activation memory but does not make compute faster (compute remains
 FP64), and because compute is exact there is no loss scaling and no
 overflow risk. Weights stay FP64, so optimizer updates are unaffected.
 
+## Gradient checkpointing
+
+`lancius_ir_autodiff_checkpointed(g, loss, segment)` builds the same
+backward graph as `lancius_ir_autodiff` but recomputes each segment of
+`segment` forward nodes just before that segment's VJPs run. Only segment
+boundary activations stay live across the backward pass, trading roughly
+2x forward compute for memory. The result is bit-identical: recomputation
+repeats the same FP operations in the same order.
+
+Schedule the checkpointed graph with `lancius_ir_schedule_ordered`,
+which keeps waves monotone in the graph's construction order. The default
+ASAP scheduler hoists recompute nodes to where their inputs are available
+(early), which keeps them live until their VJPs and gives no memory win;
+the checkpointing audit asserts both the win (0.52x planned peak) and the
+control (1.01x under ASAP).
+
 ## Optimizers and schedulers
 `lancius_optimizer_t` owns per-group state (momentum and/or second
 moments) and a step counter. Kinds: SGD, SGDM, Adam, AdamW.
