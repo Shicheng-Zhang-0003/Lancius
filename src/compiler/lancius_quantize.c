@@ -3,6 +3,22 @@
 #include <stdlib.h>
 #include <math.h>
 
+/* A 2D INPUT is only a weight if every consumer uses it as the right
+ * operand of a MATMUL; otherwise it is an activation feed and must stay
+ * FP64 (the INT8 matmul path quantizes activations dynamically). */
+static int is_matmul_weight(const lancius_graph* g, const lancius_node* w) {
+    int used = 0;
+    for (uint32_t i = 0; i < g->node_count; i++) {
+        lancius_node* c = g->nodes[i];
+        for (uint32_t j = 0; j < c->input_count; j++) {
+            if (c->inputs[j] != w) continue;
+            used = 1;
+            if (c->op != LANCIUS_OP_MATMUL || j != 1) return 0;
+        }
+    }
+    return used;
+}
+
 /* v12R1 fix: quantizer reports through the error channel, not stdout. */
 void lancius_quantize_graph(lancius_graph* g) {
     if (!g) return;
@@ -10,8 +26,10 @@ void lancius_quantize_graph(lancius_graph* g) {
     for(uint32_t i=0; i<g->node_count; i++) {
         lancius_node* n = g->nodes[i];
         if (!n) continue;
-        // Quantize 4D Weights (Conv2D filters)
-        if (n->op == LANCIUS_OP_INPUT && n->runtime_data && n->ndim == 4 && n->dtype == LANCIUS_DTYPE_FP64) {
+        // Quantize weights: 4D Conv2D filters and 2D matmul/linear matrices.
+        if (n->op == LANCIUS_OP_INPUT && n->runtime_data &&
+            (n->ndim == 4 || (n->ndim == 2 && is_matmul_weight(g, n))) &&
+            n->dtype == LANCIUS_DTYPE_FP64) {
             size_t elems = 0;
             if (!lancius_node_elements_checked(n, &elems) || elems == 0) continue;
             double max_val = 0.0;
