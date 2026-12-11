@@ -463,7 +463,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const char* dpath = decode_export_path ? decode_export_path
-                                           : "/tmp/opencode/train_generate_decode.lancius";
+                                           : "/tmp/train_generate_decode.lancius";
     if (lancius_graph_save_v2(dg, dpath) != 0) {
         fprintf(stderr, "decode export failed: %s\n", lancius_error_string(lancius_get_error()));
         return 1;
