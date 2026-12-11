@@ -306,7 +306,7 @@ Proven by `make check-mutation`:
 
 **Not proven, and therefore not claimed:**
 
-- ONNX conversion beyond LeNet-class graphs, dynamic shapes, GPU paths,
+- ONNX conversion beyond LeNet-class graphs, GPU paths,
   multi-process or multi-threaded *user* code, and the FP32 path beyond matmul
 - Performance. Throughput is now *measured* by `make bench_kernels`
   (`examples/bench_kernels.c`, median of 7 after a warm-up, FLOP formula and
@@ -402,6 +402,22 @@ from it through audited KV-cache decode. The exact boundary:
     memory; with the default scheduler the recompute is hoisted and saves
     nothing. It trades forward compute for memory, and the segment size is
     caller-chosen (no automatic policy).
+-   Dynamic shapes are a first slice: shapes are re-derived after INPUT
+    respecialization (`lancius_graph_propagate_shapes`), but the schedule and
+    any static memory plan must be rebuilt for the new shape, there is no
+    per-shape cache, and ops with literal shape attributes (literal reshape
+    targets, slice lengths, broadcast targets) still reject a respecialization
+    they no longer fit (use `lancius_reshape_infer` for a flatten whose leading
+    dim follows the input). Backward graphs are not propagated: rebuild
+    autodiff per shape, and bind INPUT data before differentiating (autodiff
+    snapshots the pointers).
+-   Distributed execution is data-parallel only, over a blocking TCP ring
+    (`lancius_distributed.h`): all-reduce is a ring reduction plus broadcast
+    (O(world) hops, not tree-optimal), there is no fault tolerance,
+    elasticity, checkpoint sharding, or pipeline/tensor parallelism, and the
+    gate runs on loopback (multi-host is supported by the API but not
+    exercised in CI). After averaging every rank holds identical weights, so
+    only rank 0 needs to save a checkpoint.
 -   Serving (`serve_lancius`) is a single-model, single-process HTTP/1.1
     server: Content-Length bodies only, no TLS, no authentication, no
     keep-alive, no request queue depth beyond thread-per-connection, and one

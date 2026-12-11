@@ -59,6 +59,40 @@ ASAP scheduler hoists recompute nodes to where their inputs are available
 the checkpointing audit asserts both the win (0.52x planned peak) and the
 control (1.01x under ASAP).
 
+## Dynamic shapes
+
+`lancius_node_set_input_shape` assigns a new shape to an INPUT and
+`lancius_graph_propagate_shapes` re-derives every downstream node from its
+inputs, following the same rules the builders use. Derived-shape ops
+(matmul, broadcast elementwise, attention, norms, reductions, concat,
+transpose, embedding, ...) simply follow; literal-attribute ops keep their
+attribute and are accepted only if it still fits. Rebuild the schedule (and
+the static memory plan) afterwards, and rebuild autodiff if the graph is a
+training graph -- backward artifacts are not propagated. The audit uses the
+builders as the oracle and additionally requires bit-identical execution
+after respecialization.
+
+## Distributed (data-parallel) training
+
+`lancius_distributed.h` is a hand-written TCP ring: rank r listens on its own
+endpoint and connects to rank (r+1) % world, so `lancius_allreduce` is a ring
+reduction to rank 0 followed by a ring broadcast (SUM/MAX/MIN),
+`lancius_dist_broadcast` and `lancius_barrier` walk the same ring. There is no
+MPI and no shared memory.
+
+`lancius_trainer_set_distributed(tr, dist)` makes the trainer flatten every
+trainable gradient, all-reduce it once, and average by world size after the
+accumulation window and before clipping and the optimizer step. Because each
+rank starts from the same weights and applies the same averaged update, all
+ranks stay identical (the audit measures an exact match against a
+single-process step on the union batch).
+
+Launch with `tools/run_distributed.sh <ranks> <base_port> <command...>`, which
+sets `LANCIUS_RANK`, `LANCIUS_WORLD`, `LANCIUS_HOSTS` and `LANCIUS_PORT_BASE`;
+`lancius_dist_from_env()` builds the communicator from them. For multiple
+machines, set `LANCIUS_HOSTS` to the per-rank host list and start the matching
+ranks on each host.
+
 ## Optimizers and schedulers
 `lancius_optimizer_t` owns per-group state (momentum and/or second
 moments) and a step counter. Kinds: SGD, SGDM, Adam, AdamW.
