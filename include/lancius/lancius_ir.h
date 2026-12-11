@@ -289,6 +289,10 @@ lancius_node* lancius_rope_bwd(lancius_graph* g, const lancius_node* grad, const
 lancius_node* lancius_attention_bwd_q(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v);
 lancius_node* lancius_attention_bwd_k(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v);
 lancius_node* lancius_attention_bwd_v(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v);
+/* Masked variants: the mask is the 5th operand, [seq,seq] additive. */
+lancius_node* lancius_attention_bwd_q_masked(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, const lancius_node* mask);
+lancius_node* lancius_attention_bwd_k_masked(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, const lancius_node* mask);
+lancius_node* lancius_attention_bwd_v_masked(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, const lancius_node* mask);
 lancius_node* lancius_gqa_bwd_q(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, uint32_t n_heads_q, uint32_t n_heads_kv);
 lancius_node* lancius_gqa_bwd_k(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, uint32_t n_heads_q, uint32_t n_heads_kv);
 lancius_node* lancius_gqa_bwd_v(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, uint32_t n_heads_q, uint32_t n_heads_kv);
@@ -346,6 +350,9 @@ void lancius_dequantize_graph(lancius_graph* g);
 
 
 lancius_node* lancius_attention(lancius_graph* g, const lancius_node* q, const lancius_node* k, const lancius_node* v);
+/* Fused causal attention with an additive [seq,seq] mask (padding/grammar). */
+lancius_node* lancius_attention_masked(lancius_graph* g, const lancius_node* q, const lancius_node* k,
+                                       const lancius_node* v, const lancius_node* mask);
 lancius_node* lancius_layernorm(lancius_graph* g, const lancius_node* in, const lancius_node* gamma, const lancius_node* beta);
 lancius_node* lancius_gelu(lancius_graph* g, const lancius_node* in);
 
