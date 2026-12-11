@@ -21,6 +21,13 @@
 
 void kernel_matmul(double* out, const double* a, const double* b, size_t M, size_t K, size_t N);
 void kernel_matmul_f32(float* out, const float* a, const float* b, size_t M, size_t K, size_t N);
+
+/* INT8 matmul: out = scale_a * scale_b * (a @ b) with int64 accumulation.
+ * Dot product of two contiguous int8 vectors (also used for the strided
+ * column tails internally). */
+int64_t kernel_dot_i8(const int8_t* a, const int8_t* b, size_t k);
+void kernel_matmul_int8(double* out, const int8_t* a, const int8_t* b,
+                        size_t M, size_t K, size_t N, double scale_a, double scale_b);
 void kernel_conv2d_fwd(double* out, const double* in, const double* w,
                        size_t N, size_t C_in, size_t H_in, size_t W_in,
                        size_t C_out, size_t K_h, size_t K_w, size_t stride, size_t pad);
@@ -37,8 +44,7 @@ void kernel_conv2d_relu_fwd(double* out, const double* in, const double* w,
                             size_t N, size_t C_in, size_t H_in, size_t W_in,
                             size_t C_out, size_t K_h, size_t K_w, size_t stride, size_t pad);
 
-void kernel_conv2d_int8_fwd(double* out, const int8_t* in, const int8_t* w, double scale_in, double scale_w,
-                            size_t N, size_t C_in, size_t H_in, size_t W_in,
+void kernel_conv2d_int8_fwd(double* out, const int8_t* in, const int8_t* w, double scale_in, double scale_w,                            size_t N, size_t C_in, size_t H_in, size_t W_in,
                             size_t C_out, size_t K_h, size_t K_w, size_t stride, size_t pad);
 
 
@@ -49,6 +55,10 @@ void kernel_rope(double* q, double* k, size_t batch_size, size_t seq_len, size_t
 
 
 void kernel_attention(double* out, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim);
+/* Fused causal attention with an additive [seq,seq] mask (broadcast over
+ * heads); -INFINITY fully masks a position and a fully masked row is zero. */
+void kernel_attention_masked(double* out, const double* q, const double* k, const double* v,
+                             const double* mask, size_t seq_len, size_t n_heads, size_t head_dim);
 
 
 void kernel_attention_kv_cache(double* out, const double* q, const double* k_cache, const double* v_cache, size_t seq_len, size_t n_heads, size_t head_dim);
@@ -60,6 +70,19 @@ void kernel_attention_kv_cache_batched(double* out, const double* q,
                                        const double* k_cache, const double* v_cache,
                                        const size_t* seq_lens, size_t max_seq_len,
                                        size_t batch, size_t n_heads, size_t head_dim);
+
+/* Paged variants: the cache is a block pool [blocks, block_size, heads,
+ * head_dim] plus a block table per sequence. block_table entries for the
+ * first seq_len tokens must be assigned (UINT32_MAX is rejected). */
+void kernel_attention_kv_cache_paged(double* out, const double* q,
+                                     const double* k_pool, const double* v_pool,
+                                     const uint32_t* block_table, size_t block_size,
+                                     size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_attention_kv_cache_paged_batched(double* out, const double* q,
+                                             const double* k_pool, const double* v_pool,
+                                             const uint32_t* block_table, size_t blocks_per_seq,
+                                             const size_t* seq_lens, size_t block_size,
+                                             size_t batch, size_t n_heads, size_t head_dim);
 
 
 void kernel_rmsnorm(double* out, const double* in, const double* gamma, size_t num_instances, size_t hidden_size, double eps);
@@ -74,6 +97,19 @@ void kernel_gqa_kv_cache_batched(double* out, const double* q,
                                  const size_t* seq_lens, size_t max_seq_len,
                                  size_t batch, size_t n_heads_q, size_t n_heads_kv,
                                  size_t head_dim);
+
+/* Paged GQA decode (same layout as the paged attention variants). */
+void kernel_gqa_kv_cache_paged(double* out, const double* q,
+                               const double* k_pool, const double* v_pool,
+                               const uint32_t* block_table, size_t block_size,
+                               size_t seq_len, size_t n_heads_q, size_t n_heads_kv,
+                               size_t head_dim);
+void kernel_gqa_kv_cache_paged_batched(double* out, const double* q,
+                                       const double* k_pool, const double* v_pool,
+                                       const uint32_t* block_table, size_t blocks_per_seq,
+                                       const size_t* seq_lens, size_t block_size,
+                                       size_t batch, size_t n_heads_q, size_t n_heads_kv,
+                                       size_t head_dim);
 
 /* R3-2 training backwards. Closed-form VJPs recomputed from (grad, fwd
  * inputs) with the same eps/degenerate contracts as forward. NaN
@@ -93,6 +129,12 @@ void kernel_swiglu_bwd_gate(double* out, const double* grad, const double* gate,
 void kernel_swiglu_bwd_up(double* out, const double* grad, const double* gate, const double* up, size_t elements);
 void kernel_rope_bwd(double* out, const double* grad, const double* x, size_t batch_size, size_t seq_len, size_t n_heads, size_t head_dim, int pos_offset);
 void kernel_attention_bwd_q(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_attention_bwd_k(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_attention_bwd_v(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim);
+/* Masked backward (the mask is additive [seq,seq], no gradient). */
+void kernel_attention_bwd_q_masked(double* out, const double* grad, const double* q, const double* k, const double* v, const double* mask, size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_attention_bwd_k_masked(double* out, const double* grad, const double* q, const double* k, const double* v, const double* mask, size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_attention_bwd_v_masked(double* out, const double* grad, const double* q, const double* k, const double* v, const double* mask, size_t seq_len, size_t n_heads, size_t head_dim);
 void kernel_attention_bwd_k(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim);
 void kernel_attention_bwd_v(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim);
 void kernel_gqa_bwd_q(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim);

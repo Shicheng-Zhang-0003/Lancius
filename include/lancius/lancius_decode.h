@@ -51,12 +51,22 @@ void lancius_decode_session_destroy(lancius_decode_session* s);
 lancius_decode_session* lancius_decode_session_create_batched(lancius_graph* g, size_t max_seq, size_t batch);
 size_t lancius_decode_session_batch(const lancius_decode_session* s);
 
+/* Paged variant: each layer's cache allocates block_size-token blocks on
+ * demand, so memory tracks live tokens instead of batch * max_seq.
+ * block_size 0 is the contiguous cache (same as create_batched). */
+lancius_decode_session* lancius_decode_session_create_batched_paged(lancius_graph* g, size_t max_seq,
+                                                                    size_t batch, size_t block_size);
+
 size_t lancius_decode_session_vocab(const lancius_decode_session* s);
 size_t lancius_decode_session_max_seq(const lancius_decode_session* s);
 size_t lancius_decode_session_layer_count(const lancius_decode_session* s);
 
 /* Forget all cached K/V. The next step starts at position 0. */
 int lancius_decode_session_reset(lancius_decode_session* s);
+
+/* Forget one sequence's cached K/V (a batched session); other slots are
+ * untouched. Returns -1 for an out-of-range slot. */
+int lancius_decode_session_reset_at(lancius_decode_session* s, size_t index);
 
 /*
  * Feed one token at absolute position `pos` and write `vocab` logits.
