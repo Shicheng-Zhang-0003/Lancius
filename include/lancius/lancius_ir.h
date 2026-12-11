@@ -232,6 +232,20 @@ void lancius_graph_destroy(lancius_graph* g);
  */
 size_t lancius_graph_set_activation_dtype(lancius_graph* g, lancius_dtype dtype);
 
+/*
+ * Dynamic shapes: assign a new shape to an INPUT node, then re-derive every
+ * downstream shape with lancius_graph_propagate_shapes(). Ops whose output
+ * shape is a function of their inputs (matmul, broadcast, attention, norms,
+ * reductions, concat, slice, reshape with a literal spec, ...) follow the new
+ * shapes; ops with a literal shape attribute keep it and are accepted only if
+ * it stays compatible. Unsupported ops (including all *_BWD artifacts --
+ * rebuild autodiff after respecializing) fail loud with UNSUPPORTED_OP.
+ * Buffers are not reallocated here: re-schedule (or reset owned buffers)
+ * before executing.
+ */
+int lancius_node_set_input_shape(lancius_node* n, uint8_t ndim, const size_t* shape);
+int lancius_graph_propagate_shapes(lancius_graph* g);
+
 lancius_node* lancius_input(lancius_graph* g, size_t r, size_t c);
 lancius_node* lancius_input_4d(lancius_graph* g, size_t n, size_t c, size_t h, size_t w);
 lancius_node* lancius_input_3d(lancius_graph* g, size_t d0, size_t d1, size_t d2);
@@ -335,6 +349,9 @@ lancius_node* lancius_matmul_batched(lancius_graph* g, const lancius_node* a, co
 lancius_node* lancius_cross_entropy_bwd(lancius_graph* g, const lancius_node* logits, const lancius_node* targets, const lancius_node* grad_out);
 lancius_node* lancius_conv2d_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_in, const lancius_node* fwd_w, uint32_t stride, uint32_t pad);
 lancius_node* lancius_reshape(lancius_graph* g, const lancius_node* in, uint8_t ndim, size_t s0, size_t s1, size_t s2, size_t s3);
+/* Reshape with one inferred dimension: pass 0 for exactly one of the dims
+ * (NumPy -1). The spec is kept so dynamic-shape propagation can re-infer it. */
+lancius_node* lancius_reshape_infer(lancius_graph* g, const lancius_node* in, uint8_t ndim, size_t s0, size_t s1, size_t s2, size_t s3);
 lancius_node* lancius_conv2d_bwd_w(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_in, uint32_t k_h, uint32_t k_w, uint32_t stride, uint32_t pad);
 lancius_node* lancius_maxpool2d_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_in, uint32_t kernel, uint32_t stride);
 
