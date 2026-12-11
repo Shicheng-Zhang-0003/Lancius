@@ -88,9 +88,9 @@ class Server:
         return self.proc.returncode
 
 
-def make_model(name, flag):
+def make_model(name, flag, *extra):
     path = os.path.join(OUT, name)
-    subprocess.run([os.path.join(BIN, "audit_creation_ops"), flag, path],
+    subprocess.run([os.path.join(BIN, "audit_creation_ops"), flag, path, *extra],
                    cwd=ROOT, check=True)
     return path
 
@@ -205,6 +205,58 @@ def main():
     finally:
         rc = srv.stop(signal.SIGINT)
     check(rc == 0, "server exits cleanly on SIGINT", str(rc))
+
+    # ---------------- continuous-batching engine ----------------
+    batch_model = make_model("batch_fixture.lancius", "--write-batch-fixture", "3")
+
+    def run_engine(extra):
+      srv = Server([batch_model, "--port", "0", "--batch", "3"] + extra)
+      try:
+        st, body = srv.request("GET", "/health")
+        check(st == 200 and body and body.get("batch") == 3, "health reports the batch", f"{body}")
+
+        prompts = [[1], [2, 3], [0, 1, 2], [3, 3, 2, 1]]
+        results = {}
+        lock = threading.Lock()
+
+        def worker(i):
+            st, body = srv.request("POST", "/generate",
+                                   {"prompt": prompts[i], "max_new": 2, "seed": 100 + i})
+            with lock:
+                results[i] = (st, body)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(len(prompts))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for i, (st, body) in results.items():
+            check(st == 200 and body is not None, f"engine request {i} succeeds", str(st))
+            check(body is not None and body.get("tokens", [])[:len(prompts[i])] == prompts[i],
+                  f"engine response {i} keeps its own prompt")
+            st2, solo = srv.request("POST", "/generate",
+                                    {"prompt": prompts[i], "max_new": 2, "seed": 100 + i})
+            check(st2 == 200 and solo == body, f"engine output {i} matches a solo run")
+
+        # More requests than slots: queued work reuses finished slots.
+        reuse_ok = True
+        for i in range(10):
+            st, body = srv.request("POST", "/generate",
+                                   {"prompt": [i % 4], "max_new": 6, "seed": i})
+            if st != 200 or body is None or len(body.get("tokens", [])) != 7:
+                reuse_ok = False
+        check(reuse_ok, "slot reuse across many queued requests")
+
+        st, _ = srv.request("POST", "/score", {"tokens": [1]})
+        check(st == 501, "/score is 501 in engine mode", str(st))
+        st, _ = srv.request("POST", "/generate", {"prompt": [1], "best_of": 2})
+        check(st == 400, "best_of is rejected in engine mode", str(st))
+      finally:
+        rc = srv.stop(signal.SIGTERM)
+      check(rc == 0, "batched server exits cleanly", str(rc))
+
+    run_engine([])
+    run_engine(["--paged", "4"])
 
     print(f"SERVE AUDIT: {checks} checks, {fails} failures")
     return 1 if fails else 0
