@@ -71,6 +71,43 @@ without one-hot targets:
   and JSON layers, no server or JSON library; the decode session is
   mutex-guarded and reset per request. `tools/audit/audit_serve.py` gates the
   contract, including concurrent requests and clean SIGTERM/SIGINT shutdown.
+- INT8 matmul: the scheduler's mixed-precision matmul (dynamically
+  quantized activations against a quantized weight) now runs through a
+  homemade AVX2 kernel (`kernel_matmul_int8`) with int64 accumulation -
+  int32 lane sums are widened every 64 terms, so any K is exact.
+  `lancius_quantize_graph` also quantizes 2D weights, but only when every
+  consumer uses them as the right operand of a MATMUL, so activation inputs
+  stay FP64. The external oracle checks the kernel against an int64 NumPy
+  reference and measures its distance from the FP64 product.
+- Gradient checkpointing: `lancius_ir_autodiff_checkpointed(g, loss, segment)`
+  recomputes each forward segment just before its VJPs, so only segment
+  boundaries stay live. `lancius_ir_schedule_ordered` preserves the
+  construction order that keeps a recompute next to its VJPs (the default
+  ASAP schedule hoists it and saves nothing - the audit keeps that as a
+  negative control). Loss and every gradient are bit-identical to plain
+  autodiff; the planned peak on the 64-layer audit model drops to 0.52x
+  (ASAP control: 1.01x).
+- Masked fused attention: `lancius_attention_masked` adds an optional
+  additive [seq,seq] mask operand to the fused causal ATTENTION op, forward
+  and backward. -INFINITY fully masks a position, and a fully masked row now
+  emits zeros instead of NaN (the online softmax skips the all-masked
+  update). Masked backward kernels are wired through autodiff, v2
+  serialization keeps the 4th operand, and a mask bound to a KV cache is
+  rejected (padding would enter the cached history). Audited against the
+  naive O(S^2) reference, gradient-checked, and round-tripped.
+- FP32 KV cache: `lancius_kv_cache_create(..., LANCIUS_DTYPE_FP32)` stores K/V
+  as float (half the bytes) for the contiguous single and batched caches; the
+  scheduler widens per step. The paged cache stays FP64-only.
+- Paged KV cache and continuous batching: `lancius_kv_cache_create_paged`
+  stores [block_size, heads, dim] blocks allocated on demand from a pool
+  shared by the batch, with per-sequence block tables
+  (`append_at`, `reset_at` returns a slot's blocks). `ATTENTION` and `GQA`
+  decode against the pool (`kernel_*_paged[_batched]`), bit-identical to the
+  contiguous cache. `lancius_decode_session_create_batched_paged` exposes it,
+  and `serve_lancius --batch B [--paged BLOCK]` runs a continuous-batching
+  engine: a worker admits queued requests into freed slots, advances up to B
+  sequences per step with per-request samplers (so output is independent of
+  co-batching), and resets finished slots.
 - KV-cache execution: `ATTENTION` with a bound cache now appends prefill K/V
   when `q_seq == kv_seq` and appends the current token before attending when
   `q_seq == 1`; RoPE positions come from the cache's active length during

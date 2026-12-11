@@ -154,7 +154,8 @@ and do NOT abort.
      ndim follows data rank; `allowzero=1` explicit-0 and `0+-1` mixes
      raise. Micromodels accept any feat 1..64 (distill 16-dim loads).
      Bare `make` builds all (`.DEFAULT_GOAL := all`; depfiles trailed).
-     Quantizer: 4D FP64 conv weights only; all-zero weights stay FP64.
+     Quantizer: 4D conv weights and 2D weights that are only ever the right
+    operand of a MATMUL; all-zero weights stay FP64.
     Per-tensor and per-channel quantization supported; dequantization
     supported. INT8 Add is row-bias (`[1,N]+[R,N]`) only; other INT8
     broadcasts fall through to exact FP64 broadcast, never miscompute.
@@ -357,18 +358,26 @@ from it through audited KV-cache decode. The exact boundary:
 -   `lancius_generate` is a single-sequence callback loop. It re-feeds the
     whole sequence if the caller rewinds; it does not batch, stream, or
     maintain the KV cache itself.
--   KV-cache decode is FP64-only and needs one cache per attention layer.
+-   KV-cache decode is FP64 or FP32 (contiguous single/batched caches; the
+    paged cache is FP64-only) and needs one cache per attention layer.
     The scheduler appends on prefill when `q_seq == kv_seq` and on decode
     when `q_seq == 1`; RoPE positions are taken from the cache during decode.
     `ATTENTION` and `GQA` share this contract (a GQA cache stores KV heads).
+-   Fused masked attention (`lancius_attention_masked`) takes an additive
+    [seq,seq] mask broadcast over heads, always combined with the causal mask
+    (it is not a bidirectional mode), and `GQA` has no mask operand. A mask
+    bound to a KV cache is rejected: cached padding would corrupt the
+    history.
     Enabling the cache changes append state, so an execution must not be
     retried after a failed append without resetting the cache.
 -   Batched decode exists at the API level (`lancius_kv_cache_create_batched`,
     `lancius_decode_session_create_batched`, `lancius_generate_batched`): the
     cache keeps independent per-sequence lengths and every sequence advances
-    one token per step. There is no paged/block table, no continuous batching
-    with per-request eviction, no FP32 cache, and rows that finish early keep
-    consuming cache slots until the batch ends.
+    one token per step. The paged cache (`lancius_kv_cache_create_paged`)
+    allocates blocks on demand and returns them on slot reset, and
+    `serve_lancius --batch B [--paged BLOCK]` runs continuous batching over
+    it. There is no eviction of a *running* sequence, no beam search, no FP32
+    cache, and a finished row keeps its slot until the engine reuses it.
 -   `lancius_decode_session_create` inspects the graph rather than reading
     names: it needs one unconsumed rank-2 `[1,V]` output, a token-id operand
     of an EMBEDDING whose weight has `V` rows, and either a second
@@ -388,6 +397,11 @@ from it through audited KV-cache decode. The exact boundary:
     does not improve. There is no BF16/FP16 compute path, no tensor-core
     path, and no loss scaling (none is needed while compute is FP64). The
     FP32 KV cache is still unsupported.
+-   Gradient checkpointing (`lancius_ir_autodiff_checkpointed`) recomputes
+    segments and must be paired with `lancius_ir_schedule_ordered` to reduce
+    memory; with the default scheduler the recompute is hoisted and saves
+    nothing. It trades forward compute for memory, and the segment size is
+    caller-chosen (no automatic policy).
 -   Serving (`serve_lancius`) is a single-model, single-process HTTP/1.1
     server: Content-Length bodies only, no TLS, no authentication, no
     keep-alive, no request queue depth beyond thread-per-connection, and one
