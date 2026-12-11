@@ -95,9 +95,124 @@ lancius_schedule* lancius_ir_schedule(const lancius_graph* g) {
     return sched;
 }
 
+lancius_schedule* lancius_ir_schedule_ordered(const lancius_graph* g) {
+    if (!g || g->node_count == 0 || g->next_id == 0 || !g->nodes) {
+        lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID);
+        return NULL;
+    }
+    if (g->next_id > LANCIUS_MAX_TENSOR_ELEMS) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+
+    uint32_t* wave_of = (uint32_t*)malloc((size_t)g->next_id * sizeof(uint32_t));
+    if (!wave_of) { lancius_set_error(LANCIUS_ERROR_OOM); return NULL; }
+    for (uint32_t i = 0; i < g->next_id; i++) wave_of[i] = UINT32_MAX;
+
+    uint32_t prev = 0;
+    int have_prev = 0;
+    for (uint32_t i = 0; i < g->node_count; i++) {
+        lancius_node* n = g->nodes[i];
+        if (!n || n->id >= g->next_id) { free(wave_of); lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return NULL; }
+        uint32_t w = 0;
+        for (uint32_t j = 0; j < n->input_count; j++) {
+            const lancius_node* in = n->inputs ? n->inputs[j] : NULL;
+            if (!in || in->id >= g->next_id || wave_of[in->id] == UINT32_MAX) {
+                /* Not topologically ordered: this scheduler needs producers
+                 * to appear before consumers. */
+                free(wave_of);
+                lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID);
+                return NULL;
+            }
+            if (wave_of[in->id] + 1 > w) w = wave_of[in->id] + 1;
+        }
+        /* Preserve insertion order: a node never precedes the node before it. */
+        if (have_prev && prev > w) w = prev;
+        if (w == UINT32_MAX) { free(wave_of); lancius_set_error(LANCIUS_ERROR_OVERFLOW); return NULL; }
+        wave_of[n->id] = w;
+        prev = w;
+        have_prev = 1;
+    }
+
+    uint32_t waves = prev + 1;
+    uint32_t* count = (uint32_t*)calloc(waves, sizeof(uint32_t));
+    uint32_t* fill = (uint32_t*)calloc(waves, sizeof(uint32_t));
+    lancius_schedule* sched = (lancius_schedule*)calloc(1, sizeof(lancius_schedule));
+    if (!count || !fill || !sched) {
+        free(wave_of); free(count); free(fill); free(sched);
+        lancius_set_error(LANCIUS_ERROR_OOM);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < g->node_count; i++) count[wave_of[g->nodes[i]->id]]++;
+    sched->waves = (lancius_wave*)malloc(sizeof(lancius_wave) * waves);
+    if (!sched->waves) {
+        free(wave_of); free(count); free(fill); free(sched);
+        lancius_set_error(LANCIUS_ERROR_OOM);
+        return NULL;
+    }
+    sched->wave_count = waves;
+    for (uint32_t w = 0; w < waves; w++) {
+        sched->waves[w].node_count = count[w];
+        sched->waves[w].nodes = count[w] ? (lancius_node**)malloc(sizeof(lancius_node*) * count[w]) : NULL;
+        if (count[w] && !sched->waves[w].nodes) {
+            free(wave_of); free(count); free(fill);
+            lancius_schedule_destroy(sched);
+            lancius_set_error(LANCIUS_ERROR_OOM);
+            return NULL;
+        }
+    }
+    for (uint32_t i = 0; i < g->node_count; i++) {
+        lancius_node* n = g->nodes[i];
+        uint32_t w = wave_of[n->id];
+        sched->waves[w].nodes[fill[w]++] = n;
+    }
+    free(wave_of); free(count); free(fill);
+    return sched;
+}
+
 static void execute_permute(lancius_node* n);
 static void execute_matmul_batched(lancius_node* n);
 static void execute_node_math(lancius_node* n);
+
+/* FP64 view of a cache's K/V storage. FP32 caches are widened into owned
+ * mirrors (the whole allocation) that the caller frees. */
+static int cache_double_views(const lancius_kv_cache* cache,
+                              const double** k, const double** v,
+                              double** owned_k, double** owned_v) {
+    *owned_k = NULL;
+    *owned_v = NULL;
+    *k = NULL;
+    *v = NULL;
+    if (lancius_kv_cache_dtype(cache) != LANCIUS_DTYPE_FP32) {
+        *k = (const double*)lancius_kv_cache_k_buffer(cache, NULL);
+        *v = (const double*)lancius_kv_cache_v_buffer(cache, NULL);
+        return 0;
+    }
+    size_t batch = lancius_kv_cache_batch(cache);
+    size_t maxs = lancius_kv_cache_max_seq_len(cache);
+    size_t hidden = lancius_kv_cache_hidden_size(cache);
+    if (batch == 0 || maxs == 0 || hidden == 0 || batch > SIZE_MAX / maxs ||
+        batch * maxs > SIZE_MAX / hidden ||
+        batch * maxs * hidden > SIZE_MAX / sizeof(double)) {
+        lancius_set_error(LANCIUS_ERROR_OVERFLOW);
+        return -1;
+    }
+    size_t total = batch * maxs * hidden;
+    const float* kf = (const float*)lancius_kv_cache_k_buffer_f32(cache, NULL);
+    const float* vf = (const float*)lancius_kv_cache_v_buffer_f32(cache, NULL);
+    if (!kf || !vf) return -1;
+    double* wk = (double*)malloc(total * sizeof(double));
+    double* wv = (double*)malloc(total * sizeof(double));
+    if (!wk || !wv) {
+        free(wk);
+        free(wv);
+        lancius_set_error(LANCIUS_ERROR_OOM);
+        return -1;
+    }
+    for (size_t i = 0; i < total; i++) { wk[i] = (double)kf[i]; wv[i] = (double)vf[i]; }
+    *k = wk;
+    *v = wv;
+    *owned_k = wk;
+    *owned_v = wv;
+    return 0;
+}
 static void execute_mixed_node(lancius_node* n);
 
 /*
@@ -481,6 +596,12 @@ static void execute_node_math(lancius_node* n) {
         if (n->rt && n->rt->transformer_state) {
             cache = (lancius_kv_cache*)n->rt->transformer_state;
         }
+        const lancius_node* mask_node = (n->input_count >= 4 && n->inputs) ? n->inputs[3] : NULL;
+
+        /* A cache stores every fed token, so a padding mask would either be
+         * ignored (pads cached) or desync the history. Reject the combination
+         * instead of silently caching masked positions. */
+        if (cache && mask_node) { lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP); return; }
 
         if (cache && lancius_kv_cache_batch(cache) > 1) {
             /* Batched decode: dim 0 is the batch, one new token per sequence.
@@ -501,12 +622,26 @@ static void execute_node_math(lancius_node* n) {
             }
             if (lancius_kv_cache_append_batched(cache, k_new, v_new, 1) != 0) return;
             const size_t* lens = lancius_kv_cache_seq_lens(cache);
-            const double* k_cache = (const double*)lancius_kv_cache_k_buffer(cache, NULL);
-            const double* v_cache = (const double*)lancius_kv_cache_v_buffer(cache, NULL);
-            if (!lens || !k_cache || !v_cache) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
-            kernel_attention_kv_cache_batched(n->runtime_data, q, k_cache, v_cache, lens,
-                                              lancius_kv_cache_max_seq_len(cache),
-                                              batch, n_heads, head_dim);
+            double* own_k = NULL;
+            double* own_v = NULL;
+            const double* k_cache = NULL;
+            const double* v_cache = NULL;
+            if (cache_double_views(cache, &k_cache, &v_cache, &own_k, &own_v) != 0) return;
+            if (!lens || !k_cache || !v_cache) { free(own_k); free(own_v); lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+            if (lancius_kv_cache_is_paged(cache)) {
+                const uint32_t* table = lancius_kv_cache_block_table(cache, 0);
+                if (!table) { free(own_k); free(own_v); lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+                kernel_attention_kv_cache_paged_batched(n->runtime_data, q, k_cache, v_cache, table,
+                                                        lancius_kv_cache_blocks_per_seq(cache),
+                                                        lens, lancius_kv_cache_block_size(cache),
+                                                        batch, n_heads, head_dim);
+            } else {
+                kernel_attention_kv_cache_batched(n->runtime_data, q, k_cache, v_cache, lens,
+                                                  lancius_kv_cache_max_seq_len(cache),
+                                                  batch, n_heads, head_dim);
+            }
+            free(own_k);
+            free(own_v);
             return;
         }
 
@@ -526,29 +661,44 @@ static void execute_node_math(lancius_node* n) {
             }
             if (lancius_kv_cache_append(cache, k_new, v_new, 1) != 0) return;
             size_t active_seq = lancius_kv_cache_seq_len(cache);
-            const double* k_cache = (const double*)lancius_kv_cache_k_buffer(cache, NULL);
-            const double* v_cache = (const double*)lancius_kv_cache_v_buffer(cache, NULL);
+            double* own_k = NULL;
+            double* own_v = NULL;
+            const double* k_cache = NULL;
+            const double* v_cache = NULL;
+            if (cache_double_views(cache, &k_cache, &v_cache, &own_k, &own_v) != 0) return;
 
             if (!k_cache || !v_cache || active_seq == 0) {
+                free(own_k); free(own_v);
                 lancius_set_error(LANCIUS_ERROR_NULL_PTR);
                 return;
             }
             // Hostile fix: cache heads/dim must match query, else OOB read in kernel
             if (lancius_kv_cache_n_heads(cache) != n_heads ||
                 lancius_kv_cache_head_dim(cache) != head_dim) {
+                free(own_k); free(own_v);
                 lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH);
                 return;
             }
 
-            kernel_attention_kv_cache(
-                n->runtime_data,
-                q,
-                k_cache,
-                v_cache,
-                active_seq,
-                n_heads,
-                head_dim
-            );
+            if (lancius_kv_cache_is_paged(cache)) {
+                const uint32_t* table = lancius_kv_cache_block_table(cache, 0);
+                if (!table) { free(own_k); free(own_v); lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+                kernel_attention_kv_cache_paged(n->runtime_data, q, k_cache, v_cache, table,
+                                                lancius_kv_cache_block_size(cache),
+                                                active_seq, n_heads, head_dim);
+            } else {
+                kernel_attention_kv_cache(
+                    n->runtime_data,
+                    q,
+                    k_cache,
+                    v_cache,
+                    active_seq,
+                    n_heads,
+                    head_dim
+                );
+            }
+            free(own_k);
+            free(own_v);
             return;
         }
 
@@ -565,7 +715,17 @@ static void execute_node_math(lancius_node* n) {
         size_t kv_seq = k_node->shape[0];
 
         if (q_seq == kv_seq) {
-            kernel_attention(n->runtime_data, q, k, v, q_seq, n_heads, head_dim);
+            if (mask_node) {
+                double* md = mask_node->runtime_data;
+                if (!md) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+                size_t me = 0;
+                if (!lancius_node_elements_checked(mask_node, &me) || me != q_seq * q_seq) {
+                    lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return;
+                }
+                kernel_attention_masked(n->runtime_data, q, k, v, md, q_seq, n_heads, head_dim);
+            } else {
+                kernel_attention(n->runtime_data, q, k, v, q_seq, n_heads, head_dim);
+            }
             /* Prefill contract: when a cache is bound, the attention op owns
              * cache writes. The cached history is what the decode graph
              * reads on later steps. */
@@ -645,12 +805,26 @@ static void execute_node_math(lancius_node* n) {
                 }
                 if (lancius_kv_cache_append_batched(cache, k, v, 1) != 0) return;
                 const size_t* lens = lancius_kv_cache_seq_lens(cache);
-                const double* kc = (const double*)lancius_kv_cache_k_buffer(cache, NULL);
-                const double* vc = (const double*)lancius_kv_cache_v_buffer(cache, NULL);
-                if (!lens || !kc || !vc) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
-                kernel_gqa_kv_cache_batched(n->runtime_data, q, kc, vc, lens,
-                                            lancius_kv_cache_max_seq_len(cache),
-                                            batch, hq, hk, dim);
+                double* own_k = NULL;
+                double* own_v = NULL;
+                const double* kc = NULL;
+                const double* vc = NULL;
+                if (cache_double_views(cache, &kc, &vc, &own_k, &own_v) != 0) return;
+                if (!lens || !kc || !vc) { free(own_k); free(own_v); lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+                if (lancius_kv_cache_is_paged(cache)) {
+                    const uint32_t* table = lancius_kv_cache_block_table(cache, 0);
+                    if (!table) { free(own_k); free(own_v); lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+                    kernel_gqa_kv_cache_paged_batched(n->runtime_data, q, kc, vc, table,
+                                                      lancius_kv_cache_blocks_per_seq(cache),
+                                                      lens, lancius_kv_cache_block_size(cache),
+                                                      batch, hq, hk, dim);
+                } else {
+                    kernel_gqa_kv_cache_batched(n->runtime_data, q, kc, vc, lens,
+                                                lancius_kv_cache_max_seq_len(cache),
+                                                batch, hq, hk, dim);
+                }
+                free(own_k);
+                free(own_v);
                 return;
             }
             if (cache && seq == 1) {
@@ -659,10 +833,23 @@ static void execute_node_math(lancius_node* n) {
                 }
                 if (lancius_kv_cache_append(cache, k, v, 1) != 0) return;
                 size_t active = lancius_kv_cache_seq_len(cache);
-                const double* kc = (const double*)lancius_kv_cache_k_buffer(cache, NULL);
-                const double* vc = (const double*)lancius_kv_cache_v_buffer(cache, NULL);
-                if (!kc || !vc || active == 0) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
-                kernel_gqa_kv_cache(n->runtime_data, q, kc, vc, active, hq, hk, dim);
+                double* own_k = NULL;
+                double* own_v = NULL;
+                const double* kc = NULL;
+                const double* vc = NULL;
+                if (cache_double_views(cache, &kc, &vc, &own_k, &own_v) != 0) return;
+                if (!kc || !vc || active == 0) { free(own_k); free(own_v); lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+                if (lancius_kv_cache_is_paged(cache)) {
+                    const uint32_t* table = lancius_kv_cache_block_table(cache, 0);
+                    if (!table) { free(own_k); free(own_v); lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+                    kernel_gqa_kv_cache_paged(n->runtime_data, q, kc, vc, table,
+                                              lancius_kv_cache_block_size(cache),
+                                              active, hq, hk, dim);
+                } else {
+                    kernel_gqa_kv_cache(n->runtime_data, q, kc, vc, active, hq, hk, dim);
+                }
+                free(own_k);
+                free(own_v);
                 return;
             }
             kernel_gqa(n->runtime_data, q, k, v, n->shape[0], n->kernel_h, n->kernel_w, n->shape[2]);
@@ -1029,9 +1216,26 @@ static void execute_node_math(lancius_node* n) {
         if (n->op < LANCIUS_OP_GQA_BWD_Q) hkv = K->shape[1];
         if (K->shape[0] != seq || V->shape[0] != seq || K->shape[1] != hkv || V->shape[1] != hkv ||
             K->shape[2] != dim || V->shape[2] != dim || hq % hkv != 0) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
-        if (n->op == LANCIUS_OP_ATTENTION_BWD_Q) kernel_attention_bwd_q(n->runtime_data, gd, qq, kk, vv, seq, hq, dim);
-        else if (n->op == LANCIUS_OP_ATTENTION_BWD_K) kernel_attention_bwd_k(n->runtime_data, gd, qq, kk, vv, seq, hq, dim);
-        else if (n->op == LANCIUS_OP_ATTENTION_BWD_V) kernel_attention_bwd_v(n->runtime_data, gd, qq, kk, vv, seq, hq, dim);
+        const lancius_node* mask_n = (n->input_count >= 5 && n->inputs) ? n->inputs[4] : NULL;
+        double* mask_d = mask_n ? mask_n->runtime_data : NULL;
+        if (mask_n) {
+            size_t me = 0;
+            if (!mask_d || !lancius_node_elements_checked(mask_n, &me) || me != seq * seq) {
+                lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return;
+            }
+        }
+        if (n->op == LANCIUS_OP_ATTENTION_BWD_Q) {
+            if (mask_d) kernel_attention_bwd_q_masked(n->runtime_data, gd, qq, kk, vv, mask_d, seq, hq, dim);
+            else kernel_attention_bwd_q(n->runtime_data, gd, qq, kk, vv, seq, hq, dim);
+        }
+        else if (n->op == LANCIUS_OP_ATTENTION_BWD_K) {
+            if (mask_d) kernel_attention_bwd_k_masked(n->runtime_data, gd, qq, kk, vv, mask_d, seq, hq, dim);
+            else kernel_attention_bwd_k(n->runtime_data, gd, qq, kk, vv, seq, hq, dim);
+        }
+        else if (n->op == LANCIUS_OP_ATTENTION_BWD_V) {
+            if (mask_d) kernel_attention_bwd_v_masked(n->runtime_data, gd, qq, kk, vv, mask_d, seq, hq, dim);
+            else kernel_attention_bwd_v(n->runtime_data, gd, qq, kk, vv, seq, hq, dim);
+        }
         else if (n->op == LANCIUS_OP_GQA_BWD_Q) kernel_gqa_bwd_q(n->runtime_data, gd, qq, kk, vv, seq, hq, hkv, dim);
         else if (n->op == LANCIUS_OP_GQA_BWD_K) kernel_gqa_bwd_k(n->runtime_data, gd, qq, kk, vv, seq, hq, hkv, dim);
         else kernel_gqa_bwd_v(n->runtime_data, gd, qq, kk, vv, seq, hq, hkv, dim);
@@ -1370,19 +1574,7 @@ static void execute_node_math(lancius_node* n) {
                 a_int8[i] = (int8_t)q;
             }
 
-            memset(n->runtime_data, 0, M * N * sizeof(double));
-            double final_scale = scale_a * scale_b;
-            /* Multicore: (r,c) pairs independent (k reduces into a local). */
-            #pragma omp parallel for collapse(2) schedule(static)
-            for(size_t r=0; r<M; r++) {
-                for(size_t c=0; c<N; c++) {
-                    int64_t sum = 0;
-                    for(size_t k=0; k<K; k++) {
-                        sum += (int64_t)a_int8[r*K + k] * (int64_t)b_int8[k*N + c];
-                    }
-                    n->runtime_data[r*N + c] = (double)sum * final_scale;
-                }
-            }
+            kernel_matmul_int8(n->runtime_data, a_int8, b_int8, M, K, N, scale_a, scale_b);
             free(a_int8);
             return;
         }

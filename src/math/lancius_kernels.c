@@ -467,7 +467,11 @@ void kernel_rope(double* q, double* k, size_t batch_size, size_t seq_len, size_t
 // =====================================================================
 // V10S TRANSFORMER MANDATE: MULTI-HEAD ATTENTION (CAUSAL)
 // =====================================================================
-void kernel_attention(double* out, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim) {
+/* Fused causal attention with an optional additive [seq,seq] mask (broadcast
+ * over heads). Mask entries are added to the scaled scores; -INFINITY fully
+ * masks a position. A fully masked row emits zeros (causal safety). */
+static void attention_fwd_core(double* out, const double* q, const double* k, const double* v,
+                               const double* mask, size_t seq_len, size_t n_heads, size_t head_dim) {
     // V10S STABLE: FLASH ATTENTION (Online Softmax / SRAM Tiling)
     // Eliminates the O(N^2) attention matrix allocation. Memory bound strictly to O(head_dim) per thread.
     if (!out || !q || !k || !v) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
@@ -505,10 +509,19 @@ void kernel_attention(double* out, const double* q, const double* k, const doubl
 
                     // Causal Mask
                     if (j > i) s_ij = -INFINITY;
+                    if (mask) s_ij += mask[i * seq_len + j];
 
                     double m_new = (s_ij > m_i) ? s_ij : m_i;
-                    double correction = exp(m_i - m_new);
-                    double p_ij = exp(s_ij - m_new);
+                    double correction, p_ij;
+                    if (m_new == -INFINITY) {
+                        /* Every position so far is masked: keep the running
+                         * state at zero instead of forming exp(-inf - -inf). */
+                        correction = 1.0;
+                        p_ij = 0.0;
+                    } else {
+                        correction = exp(m_i - m_new);
+                        p_ij = exp(s_ij - m_new);
+                    }
 
                     l_i = l_i * correction + p_ij;
 
@@ -545,12 +558,24 @@ void kernel_attention(double* out, const double* q, const double* k, const doubl
     if (omp_err_attn != LANCIUS_ERROR_OK) lancius_set_error(omp_err_attn);
 }
 
+void kernel_attention(double* out, const double* q, const double* k, const double* v,
+                      size_t seq_len, size_t n_heads, size_t head_dim) {
+    attention_fwd_core(out, q, k, v, NULL, seq_len, n_heads, head_dim);
+}
+
+void kernel_attention_masked(double* out, const double* q, const double* k, const double* v,
+                             const double* mask, size_t seq_len, size_t n_heads, size_t head_dim) {
+    if (!mask) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    attention_fwd_core(out, q, k, v, mask, seq_len, n_heads, head_dim);
+}
+
 
 // =====================================================================
 // V10S TRANSFORMER MANDATE: AUTOREGRESSIVE KV-CACHE ATTENTION
 // =====================================================================
-void kernel_attention_kv_cache(double* out, const double* q, const double* k_cache, const double* v_cache,
-                               size_t seq_len, size_t n_heads, size_t head_dim) {
+static void attention_kv_core(double* out, const double* q, const double* k_cache, const double* v_cache,
+                              const uint32_t* block_table, size_t block_size,
+                              size_t seq_len, size_t n_heads, size_t head_dim) {
     if (!out || !q || !k_cache || !v_cache) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
     if (seq_len == 0 || n_heads == 0 || head_dim == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
     /* Despot truth: hidden_size and scores bytes are checked (was wrap + under-size). */
@@ -569,9 +594,10 @@ void kernel_attention_kv_cache(double* out, const double* q, const double* k_cac
         // 1. Q (1 x head_dim) * K_cache^T (head_dim x seq_len)
         for(size_t j=0; j<seq_len; j++) {
             double sum = 0.0;
+            size_t src = block_table ? (size_t)block_table[j / block_size] * block_size + (j % block_size) : j;
             for(size_t d=0; d<head_dim; d++) {
                 size_t q_idx = h * head_dim + d;
-                size_t k_idx = j * hidden_size + h * head_dim + d;
+                size_t k_idx = src * hidden_size + h * head_dim + d;
                 sum += q[q_idx] * k_cache[k_idx];
             }
             scores[j] = sum * scale;
@@ -609,13 +635,32 @@ void kernel_attention_kv_cache(double* out, const double* q, const double* k_cac
         for(size_t d=0; d<head_dim; d++) {
             double sum = 0.0;
             for(size_t j=0; j<seq_len; j++) {
-                size_t v_idx = j * hidden_size + h * head_dim + d;
+                size_t src = block_table ? (size_t)block_table[j / block_size] * block_size + (j % block_size) : j;
+                size_t v_idx = src * hidden_size + h * head_dim + d;
                 sum += scores[j] * v_cache[v_idx];
             }
             out[h * head_dim + d] = sum;
         }
     }
     free(scores);
+}
+
+void kernel_attention_kv_cache(double* out, const double* q, const double* k_cache, const double* v_cache,
+                               size_t seq_len, size_t n_heads, size_t head_dim) {
+    attention_kv_core(out, q, k_cache, v_cache, NULL, 0, seq_len, n_heads, head_dim);
+}
+
+void kernel_attention_kv_cache_paged(double* out, const double* q,
+                                     const double* k_pool, const double* v_pool,
+                                     const uint32_t* block_table, size_t block_size,
+                                     size_t seq_len, size_t n_heads, size_t head_dim) {
+    if (!block_table || block_size == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    /* The pool has no length of its own; reject unassigned slots up front so
+     * the core never forms an index from UINT32_MAX. */
+    for (size_t j = 0; j < seq_len; j++) {
+        if (block_table[j / block_size] == UINT32_MAX) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+    }
+    attention_kv_core(out, q, k_pool, v_pool, block_table, block_size, seq_len, n_heads, head_dim);
 }
 
 void kernel_rmsnorm(double* out, const double* in, const double* gamma, size_t num_instances, size_t hidden_size, double eps) {
@@ -669,8 +714,9 @@ void kernel_swiglu(double* out, const double* gate, const double* up, size_t ele
 /* Single-query GQA decode step against a KV cache of `seq_len` keys/values
  * per kv head. q is [1, n_heads_q, head_dim]; the cache is
  * [seq_len, n_heads_kv, head_dim]; out is [1, n_heads_q, head_dim]. */
-void kernel_gqa_kv_cache(double* out, const double* q, const double* k_cache, const double* v_cache,
-                         size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
+static void gqa_kv_core(double* out, const double* q, const double* k_cache, const double* v_cache,
+                        const uint32_t* block_table, size_t block_size,
+                        size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
     if (!out || !q || !k_cache || !v_cache) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
     if (seq_len == 0 || n_heads_q == 0 || n_heads_kv == 0 || head_dim == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
     if (n_heads_q % n_heads_kv != 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
@@ -691,8 +737,9 @@ void kernel_gqa_kv_cache(double* out, const double* q, const double* k_cache, co
         double max_val = -INFINITY;
         for (size_t j = 0; j < seq_len; j++) {
             double sum = 0.0;
+            size_t src = block_table ? (size_t)block_table[j / block_size] * block_size + (j % block_size) : j;
             for (size_t d = 0; d < head_dim; d++) {
-                sum += q[hq * head_dim + d] * k_cache[j * hidden_kv + hk * head_dim + d];
+                sum += q[hq * head_dim + d] * k_cache[src * hidden_kv + hk * head_dim + d];
             }
             scores[j] = sum * scale;
             if (scores[j] > max_val) max_val = scores[j];
@@ -715,12 +762,30 @@ void kernel_gqa_kv_cache(double* out, const double* q, const double* k_cache, co
         for (size_t d = 0; d < head_dim; d++) {
             double acc = 0.0;
             for (size_t j = 0; j < seq_len; j++) {
-                acc += scores[j] * v_cache[j * hidden_kv + hk * head_dim + d];
+                size_t src = block_table ? (size_t)block_table[j / block_size] * block_size + (j % block_size) : j;
+                acc += scores[j] * v_cache[src * hidden_kv + hk * head_dim + d];
             }
             out[hq * head_dim + d] = acc / sum_exp;
         }
     }
     free(scores);
+}
+
+void kernel_gqa_kv_cache(double* out, const double* q, const double* k_cache, const double* v_cache,
+                         size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
+    gqa_kv_core(out, q, k_cache, v_cache, NULL, 0, seq_len, n_heads_q, n_heads_kv, head_dim);
+}
+
+void kernel_gqa_kv_cache_paged(double* out, const double* q,
+                               const double* k_pool, const double* v_pool,
+                               const uint32_t* block_table, size_t block_size,
+                               size_t seq_len, size_t n_heads_q, size_t n_heads_kv,
+                               size_t head_dim) {
+    if (!block_table || block_size == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    for (size_t j = 0; j < seq_len; j++) {
+        if (block_table[j / block_size] == UINT32_MAX) { lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return; }
+    }
+    gqa_kv_core(out, q, k_pool, v_pool, block_table, block_size, seq_len, n_heads_q, n_heads_kv, head_dim);
 }
 
 void kernel_attention_kv_cache_batched(double* out, const double* q,
@@ -799,8 +864,16 @@ void kernel_gqa(double* out, const double* q, const double* k, const double* v, 
                     s_ij *= scale;
                     if (j > i) s_ij = -INFINITY;
                     double m_new = (s_ij > m_i) ? s_ij : m_i;
-                    double correction = exp(m_i - m_new);
-                    double p_ij = exp(s_ij - m_new);
+                    double correction, p_ij;
+                    if (m_new == -INFINITY) {
+                        /* Every position so far is masked: keep the running
+                         * state at zero instead of forming exp(-inf - -inf). */
+                        correction = 1.0;
+                        p_ij = 0.0;
+                    } else {
+                        correction = exp(m_i - m_new);
+                        p_ij = exp(s_ij - m_new);
+                    }
                     l_i = l_i * correction + p_ij;
                     #pragma omp simd
                     for (size_t d = 0; d < head_dim; d++) o_i[d] = o_i[d] * correction + p_ij * v_row[d];
@@ -1251,25 +1324,33 @@ void kernel_rope_bwd(double* out, const double* grad, const double* x, size_t ba
 }
 
 /* ---- Attention / GQA backwards (causal, layout [seq, heads, dim]) ---- */
-static void attn_row_probs(const double* qrow, const double* k, size_t seq_unused, size_t heads_kv, size_t dim, size_t hkv, size_t i, double scale, double* probs, double* scores) {
-    (void)seq_unused;
+static void attn_row_probs(const double* qrow, const double* k, size_t seq, size_t heads_kv, size_t dim, size_t hkv, size_t i, double scale, const double* mask, double* probs, double* scores) {
     double mx = -INFINITY;
     for (size_t j = 0; j <= i; j++) {
         const double* kr = k + (j * heads_kv + hkv) * dim;
         double s = 0.0;
         for (size_t d = 0; d < dim; d++) s += qrow[d] * kr[d];
         s *= scale;
+        if (mask) s += mask[i * seq + j];
         scores[j] = s;
         if (s > mx) mx = s;
     }
+    if (mx == -INFINITY) { /* every position masked: no probability mass */
+        for (size_t j = 0; j <= i; j++) probs[j] = 0.0;
+        return;
+    }
     double sum = 0.0;
     for (size_t j = 0; j <= i; j++) { double e = exp(scores[j] - mx); probs[j] = e; sum += e; }
+    if (!(sum > 0.0) || !isfinite(sum)) {
+        for (size_t j = 0; j <= i; j++) probs[j] = 0.0;
+        return;
+    }
     for (size_t j = 0; j <= i; j++) probs[j] /= sum;
 }
 
 /* Shared backward core. mode: 0=dQ, 1=dK, 2=dV. hq/hkv heads; group=hq/hkv. */
 static void attn_bwd_core(double* out, const double* grad, const double* q, const double* k, const double* v,
-                          size_t seq, size_t hq, size_t hkv, size_t dim, int mode) {
+                          const double* mask, size_t seq, size_t hq, size_t hkv, size_t dim, int mode) {
     if (!out || !grad || !q || !k || !v) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
     if (seq == 0 || hq == 0 || hkv == 0 || dim == 0 || hq % hkv != 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
     size_t group = hq / hkv;
@@ -1299,7 +1380,7 @@ static void attn_bwd_core(double* out, const double* grad, const double* q, cons
                 for (size_t d = 0; d < dim; d++) dot += grow[d] * vr[d];
                 dP[j] = dot;
             }
-            attn_row_probs(qrow, k, seq, hkv, dim, hk, i, scale, probs, scores);
+            attn_row_probs(qrow, k, seq, hkv, dim, hk, i, scale, mask, probs, scores);
             double weighted = 0.0;
             for (size_t j = 0; j <= i; j++) weighted += probs[j] * dP[j];
             for (size_t j = 0; j <= i; j++) dS[j] = probs[j] * (dP[j] - weighted);
@@ -1329,22 +1410,34 @@ static void attn_bwd_core(double* out, const double* grad, const double* q, cons
 }
 
 void kernel_attention_bwd_q(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim) {
-    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads, n_heads, head_dim, 0);
+    attn_bwd_core(out, grad, q, k, v, NULL, seq_len, n_heads, n_heads, head_dim, 0);
 }
 void kernel_attention_bwd_k(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim) {
-    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads, n_heads, head_dim, 1);
+    attn_bwd_core(out, grad, q, k, v, NULL, seq_len, n_heads, n_heads, head_dim, 1);
 }
 void kernel_attention_bwd_v(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads, size_t head_dim) {
-    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads, n_heads, head_dim, 2);
+    attn_bwd_core(out, grad, q, k, v, NULL, seq_len, n_heads, n_heads, head_dim, 2);
+}
+void kernel_attention_bwd_q_masked(double* out, const double* grad, const double* q, const double* k, const double* v, const double* mask, size_t seq_len, size_t n_heads, size_t head_dim) {
+    if (!mask) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    attn_bwd_core(out, grad, q, k, v, mask, seq_len, n_heads, n_heads, head_dim, 0);
+}
+void kernel_attention_bwd_k_masked(double* out, const double* grad, const double* q, const double* k, const double* v, const double* mask, size_t seq_len, size_t n_heads, size_t head_dim) {
+    if (!mask) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    attn_bwd_core(out, grad, q, k, v, mask, seq_len, n_heads, n_heads, head_dim, 1);
+}
+void kernel_attention_bwd_v_masked(double* out, const double* grad, const double* q, const double* k, const double* v, const double* mask, size_t seq_len, size_t n_heads, size_t head_dim) {
+    if (!mask) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    attn_bwd_core(out, grad, q, k, v, mask, seq_len, n_heads, n_heads, head_dim, 2);
 }
 void kernel_gqa_bwd_q(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
-    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads_q, n_heads_kv, head_dim, 0);
+    attn_bwd_core(out, grad, q, k, v, NULL, seq_len, n_heads_q, n_heads_kv, head_dim, 0);
 }
 void kernel_gqa_bwd_k(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
-    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads_q, n_heads_kv, head_dim, 1);
+    attn_bwd_core(out, grad, q, k, v, NULL, seq_len, n_heads_q, n_heads_kv, head_dim, 1);
 }
 void kernel_gqa_bwd_v(double* out, const double* grad, const double* q, const double* k, const double* v, size_t seq_len, size_t n_heads_q, size_t n_heads_kv, size_t head_dim) {
-    attn_bwd_core(out, grad, q, k, v, seq_len, n_heads_q, n_heads_kv, head_dim, 2);
+    attn_bwd_core(out, grad, q, k, v, NULL, seq_len, n_heads_q, n_heads_kv, head_dim, 2);
 }
 
 /* ---- Fused linear+bias+activation (out = act(A@W + b), 2-D) ---- */
@@ -1486,4 +1579,146 @@ int kernel_ce_tokens_bwd(double* dlogits, const double* logits, const double* id
         drow[target] -= scale;
     }
     return 0;
+}
+
+void kernel_attention_kv_cache_paged_batched(double* out, const double* q,
+                                             const double* k_pool, const double* v_pool,
+                                             const uint32_t* block_table, size_t blocks_per_seq,
+                                             const size_t* seq_lens, size_t block_size,
+                                             size_t batch, size_t n_heads, size_t head_dim) {
+    if (!out || !q || !k_pool || !v_pool || !block_table || !seq_lens) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (batch == 0 || block_size == 0 || n_heads == 0 || head_dim == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (n_heads > SIZE_MAX / head_dim) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
+    size_t hidden = n_heads * head_dim;
+    for (size_t b = 0; b < batch; b++) {
+        kernel_attention_kv_cache_paged(out + b * hidden, q + b * hidden, k_pool, v_pool,
+                                        block_table + b * blocks_per_seq, block_size,
+                                        seq_lens[b], n_heads, head_dim);
+        if (lancius_get_error() != LANCIUS_ERROR_OK) return;
+    }
+}
+
+void kernel_gqa_kv_cache_paged_batched(double* out, const double* q,
+                                       const double* k_pool, const double* v_pool,
+                                       const uint32_t* block_table, size_t blocks_per_seq,
+                                       const size_t* seq_lens, size_t block_size,
+                                       size_t batch, size_t n_heads_q, size_t n_heads_kv,
+                                       size_t head_dim) {
+    if (!out || !q || !k_pool || !v_pool || !block_table || !seq_lens) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (batch == 0 || block_size == 0 || n_heads_q == 0 || n_heads_kv == 0 || head_dim == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (n_heads_q % n_heads_kv != 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (n_heads_q > SIZE_MAX / head_dim) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
+    size_t hidden_q = n_heads_q * head_dim;
+    for (size_t b = 0; b < batch; b++) {
+        kernel_gqa_kv_cache_paged(out + b * hidden_q, q + b * hidden_q, k_pool, v_pool,
+                                  block_table + b * blocks_per_seq, block_size,
+                                  seq_lens[b], n_heads_q, n_heads_kv, head_dim);
+        if (lancius_get_error() != LANCIUS_ERROR_OK) return;
+    }
+}
+
+/* ---- INT8 matmul (quantized inference) ----
+ * out[r,c] = scale_a * scale_b * sum_k a[r,k] * b[k,c], with int64
+ * accumulation (32-bit partial sums, widened per block: a 32-term int8
+ * dot is at most 32*128*128 = 524288, and int64 removes the K limit). */
+
+#if defined(__AVX2__)
+static inline int64_t hsum_i32_256(__m256i v) {
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    return (int64_t)_mm_cvtsi128_si32(s);
+}
+#endif
+
+static int64_t dot_i8_strided_b(const int8_t* a, const int8_t* b, size_t k, size_t stride) {
+    int64_t acc = 0;
+    for (size_t i = 0; i < k; i++) acc += (int64_t)a[i] * (int64_t)b[i * stride];
+    return acc;
+}
+
+int64_t kernel_dot_i8(const int8_t* a, const int8_t* b, size_t k) {
+    if (!a || !b) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return 0; }
+    int64_t acc = 0;
+    size_t i = 0;
+#if defined(__AVX2__)
+    for (; i + 32 <= k; i += 32) {
+        __m256i va = _mm256_loadu_si256((const __m256i*)(a + i));
+        __m256i vb = _mm256_loadu_si256((const __m256i*)(b + i));
+        __m256i a_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(va));
+        __m256i a_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(va, 1));
+        __m256i b_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vb));
+        __m256i b_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vb, 1));
+        __m256i p = _mm256_add_epi32(_mm256_madd_epi16(a_lo, b_lo),
+                                    _mm256_madd_epi16(a_hi, b_hi));
+        __m128i lo = _mm256_castsi256_si128(p);
+        __m128i hi = _mm256_extracti128_si256(p, 1);
+        __m128i s = _mm_add_epi32(lo, hi);
+        s = _mm_hadd_epi32(s, s);
+        s = _mm_hadd_epi32(s, s);
+        acc += _mm_cvtsi128_si32(s);
+    }
+#endif
+    for (; i < k; i++) acc += (int64_t)a[i] * (int64_t)b[i];
+    return acc;
+}
+
+void kernel_matmul_int8(double* out, const int8_t* a, const int8_t* b,
+                        size_t M, size_t K, size_t N, double scale_a, double scale_b) {
+    if (!out || !a || !b) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (M == 0 || K == 0 || N == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return; }
+    if (!isfinite(scale_a) || !isfinite(scale_b)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return; }
+    if (M > SIZE_MAX / K || K > SIZE_MAX / N || M > SIZE_MAX / N ||
+        M * N > SIZE_MAX / sizeof(double)) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return; }
+    double final_scale = scale_a * scale_b;
+
+#if defined(__AVX2__)
+    /* Row-major, 8 columns per vector. int32 lane sums are widened into int64
+     * every 64 terms, so a lane sum never exceeds 64*128*128 and any K is
+     * exact. */
+    #if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (size_t r = 0; r < M; r++) {
+        const int8_t* arow = a + r * K;
+        for (size_t c0 = 0; c0 < N; c0 += 8) {
+            size_t cols = (N - c0 < 8) ? (N - c0) : 8;
+            if (cols == 8) {
+                __m256i acc_lo = _mm256_setzero_si256();
+                __m256i acc_hi = _mm256_setzero_si256();
+                for (size_t k0 = 0; k0 < K; k0 += 64) {
+                    size_t kend = (K - k0 < 64) ? K : k0 + 64;
+                    __m256i acc = _mm256_setzero_si256();
+                    for (size_t k = k0; k < kend; k++) {
+                        __m128i b8 = _mm_loadl_epi64((const __m128i*)(b + k * N + c0));
+                        __m256i b32 = _mm256_cvtepi8_epi32(b8);
+                        __m256i av = _mm256_set1_epi32((int)arow[k]);
+                        acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(av, b32));
+                    }
+                    acc_lo = _mm256_add_epi64(acc_lo, _mm256_cvtepi32_epi64(_mm256_castsi256_si128(acc)));
+                    acc_hi = _mm256_add_epi64(acc_hi, _mm256_cvtepi32_epi64(_mm256_extracti128_si256(acc, 1)));
+                }
+                int64_t t[8];
+                _mm256_storeu_si256((__m256i*)t, acc_lo);
+                _mm256_storeu_si256((__m256i*)(t + 4), acc_hi);
+                for (size_t j = 0; j < 8; j++)
+                    out[r * N + c0 + j] = (double)t[j] * final_scale;
+            } else {
+                for (size_t cc = c0; cc < c0 + cols; cc++)
+                    out[r * N + cc] = (double)dot_i8_strided_b(arow, b + cc, K, N) * final_scale;
+            }
+        }
+    }
+#else
+    #if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (size_t r = 0; r < M; r++) {
+        for (size_t c = 0; c < N; c++) {
+            out[r * N + c] = (double)dot_i8_strided_b(a + r * K, b + c, K, N) * final_scale;
+        }
+    }
+#endif
 }
