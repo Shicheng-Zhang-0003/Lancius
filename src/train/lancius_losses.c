@@ -102,3 +102,104 @@ lancius_node* lancius_kl_rows(lancius_graph* g,
     lancius_node* prod = (sp && diff) ? lancius_mul(g, sp, diff) : NULL;
     return prod ? lancius_sum_axis1(g, prod) : NULL;
 }
+
+/* Scalar mean of a [R,1] node. */
+static lancius_node* mean_rows(lancius_graph* g, lancius_node* rows, size_t R) {
+    lancius_node* total = rows ? lancius_sum(g, rows) : NULL;
+    lancius_node* inv = lancius_const_scalar(g, 1.0 / (double)R, 2);
+    return (total && inv) ? lancius_mul(g, total, inv) : NULL;
+}
+
+lancius_node* lancius_grpo_loss(lancius_graph* g,
+                                const lancius_node* logits,
+                                const lancius_node* ids,
+                                const lancius_node* advantages,
+                                const lancius_node* ref_logits,
+                                double beta,
+                                double ignore_index) {
+    if (!g || !logits || !ids || !advantages) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!isfinite(beta) || beta < 0.0) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return NULL; }
+    size_t R = logits->ndim == 2 ? logits->shape[0] : 0;
+    if (R == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    lancius_node* adv = lancius_advantage_ce(g, logits, ids, advantages, ignore_index);
+    if (!adv) return NULL;
+    if (beta == 0.0 || !ref_logits) return adv;
+    if (ref_logits->ndim != 2 || !same_shape(logits, ref_logits)) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* kl = lancius_kl_rows(g, logits, ref_logits);
+    lancius_node* kl_mean = mean_rows(g, kl, R);
+    lancius_node* b = lancius_const_scalar(g, beta, 2);
+    lancius_node* scaled = (kl_mean && b) ? lancius_mul(g, kl_mean, b) : NULL;
+    return scaled ? lancius_add(g, adv, scaled) : NULL;
+}
+
+lancius_node* lancius_ppo_loss(lancius_graph* g,
+                               const lancius_node* logits,
+                               const lancius_node* ids,
+                               const lancius_node* old_nll,
+                               const lancius_node* advantages,
+                               double clip_eps,
+                               double ignore_index) {
+    if (!g || !logits || !ids || !old_nll || !advantages) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (logits->ndim != 2 || old_nll->ndim != 2 || advantages->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    size_t R = logits->shape[0];
+    if (R == 0 || old_nll->shape[0] != R || advantages->shape[0] != R ||
+        old_nll->shape[1] != 1 || advantages->shape[1] != 1) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+    if (!(clip_eps > 0.0) || clip_eps >= 1.0 || !isfinite(clip_eps)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return NULL; }
+
+    /* ratio = exp(old_nll - nll); no comparison op needed: max/min via relu. */
+    lancius_node* nll = lancius_cross_entropy_tokens_rows(g, logits, ids, ignore_index);
+    lancius_node* diff = nll ? lancius_sub(g, old_nll, nll) : NULL;
+    lancius_node* ratio = diff ? lancius_exp(g, diff) : NULL;
+    if (!ratio) return NULL;
+    lancius_node* lo = lancius_const(g, 1.0 - clip_eps, R, 1);
+    lancius_node* hi = lancius_const(g, 1.0 + clip_eps, R, 1);
+    lancius_node* lifted = (lo && ratio) ? lancius_add(g, lo, lancius_relu(g, lancius_sub(g, ratio, lo))) : NULL;
+    lancius_node* clipped = (lifted && hi) ? lancius_sub(g, lifted, lancius_relu(g, lancius_sub(g, lifted, hi))) : NULL;
+    lancius_node* s1 = ratio ? lancius_mul(g, ratio, advantages) : NULL;
+    lancius_node* s2 = (clipped && advantages) ? lancius_mul(g, clipped, advantages) : NULL;
+    lancius_node* mn = (s1 && s2) ? lancius_sub(g, s1, lancius_relu(g, lancius_sub(g, s1, s2))) : NULL;
+    lancius_node* m = mean_rows(g, mn, R);
+    if (!m) return NULL;
+    lancius_node* neg = lancius_const_scalar(g, -1.0, 2);
+    return lancius_mul(g, m, neg);
+}
+
+lancius_node* lancius_dpo_loss(lancius_graph* g,
+                               const lancius_node* policy_chosen_logits,
+                               const lancius_node* policy_rejected_logits,
+                               const lancius_node* ref_chosen_logits,
+                               const lancius_node* ref_rejected_logits,
+                               const lancius_node* chosen_ids,
+                               const lancius_node* rejected_ids,
+                               double beta,
+                               double ignore_index) {
+    if (!g || !policy_chosen_logits || !policy_rejected_logits ||
+        !ref_chosen_logits || !ref_rejected_logits || !chosen_ids || !rejected_ids) {
+        lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL;
+    }
+    if (policy_chosen_logits->ndim != 2 || !same_shape(policy_chosen_logits, policy_rejected_logits) ||
+        !same_shape(policy_chosen_logits, ref_chosen_logits) ||
+        !same_shape(policy_chosen_logits, ref_rejected_logits)) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+    if (!(beta > 0.0) || !isfinite(beta)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return NULL; }
+    size_t R = policy_chosen_logits->shape[0];
+    if (R == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+
+    lancius_node* pc = lancius_cross_entropy_tokens_rows(g, policy_chosen_logits, chosen_ids, ignore_index);
+    lancius_node* pr = lancius_cross_entropy_tokens_rows(g, policy_rejected_logits, rejected_ids, ignore_index);
+    lancius_node* rc = lancius_cross_entropy_tokens_rows(g, ref_chosen_logits, chosen_ids, ignore_index);
+    lancius_node* rr = lancius_cross_entropy_tokens_rows(g, ref_rejected_logits, rejected_ids, ignore_index);
+    /* diff = (lp_c - lp_r) - (lp_ref_c - lp_ref_r) with lp = -nll. */
+    lancius_node* pol = (pc && pr) ? lancius_sub(g, pr, pc) : NULL;
+    lancius_node* ref = (rc && rr) ? lancius_sub(g, rr, rc) : NULL;
+    lancius_node* diff = (pol && ref) ? lancius_sub(g, pol, ref) : NULL;
+    lancius_node* b = lancius_const_scalar(g, beta, 2);
+    lancius_node* x = (diff && b) ? lancius_mul(g, diff, b) : NULL;
+    lancius_node* ones = lancius_const(g, 1.0, R, 1);
+    /* BCE-with-logits already returns the mean over its [R,1] elements,
+     * which is exactly the mean DPO term. */
+    return (x && ones) ? lancius_bce_with_logits(g, x, ones) : NULL;
+}

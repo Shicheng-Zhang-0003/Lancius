@@ -75,6 +75,50 @@ lancius_node* lancius_kl_rows(lancius_graph* g,
                               const lancius_node* logits_p,
                               const lancius_node* logits_q);
 
+/*
+ * GRPO objective, mean over rows:
+ *   advantage_ce(logits, ids, advantages) + beta * mean_r KL(policy || ref)
+ * `ref_logits` is the frozen reference model's [R,V] output on the same ids;
+ * beta 0 drops the reference term.
+ */
+lancius_node* lancius_grpo_loss(lancius_graph* g,
+                                const lancius_node* logits,
+                                const lancius_node* ids,
+                                const lancius_node* advantages,
+                                const lancius_node* ref_logits,
+                                double beta,
+                                double ignore_index);
+
+/*
+ * PPO clipped surrogate, mean over rows:
+ *   -mean_r( min(ratio_r * A_r, clip(ratio_r, 1-eps, 1+eps) * A_r) )
+ * with ratio_r = exp(old_nll_r - nll_r) (old_nll is [R,1], the behavior
+ * policy's NLL of the sampled tokens). One update epoch; iterate externally.
+ */
+lancius_node* lancius_ppo_loss(lancius_graph* g,
+                               const lancius_node* logits,
+                               const lancius_node* ids,
+                               const lancius_node* old_nll,
+                               const lancius_node* advantages,
+                               double clip_eps,
+                               double ignore_index);
+
+/*
+ * DPO pairwise preference loss, mean over rows:
+ *   -log sigmoid( beta * ((lp_c - lp_r) - (lp_ref_c - lp_ref_r)) )
+ * where lp = -per-row NLL. Chosen and rejected sequences share their ids
+ * tensors with their reference counterparts.
+ */
+lancius_node* lancius_dpo_loss(lancius_graph* g,
+                               const lancius_node* policy_chosen_logits,
+                               const lancius_node* policy_rejected_logits,
+                               const lancius_node* ref_chosen_logits,
+                               const lancius_node* ref_rejected_logits,
+                               const lancius_node* chosen_ids,
+                               const lancius_node* rejected_ids,
+                               double beta,
+                               double ignore_index);
+
 #ifdef __cplusplus
 }
 #endif
