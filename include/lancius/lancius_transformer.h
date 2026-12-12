@@ -105,6 +105,14 @@ const size_t* lancius_kv_cache_seq_lens(const lancius_kv_cache* cache);
 int lancius_kv_cache_reset_at(lancius_kv_cache* cache, size_t index);
 
 /*
+ * Copy sequence src_index of src into slot dst_index of dst (both caches
+ * must share geometry). Used by beam search to branch a beam. The
+ * destination slot is reset first; src and dst may be the same cache.
+ */
+int lancius_kv_cache_copy_at(lancius_kv_cache* dst, size_t dst_index,
+                             const lancius_kv_cache* src, size_t src_index);
+
+/*
  * Paged cache: KV blocks are [block_size, n_heads, head_dim] and are
  * allocated on demand from a pool shared by the batch, so memory tracks
  * live tokens instead of batch * max_seq_len. Each sequence has a block
