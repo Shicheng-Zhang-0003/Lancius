@@ -423,11 +423,12 @@ int lancius_decode_batched_logits_fn(void* ctx, const uint32_t* tokens,
     return 0;
 }
 
-int lancius_generate_beam(lancius_decode_session* s,
-                          const uint32_t* prompt, size_t prompt_len,
-                          const lancius_beam_config_t* cfg,
-                          uint32_t* out_tokens, size_t out_cap, size_t* out_len,
-                          double* best_logprob) {
+static int beam_core(lancius_decode_session* s,
+                     const uint32_t* prompt, size_t prompt_len,
+                     const lancius_beam_config_t* cfg,
+                     lancius_score_fn value, void* value_ctx,
+                     uint32_t* out_tokens, size_t out_cap, size_t* out_len,
+                     double* best_logprob, double* best_value) {
     if (!s || !prompt || !cfg || !out_tokens || !out_len) {
         lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1;
     }
@@ -562,31 +563,259 @@ int lancius_generate_beam(lancius_decode_session* s,
         cur = other;
     }
 
-    /* Best of the finished and still-active beams (raw score). */
+    /* Pick among the finished and still-active hypotheses: by raw LM score,
+     * or by the value callback when one is given (verifier-guided search). */
     {
-        size_t best_i = 0;
         int have = 0;
-        double best = -INFINITY;
-        for (size_t f = 0; f < nfin; f++) if (fin_score[f] > best) { best = fin_score[f]; best_i = f; have = 1; }
-        size_t best_beam = 0;
-        for (size_t b = 0; b < B; b++) {
-            if (seq_len[b] == 0) continue;
-            if (!have || score[b] > best) { best = score[b]; best_beam = b; have = 2; }
+        double best_rank = -INFINITY;
+        double best_lm = 0.0;
+        uint32_t* best_seq = NULL;
+        size_t best_len = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            size_t count = pass == 0 ? nfin : B;
+            for (size_t i = 0; i < count; i++) {
+                uint32_t* cand_seq;
+                size_t cand_len;
+                double cand_lm;
+                if (pass == 0) {
+                    cand_seq = fin_seq + i * max_total;
+                    cand_len = fin_len[i];
+                    cand_lm = fin_score[i];
+                } else {
+                    if (seq_len[i] == 0) continue;
+                    cand_seq = seq + i * max_total;
+                    cand_len = seq_len[i];
+                    cand_lm = score[i];
+                }
+                double rank = cand_lm;
+                if (value) {
+                    if (value(value_ctx, cand_seq, cand_len, &rank) != 0) goto out;
+                    if (!isfinite(rank)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); goto out; }
+                }
+                if (!have || rank > best_rank) {
+                    have = 1;
+                    best_rank = rank;
+                    best_lm = cand_lm;
+                    best_seq = cand_seq;
+                    best_len = cand_len;
+                }
+            }
         }
         if (!have) { lancius_set_error(LANCIUS_ERROR_INTERNAL); goto out; }
-        if (have == 1) {
-            memcpy(out_tokens, fin_seq + best_i * max_total, fin_len[best_i] * sizeof(uint32_t));
-            *out_len = fin_len[best_i];
-        } else {
-            memcpy(out_tokens, seq + best_beam * max_total, seq_len[best_beam] * sizeof(uint32_t));
-            *out_len = seq_len[best_beam];
-        }
-        if (best_logprob) *best_logprob = best;
+        memcpy(out_tokens, best_seq, best_len * sizeof(uint32_t));
+        *out_len = best_len;
+        if (best_logprob) *best_logprob = best_lm;
+        if (best_value) *best_value = best_rank;
         rc = 0;
     }
 
 out:
     free(seq); free(seq_len); free(score); free(fin_seq); free(fin_len); free(fin_score);
     free(tok); free(pos); free(logits);
+    return rc;
+}
+
+int lancius_generate_beam(lancius_decode_session* s,
+                          const uint32_t* prompt, size_t prompt_len,
+                          const lancius_beam_config_t* cfg,
+                          uint32_t* out_tokens, size_t out_cap, size_t* out_len,
+                          double* best_logprob) {
+    return beam_core(s, prompt, prompt_len, cfg, NULL, NULL, out_tokens, out_cap, out_len,
+                     best_logprob, NULL);
+}
+
+int lancius_generate_beam_ranked(lancius_decode_session* s,
+                                 const uint32_t* prompt, size_t prompt_len,
+                                 const lancius_beam_config_t* cfg,
+                                 lancius_score_fn value, void* value_ctx,
+                                 uint32_t* out_tokens, size_t out_cap, size_t* out_len,
+                                 double* best_logprob, double* best_value) {
+    if (!value) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    return beam_core(s, prompt, prompt_len, cfg, value, value_ctx, out_tokens, out_cap, out_len,
+                     best_logprob, best_value);
+}
+
+/* ---------------- MCTS ---------------- */
+
+typedef struct {
+    int32_t parent;
+    int32_t children[64];
+    uint32_t token;
+    uint32_t depth;
+    uint32_t n_children;
+    uint32_t visits;
+    double value_sum;
+    double prior;
+} mcts_node;
+
+/* Feed `path` into slot 0 (other slots get pads) and leave its logits in
+ * `logits_out` ([batch * vocab]). */
+static int mcts_forward_path(lancius_decode_session* s, const uint32_t* path,
+                             size_t path_len, uint32_t* tok, size_t* pos,
+                             double* logits_out) {
+    if (lancius_decode_session_reset(s) != 0) return -1;
+    for (size_t t = 0; t < path_len; t++) {
+        for (size_t b = 0; b < s->batch; b++) {
+            tok[b] = b == 0 ? path[t] : 0;
+            pos[b] = b == 0 ? t : 0;
+        }
+        if (lancius_decode_session_step_batched(s, tok, pos, logits_out) != 0) return -1;
+    }
+    return 0;
+}
+
+int lancius_generate_mcts(lancius_decode_session* s,
+                          const uint32_t* prompt, size_t prompt_len,
+                          const lancius_mcts_config_t* cfg,
+                          lancius_score_fn value, void* value_ctx,
+                          uint32_t* out_tokens, size_t out_cap, size_t* out_len,
+                          double* best_value) {
+    if (!s || !prompt || !cfg || !value || !out_tokens || !out_len) {
+        lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1;
+    }
+    if (cfg->simulations == 0 || cfg->max_children == 0 || cfg->max_children > 64 ||
+        cfg->max_nodes < 1 + cfg->max_children || cfg->max_new == 0) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1;
+    }
+    if (prompt_len == 0 || prompt_len > s->max_seq || cfg->max_new > s->max_seq - prompt_len) {
+        lancius_set_error(LANCIUS_ERROR_LIMIT); return -1;
+    }
+    if (out_cap < prompt_len + cfg->max_new) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+    if (!(cfg->c_puct >= 0.0) || !isfinite(cfg->c_puct)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+    const size_t V = s->vocab;
+    const size_t max_total = prompt_len + cfg->max_new;
+
+    mcts_node* nodes = (mcts_node*)calloc(cfg->max_nodes, sizeof(mcts_node));
+    uint32_t* path = (uint32_t*)malloc(max_total * sizeof(uint32_t));
+    double* lpv = (double*)malloc(V * sizeof(double));
+    uint32_t* tok = (uint32_t*)malloc(s->batch * sizeof(uint32_t));
+    size_t* pos = (size_t*)malloc(s->batch * sizeof(size_t));
+    double* logits = (double*)malloc(s->batch * V * sizeof(double));
+    if (!nodes || !path || !lpv || !tok || !pos || !logits) {
+        free(nodes); free(path); free(lpv); free(tok); free(pos); free(logits);
+        lancius_set_error(LANCIUS_ERROR_OOM); return -1;
+    }
+    size_t used = 1;
+    nodes[0].parent = -1;
+    nodes[0].depth = 0;
+    int rc = -1;
+
+    for (size_t sim = 0; sim < cfg->simulations; sim++) {
+        /* Selection. */
+        int32_t node = 0;
+        size_t path_len = prompt_len;
+        memcpy(path, prompt, prompt_len * sizeof(uint32_t));
+        for (;;) {
+            mcts_node* nd = &nodes[node];
+            int terminal = (nd->depth >= cfg->max_new) ||
+                           (cfg->has_eos && path_len > prompt_len && path[path_len - 1] == cfg->eos_token);
+            if (terminal || nd->n_children < cfg->max_children || nd->n_children == 0) break;
+            int32_t pick = -1;
+            double best = -INFINITY;
+            for (uint32_t c = 0; c < nd->n_children; c++) {
+                mcts_node* ch = &nodes[nd->children[c]];
+                double q = ch->visits ? ch->value_sum / (double)ch->visits : 0.0;
+                double u = cfg->c_puct * ch->prior * sqrt((double)nd->visits) / (1.0 + (double)ch->visits);
+                if (q + u > best) { best = q + u; pick = (int32_t)nd->children[c]; }
+            }
+            if (pick < 0) break;
+            node = pick;
+            path[path_len++] = nodes[node].token;
+        }
+
+        double v = 0.0;
+        mcts_node* nd = &nodes[node];
+        int terminal = (nd->depth >= cfg->max_new) ||
+                       (cfg->has_eos && path_len > prompt_len && path[path_len - 1] == cfg->eos_token);
+        if (terminal) {
+            if (value(value_ctx, path, path_len, &v) != 0) goto out;
+            if (!isfinite(v)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); goto out; }
+            for (int32_t n = node; n != -1; n = nodes[n].parent) {
+                nodes[n].visits++;
+                nodes[n].value_sum += v;
+            }
+            continue;
+        }
+
+        if (mcts_forward_path(s, path, path_len, tok, pos, logits) != 0) goto out;
+        double m = logits[0];
+        for (size_t t = 1; t < V; t++) if (logits[t] > m) m = logits[t];
+        double sum = 0.0;
+        for (size_t t = 0; t < V; t++) sum += exp(logits[t] - m);
+        if (!(sum > 0.0) || !isfinite(sum) || !isfinite(m)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); goto out; }
+        for (size_t t = 0; t < V; t++) lpv[t] = (logits[t] - m) - log(sum);
+
+        /* Expansion: highest-prior token that is not a child yet. */
+        int32_t best_tok = -1;
+        double best_lp = -INFINITY;
+        for (size_t t = 0; t < V; t++) {
+            int is_child = 0;
+            for (uint32_t c = 0; c < nd->n_children; c++)
+                if (nodes[nd->children[c]].token == (uint32_t)t) { is_child = 1; break; }
+            if (is_child) continue;
+            if (lpv[t] > best_lp) { best_lp = lpv[t]; best_tok = (int32_t)t; }
+        }
+        if (best_tok < 0 || used >= cfg->max_nodes) {
+            /* Nothing to expand: evaluate the leaf itself. */
+            if (value(value_ctx, path, path_len, &v) != 0) goto out;
+            if (!isfinite(v)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); goto out; }
+            for (int32_t n = node; n != -1; n = nodes[n].parent) {
+                nodes[n].visits++;
+                nodes[n].value_sum += v;
+            }
+            continue;
+        }
+
+        int32_t child = (int32_t)used++;
+        mcts_node* ch = &nodes[child];
+        ch->parent = node;
+        ch->token = (uint32_t)best_tok;
+        ch->depth = nd->depth + 1;
+        ch->prior = exp(best_lp);
+        nd->children[nd->n_children++] = child;
+        path[path_len++] = (uint32_t)best_tok;
+
+        if (value(value_ctx, path, path_len, &v) != 0) goto out;
+        if (!isfinite(v)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); goto out; }
+        for (int32_t n = child; n != -1; n = nodes[n].parent) {
+            nodes[n].visits++;
+            nodes[n].value_sum += v;
+        }
+    }
+
+    /* Most-visited path from the root. */
+    {
+        size_t path_len = prompt_len;
+        memcpy(path, prompt, prompt_len * sizeof(uint32_t));
+        int32_t node = 0;
+        for (;;) {
+            mcts_node* nd = &nodes[node];
+            int32_t pick = -1;
+            uint32_t best_visits = 0;
+            double best_q = -INFINITY;
+            for (uint32_t c = 0; c < nd->n_children; c++) {
+                mcts_node* ch = &nodes[nd->children[c]];
+                double q = ch->visits ? ch->value_sum / (double)ch->visits : -INFINITY;
+                if (ch->visits > best_visits || (ch->visits == best_visits && q > best_q)) {
+                    best_visits = ch->visits;
+                    best_q = q;
+                    pick = (int32_t)nd->children[c];
+                }
+            }
+            if (pick < 0) break;
+            node = pick;
+            path[path_len++] = nodes[node].token;
+        }
+        memcpy(out_tokens, path, path_len * sizeof(uint32_t));
+        *out_len = path_len;
+        if (best_value) {
+            mcts_node* nd = &nodes[node];
+            *best_value = nd->visits ? nd->value_sum / (double)nd->visits : 0.0;
+        }
+        rc = 0;
+    }
+
+out:
+    free(nodes); free(path); free(lpv); free(tok); free(pos); free(logits);
     return rc;
 }
