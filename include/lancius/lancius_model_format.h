@@ -128,7 +128,9 @@ typedef enum {
     /* Generation/creation line appended; ids match lancius_opcode. */
     LANCIUS_MODEL_OP_CE_TOKENS = 74,
     LANCIUS_MODEL_OP_CE_TOKENS_BWD = 75,
-    LANCIUS_MODEL_OP_WHERE = 76
+    LANCIUS_MODEL_OP_WHERE = 76,
+    LANCIUS_MODEL_OP_CE_TOKENS_ROWS = 77,
+    LANCIUS_MODEL_OP_CE_TOKENS_ROWS_BWD = 78
 } lancius_model_op;
 
 /*

@@ -182,6 +182,24 @@ int lancius_generate_batched(lancius_sampler_t* s,
                              int* active,
                              uint32_t* out_tokens, size_t* out_lens);
 
+/*
+ * Rejection sampling (STaR-style self-training): draw `n_candidates`
+ * completions with the same policy, score each with `score`
+ * (higher-is-better), and keep those with score >= min_score, up to
+ * `max_accept`. Accepted sequences are packed into out_tokens
+ * [max_accept, stride] with their lengths in out_lens; *out_accepted is the
+ * number kept. stride must fit prompt_len + max_new.
+ */
+int lancius_rejection_sample(lancius_sampler_t* s,
+                             lancius_logits_fn logits_fn, void* ctx, size_t vocab,
+                             const uint32_t* prompt, size_t prompt_len,
+                             size_t max_new, const lancius_sample_config_t* cfg,
+                             uint32_t eos_token, int has_eos,
+                             lancius_score_fn score, void* score_ctx,
+                             size_t n_candidates, double min_score,
+                             uint32_t* out_tokens, size_t stride, size_t max_accept,
+                             size_t* out_lens, size_t* out_accepted);
+
 #ifdef __cplusplus
 }
 #endif

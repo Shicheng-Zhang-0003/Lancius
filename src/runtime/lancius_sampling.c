@@ -396,3 +396,45 @@ int lancius_generate_batched(lancius_sampler_t* s,
     free(logits);
     return 0;
 }
+
+int lancius_rejection_sample(lancius_sampler_t* s,
+                             lancius_logits_fn logits_fn, void* ctx, size_t vocab,
+                             const uint32_t* prompt, size_t prompt_len,
+                             size_t max_new, const lancius_sample_config_t* cfg,
+                             uint32_t eos_token, int has_eos,
+                             lancius_score_fn score, void* score_ctx,
+                             size_t n_candidates, double min_score,
+                             uint32_t* out_tokens, size_t stride, size_t max_accept,
+                             size_t* out_lens, size_t* out_accepted) {
+    if (!s || !logits_fn || !score || !out_tokens || !out_lens || !out_accepted) {
+        lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1;
+    }
+    if (prompt_len > 0 && !prompt) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (vocab == 0 || max_accept == 0 || prompt_len > stride || max_new > stride - prompt_len) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1;
+    }
+    if (stride > SIZE_MAX / sizeof(uint32_t)) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return -1; }
+
+    uint32_t* cand = (uint32_t*)malloc(stride * sizeof(uint32_t));
+    if (!cand) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+
+    *out_accepted = 0;
+    for (size_t i = 0; i < n_candidates && *out_accepted < max_accept; i++) {
+        size_t len = 0;
+        if (lancius_generate(s, logits_fn, ctx, vocab, prompt, prompt_len, max_new,
+                             cfg, eos_token, has_eos, cand, stride, &len) != 0) {
+            free(cand);
+            return -1;
+        }
+        double sc = 0.0;
+        if (score(score_ctx, cand, len, &sc) != 0) { free(cand); return -1; }
+        if (!isfinite(sc)) { free(cand); lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        if (sc >= min_score) {
+            memcpy(out_tokens + (*out_accepted) * stride, cand, len * sizeof(uint32_t));
+            out_lens[*out_accepted] = len;
+            (*out_accepted)++;
+        }
+    }
+    free(cand);
+    return 0;
+}
