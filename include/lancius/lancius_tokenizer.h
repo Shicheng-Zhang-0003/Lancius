@@ -46,6 +46,14 @@ size_t lancius_tokenizer_vocab(const lancius_tokenizer* t);
 int lancius_tokenizer_is_byte_level(const lancius_tokenizer* t);
 
 /*
+ * Copy token `id`'s bytes into buf (no terminator is written) and set
+ * *out_len. Returns 0, or -1 with a thread-local error for an unknown id or
+ * a buffer that is too small.
+ */
+int lancius_tokenizer_token(const lancius_tokenizer* t, uint32_t id,
+                            char* buf, size_t cap, size_t* out_len);
+
+/*
  * Encode `len` bytes of `text` into `out_ids` (capacity `out_cap`).
  * Returns 0 and writes `*out_n` ids on success; -1 with a thread-local
  * error if the buffer is too small or a byte has no matching token.
