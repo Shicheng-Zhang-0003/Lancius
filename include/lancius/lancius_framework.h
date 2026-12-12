@@ -46,11 +46,12 @@ void lancius_rng_fill_gauss(lancius_rng_t* rng, double* out, size_t n, double sc
 /* ---------------- modules / parameters ---------------- */
 typedef struct lancius_param {
     char* name;          /* owned, unqualified within its module */
-    double* data;        /* owned */
-    double* grad;        /* owned, zeroed by lancius_module_zero_grad */
+    double* data;        /* owned (borrowed when tied) */
+    double* grad;        /* owned (borrowed when tied) */
     size_t n;
     int trainable;
     int group;           /* optimizer group hint (advisory, default 0) */
+    int tied;            /* shares another param's data/grad: never updated twice */
 } lancius_param_t;
 
 typedef struct lancius_buffer {
@@ -75,6 +76,16 @@ void lancius_module_destroy(lancius_module_t* mod);
 lancius_module_t* lancius_module_add_child(lancius_module_t* parent, lancius_module_t* child);
 /* Allocates zeroed data+grad (n elements). Returns the param or NULL. */
 lancius_param_t* lancius_module_add_param(lancius_module_t* mod, const char* name, size_t n, int trainable);
+/*
+ * Weight tying: registers `name` as a non-trainable alias of `shared`'s
+ * data/grad. The alias is skipped by zeroing/scaling/optimizer/state-dict
+ * passes (the owner is the single source of truth); when a graph uses both
+ * names, accumulate their grads with lancius_param_accumulate_grad instead
+ * of overwriting.
+ */
+lancius_param_t* lancius_module_add_tied_param(lancius_module_t* mod, const char* name, lancius_param_t* shared);
+/* p->grad[i] += src[i] (the tied-parameter gradient path). */
+void lancius_param_accumulate_grad(lancius_param_t* p, const double* src, size_t n);
 /* Allocates a zeroed non-trainable buffer. Returns its data or NULL. */
 double* lancius_module_add_buffer(lancius_module_t* mod, const char* name, size_t n);
 /* Find by qualified name "child/sub/param" (root module name excluded). */
