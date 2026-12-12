@@ -68,6 +68,9 @@ int lancius_decode_session_reset(lancius_decode_session* s);
  * untouched. Returns -1 for an out-of-range slot. */
 int lancius_decode_session_reset_at(lancius_decode_session* s, size_t index);
 
+/* Copy slot src's cached K/V into slot dst (beam branching). */
+int lancius_decode_session_copy_slot(lancius_decode_session* s, size_t dst, size_t src);
+
 /*
  * Feed one token at absolute position `pos` and write `vocab` logits.
  * `pos` must be < max_seq. Returns 0 on success, -1 with a thread-local
@@ -120,6 +123,27 @@ typedef struct {
 int lancius_decode_batched_logits_fn(void* ctx, const uint32_t* tokens,
                                      size_t stride, size_t n_tokens,
                                      size_t batch, double* logits_out);
+
+/*
+ * Beam search over a batched decode session. The session must have exactly
+ * 2 * beam_width slots (the two halves are the current and next beam sets,
+ * so branching a beam is a slot copy). EOS-terminated hypotheses are kept
+ * aside; the best raw cumulative log-probability wins at the end (no length
+ * normalization). Returns the prompt + generated sequence in out_tokens.
+ */
+typedef struct {
+    size_t beam_width;     /* >= 1; session batch must be 2 * this */
+    size_t max_new;
+    double temperature;    /* <= 0 means 1 (raw log-probs) */
+    uint32_t eos_token;
+    int has_eos;
+} lancius_beam_config_t;
+
+int lancius_generate_beam(lancius_decode_session* s,
+                          const uint32_t* prompt, size_t prompt_len,
+                          const lancius_beam_config_t* cfg,
+                          uint32_t* out_tokens, size_t out_cap, size_t* out_len,
+                          double* best_logprob);
 
 #ifdef __cplusplus
 }

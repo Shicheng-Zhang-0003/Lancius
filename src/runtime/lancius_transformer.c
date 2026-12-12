@@ -326,6 +326,43 @@ const void* lancius_kv_cache_v_buffer_at(const lancius_kv_cache* cache, size_t i
     return cache->v + index * cache->max_seq_len * cache->hidden_size;
 }
 
+int lancius_kv_cache_copy_at(lancius_kv_cache* dst, size_t dst_index,
+                             const lancius_kv_cache* src, size_t src_index) {
+    if (!dst || !src) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (dst_index >= dst->batch || src_index >= src->batch) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+    if (dst->n_heads != src->n_heads || dst->head_dim != src->head_dim ||
+        dst->max_seq_len != src->max_seq_len || dst->paged != src->paged ||
+        (dst->paged && dst->block_size != src->block_size)) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH);
+        return -1;
+    }
+    size_t len = src->seq_lens[src_index];
+    if (dst == src && dst_index == src_index) return 0;
+    if (lancius_kv_cache_reset_at(dst, dst_index) != 0) return -1;
+
+    if (!dst->paged) {
+        size_t base_d = dst_index * dst->max_seq_len * dst->hidden_size;
+        size_t base_s = src_index * src->max_seq_len * src->hidden_size;
+        memcpy(dst->k + base_d, src->k + base_s, len * dst->hidden_size * sizeof(double));
+        memcpy(dst->v + base_d, src->v + base_s, len * dst->hidden_size * sizeof(double));
+    } else {
+        size_t nblocks = (len + dst->block_size - 1) / dst->block_size;
+        for (size_t bi = 0; bi < nblocks; bi++) {
+            uint32_t sblk = src->block_table[src_index * src->blocks_per_seq + bi];
+            if (sblk == UINT32_MAX) break;
+            int dblk = paged_block_alloc(dst);
+            if (dblk < 0) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+            dst->block_table[dst_index * dst->blocks_per_seq + bi] = (uint32_t)dblk;
+            size_t off_d = (size_t)dblk * dst->block_size * dst->hidden_size;
+            size_t off_s = (size_t)sblk * src->block_size * src->hidden_size;
+            memcpy(dst->k + off_d, src->k + off_s, dst->block_size * dst->hidden_size * sizeof(double));
+            memcpy(dst->v + off_d, src->v + off_s, dst->block_size * dst->hidden_size * sizeof(double));
+        }
+    }
+    dst->seq_lens[dst_index] = len;
+    return 0;
+}
+
 int lancius_kv_cache_append_batched(
     lancius_kv_cache* cache,
     const void* k,
