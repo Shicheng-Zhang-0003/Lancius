@@ -363,6 +363,21 @@ from it through audited KV-cache decode. The exact boundary:
     The scheduler appends on prefill when `q_seq == kv_seq` and on decode
     when `q_seq == 1`; RoPE positions are taken from the cache during decode.
     `ATTENTION` and `GQA` share this contract (a GQA cache stores KV heads).
+-   The token-DFA grammar (`lancius_token_dfa`) is a dense [states, vocab]
+    table with a 64M-entry cap; it matches whole tokens, so a grammar must be
+    compiled to token ids offline. Dead-end states are errors, not stops.
+-   The layer library (`lancius_layers.h`) is graph composition only: it
+    owns no parameters and has no dropout, weight tying, or activation
+    checkpointing built in. Cross-MHA is the composed path (slower than a
+    fused kernel).
+-   `lancius_kl_rows` computes KL(softmax(p) || softmax(q)) as
+    sum p (log p - log q) using softmax-then-log, so it is finite only while
+    logit gaps stay in the underflow range; extreme logits can produce
+    0 * -inf. Rejection sampling (`lancius_rejection_sample`) draws and scores
+    candidates sequentially, single-threaded, with one sampler.
+-   Cross-attention is composed (`lancius_cross_attention_sdpa`): heads are
+    unrolled into separate matmul/softmax nodes at build time (capped at 256
+    heads), so it is slower and larger than a fused kernel would be.
 -   Fused masked attention (`lancius_attention_masked`) takes an additive
     [seq,seq] mask broadcast over heads, always combined with the causal mask
     (it is not a bidirectional mode), and `GQA` has no mask operand. A mask
