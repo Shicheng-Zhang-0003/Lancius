@@ -58,6 +58,32 @@ lancius_node* lancius_layer_transformer_block(lancius_graph* g, const lancius_no
                                               const lancius_node* w1, const lancius_node* w2,
                                               uint32_t n_heads);
 
+/*
+ * Grouped-query attention: x [S,D] -> [S,D] with hq query heads and hkv KV
+ * heads. wq is [D, hq*dh], wk/wv are [D, hkv*dh], wo is [hq*dh, D].
+ */
+lancius_node* lancius_layer_gqa(lancius_graph* g, const lancius_node* x,
+                                const lancius_node* wq, const lancius_node* wk,
+                                const lancius_node* wv, const lancius_node* wo,
+                                uint32_t n_heads_q, uint32_t n_heads_kv);
+
+/*
+ * Decoder layer with both attention kinds (pre-norm, residuals):
+ *   x + MHA(norm(x)); x2 + CrossMHA(norm(x2), memory); x3 + MLP(norm(x3)).
+ * memory is [Sm, D]; `mask` may be NULL or [S, Sm] additive.
+ */
+lancius_node* lancius_layer_decoder_block(lancius_graph* g, const lancius_node* x,
+                                          const lancius_node* memory,
+                                          const lancius_node* gamma1,
+                                          const lancius_node* wq, const lancius_node* wk,
+                                          const lancius_node* wv, const lancius_node* wo,
+                                          const lancius_node* gamma2,
+                                          const lancius_node* cwq, const lancius_node* cwk,
+                                          const lancius_node* cwv, const lancius_node* cwo,
+                                          const lancius_node* gamma3,
+                                          const lancius_node* w1, const lancius_node* w2,
+                                          uint32_t n_heads, const lancius_node* mask);
+
 #ifdef __cplusplus
 }
 #endif
