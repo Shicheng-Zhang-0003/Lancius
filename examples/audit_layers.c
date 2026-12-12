@@ -192,7 +192,9 @@ static double grad_max_rel(lancius_graph* g, lancius_node* loss, lancius_node* p
         param->runtime_data[i] = orig;
         if (!okp || !okm) { worst = 1e9; break; }
         double fd = (lp - lm) / (2.0 * eps);
-        double rel = fabs(ag[i] - fd) / (fabs(ag[i]) + fabs(fd) + 1e-10);
+        /* Scale-aware absolute metric: finite differences carry ~1e-10
+         * absolute noise, so a pure relative error explodes near zero. */
+        double rel = fabs(ag[i] - fd) / (1.0 + fabs(fd));
         if (rel > worst) worst = rel;
     }
     free(ag);
@@ -325,8 +327,8 @@ int main(void) {
             check(loss != NULL && f != NULL && ar != NULL, "block loss and schedule build");
             if (loss && f && ar) {
                 double rel = grad_max_rel(g, loss, WQ, f, ar);
-                check(rel >= 0.0 && rel < 2e-5, "block d/dWq matches central differences");
-                if (rel >= 2e-5) printf("        max relative error %.3e\n", rel);
+                check(rel >= 0.0 && rel < 1e-8, "block d/dWq matches central differences");
+                if (rel >= 1e-8) printf("        max scaled error %.3e\n", rel);
             }
             if (f) lancius_schedule_destroy(f);
             if (ar) lancius_arena_destroy(ar);
@@ -334,7 +336,91 @@ int main(void) {
         lancius_graph_destroy(g);
     }
 
-    /* ---- 4. contracts ---- */
+    /* ---- 4. GQA layer ---- */
+    {
+        lancius_graph* g = lancius_graph_create();
+        lancius_node* X = lancius_input(g, S, D);
+        lancius_node* WQ = lancius_input(g, D, D);
+        lancius_node* WK = lancius_input(g, D, 2);
+        lancius_node* WV = lancius_input(g, D, 2);
+        lancius_node* WO = lancius_input(g, D, D);
+        lancius_node* out = (X && WQ && WK && WV && WO)
+            ? lancius_layer_gqa(g, X, WQ, WK, WV, WO, 6, 2) : NULL;
+        check(out != NULL && out->shape[0] == S && out->shape[1] == D, "GQA layer preserves the shape");
+        if (out) {
+            lancius_node* loss = lancius_sum(g, out);
+            X->runtime_data = x; WQ->runtime_data = wq; WK->runtime_data = wk;
+            WV->runtime_data = wv; WO->runtime_data = wo;
+            lancius_schedule* f = lancius_ir_schedule(g);
+            lancius_arena* ar = lancius_arena_create(64 * 1024 * 1024);
+            if (loss && f && ar) {
+                double rel = grad_max_rel(g, loss, WQ, f, ar);
+                check(rel >= 0.0 && rel < 1e-8, "GQA layer d/dWq matches central differences");
+                if (rel >= 1e-8) printf("        max scaled error %.3e\n", rel);
+            } else {
+                check(0, "GQA layer schedules allocate");
+            }
+            if (f) lancius_schedule_destroy(f);
+            if (ar) lancius_arena_destroy(ar);
+        }
+        lancius_graph_destroy(g);
+    }
+
+    /* ---- 5. decoder block (self + cross + mlp) ---- */
+    {
+        enum { SM = 3 };
+        double mem[SM * D];
+        double cwq[D * D], cwk[D * D], cwv[D * D], cwo[D * D];
+        fill_rand(mem, SM * D, 21);
+        fill_rand(cwq, D * D, 22);
+        fill_rand(cwk, D * D, 23);
+        fill_rand(cwv, D * D, 24);
+        fill_rand(cwo, D * D, 25);
+        lancius_graph* g = lancius_graph_create();
+        lancius_node* X = lancius_input(g, S, D);
+        lancius_node* MEM = lancius_input(g, SM, D);
+        lancius_node* G1 = lancius_input(g, 1, D);
+        lancius_node* G2 = lancius_input(g, 1, D);
+        lancius_node* G3 = lancius_input(g, 1, D);
+        lancius_node* WQ = lancius_input(g, D, D);
+        lancius_node* WK = lancius_input(g, D, D);
+        lancius_node* WV = lancius_input(g, D, D);
+        lancius_node* WO = lancius_input(g, D, D);
+        lancius_node* CWQ = lancius_input(g, D, D);
+        lancius_node* CWK = lancius_input(g, D, D);
+        lancius_node* CWV = lancius_input(g, D, D);
+        lancius_node* CWO = lancius_input(g, D, D);
+        lancius_node* W1 = lancius_input(g, D, 8);
+        lancius_node* W2 = lancius_input(g, 8, D);
+        lancius_node* out = (X && MEM && G1 && G2 && G3 && WQ && WK && WV && WO &&
+                             CWQ && CWK && CWV && CWO && W1 && W2)
+            ? lancius_layer_decoder_block(g, X, MEM, G1, WQ, WK, WV, WO, G2,
+                                          CWQ, CWK, CWV, CWO, G3, W1, W2, H, NULL) : NULL;
+        check(out != NULL && out->shape[0] == S && out->shape[1] == D,
+              "decoder block preserves the shape");
+        if (out) {
+            lancius_node* loss = lancius_sum(g, out);
+            X->runtime_data = x; MEM->runtime_data = mem;
+            G1->runtime_data = gamma1; G2->runtime_data = gamma2; G3->runtime_data = gamma1;
+            WQ->runtime_data = wq; WK->runtime_data = wk; WV->runtime_data = wv; WO->runtime_data = wo;
+            CWQ->runtime_data = cwq; CWK->runtime_data = cwk; CWV->runtime_data = cwv; CWO->runtime_data = cwo;
+            W1->runtime_data = w1; W2->runtime_data = w2;
+            lancius_schedule* f = lancius_ir_schedule(g);
+            lancius_arena* ar = lancius_arena_create(64 * 1024 * 1024);
+            if (loss && f && ar) {
+                double rel = grad_max_rel(g, loss, CWQ, f, ar);
+                check(rel >= 0.0 && rel < 1e-8, "decoder block d/dCwq matches central differences");
+                if (rel >= 1e-8) printf("        max scaled error %.3e\n", rel);
+            } else {
+                check(0, "decoder block schedules allocate");
+            }
+            if (f) lancius_schedule_destroy(f);
+            if (ar) lancius_arena_destroy(ar);
+        }
+        lancius_graph_destroy(g);
+    }
+
+    /* ---- 6. contracts ---- */
     {
         lancius_graph* g = lancius_graph_create();
         lancius_node* X = lancius_input(g, S, 5); /* 5 is not divisible by H=3 */
