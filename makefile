@@ -131,6 +131,7 @@ $(eval $(call LINK,audit_checkpointing,examples/audit_checkpointing.c,-fopenmp -
 $(eval $(call LINK,audit_distributed,examples/audit_distributed.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_dynamic_shapes,examples/audit_dynamic_shapes.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_layers,examples/audit_layers.c,-fopenmp -lpthread))
+$(eval $(call LINK,train_grpo,examples/train_grpo.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_train_bwd,examples/audit_train_bwd.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_train_converge,examples/audit_train_converge.c,-fopenmp -lpthread))
 $(eval $(call LINK,bench_kernels,examples/bench_kernels.c,-fopenmp -lpthread))
@@ -185,7 +186,7 @@ BINS = $(addprefix $(BIN)/,lancius train_mnist train_cifar10 fuzz_lancius \
         audit_fault_injection audit_despot_probe train_verifier_head \
         distill_prm800k audit_train_lib audit_train_framework train_seq_copy trainlib_dump audit_sandbox \
         train_micromodel eval_verifier audit_sum_axis_nd audit_train_bwd \
-        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c compact_corpus audit_creation_ops train_generate train_text_lm train_create_judge audit_mixed_precision serve_lancius audit_checkpointing audit_distributed audit_dynamic_shapes audit_layers)
+        audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c compact_corpus audit_creation_ops train_generate train_text_lm train_create_judge audit_mixed_precision serve_lancius audit_checkpointing audit_distributed audit_dynamic_shapes audit_layers train_grpo)
 
 all: $(LIB) $(BINS)
 	@echo "build ready."
@@ -322,6 +323,7 @@ check: all
 	$(BIN)/train_generate
 	$(BIN)/train_text_lm
 	$(BIN)/train_create_judge
+	$(BIN)/train_grpo
 	$(BIN)/train_micromodel
 	$(BIN)/eval_verifier
 	python3 tools/audit/audit_text_pipeline.py
@@ -355,7 +357,7 @@ SAN_AUDITS = stress_test test_torture fuzz_lancius test_path_bg test_grad_check 
              audit_fault_injection audit_despot_probe audit_train_lib \
              audit_sum_axis_nd audit_train_bwd audit_train_converge \
              audit_sandbox audit_v7_hardening train_micromodel eval_verifier \
-             train_verifier_head audit_creation_ops train_text_lm train_create_judge
+             train_verifier_head audit_creation_ops train_text_lm train_create_judge train_grpo
 # Despot V9: distill_prm800k is standalone (no liblancius.a) so it is not part
 # of the instrumented-library gate; it runs under --selftest in make check.
 
