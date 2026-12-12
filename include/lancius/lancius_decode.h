@@ -28,6 +28,7 @@
 #include <stdint.h>
 
 #include "lancius/lancius_ir.h"
+#include "lancius/lancius_sampling.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -144,6 +145,44 @@ int lancius_generate_beam(lancius_decode_session* s,
                           const lancius_beam_config_t* cfg,
                           uint32_t* out_tokens, size_t out_cap, size_t* out_len,
                           double* best_logprob);
+
+/* Verifier-guided variant: every final hypothesis is scored by `value`
+ * (higher is better, e.g. a judge or value head) and the best one wins,
+ * instead of the raw LM score. best_logprob still reports the winner's LM
+ * score; best_value gets its value. */
+int lancius_generate_beam_ranked(lancius_decode_session* s,
+                                 const uint32_t* prompt, size_t prompt_len,
+                                 const lancius_beam_config_t* cfg,
+                                 lancius_score_fn value, void* value_ctx,
+                                 uint32_t* out_tokens, size_t out_cap, size_t* out_len,
+                                 double* best_logprob, double* best_value);
+
+/*
+ * MCTS over token sequences with a value model (PUCT / UCT).
+ *
+ * Each simulation selects a path from the root by PUCT, expands one child at
+ * the selected leaf (the highest-prior token not yet tried), evaluates it
+ * with `value` (the judge/value head: higher is better) and backs the value
+ * up. Paths are recomputed through the session each simulation (the tree
+ * stores no KV caches), so the search is memory-light: O(max_nodes) tree
+ * entries. After `simulations` the most-visited child chain is returned.
+ */
+typedef struct {
+    size_t simulations;   /* >= 1 */
+    size_t max_children;  /* per node, >= 1 */
+    size_t max_nodes;     /* tree capacity, >= 1 + max_children */
+    size_t max_new;       /* depth bound */
+    double c_puct;        /* exploration constant, e.g. 1.5 */
+    uint32_t eos_token;
+    int has_eos;
+} lancius_mcts_config_t;
+
+int lancius_generate_mcts(lancius_decode_session* s,
+                          const uint32_t* prompt, size_t prompt_len,
+                          const lancius_mcts_config_t* cfg,
+                          lancius_score_fn value, void* value_ctx,
+                          uint32_t* out_tokens, size_t out_cap, size_t* out_len,
+                          double* best_value);
 
 #ifdef __cplusplus
 }
