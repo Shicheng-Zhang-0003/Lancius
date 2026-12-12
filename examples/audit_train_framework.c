@@ -746,6 +746,54 @@ static void test_trainer_checkpoint(void) {
     unlink(tmpl);
 }
 
+static void test_weight_tying(void) {
+    printf("\n-- weight tying --\n");
+    lancius_module_t* m = lancius_module_create("tie");
+    CHECK("module created", m != NULL);
+    if (!m) return;
+    lancius_param_t* emb = lancius_module_add_param(m, "emb", 6, 1);
+    CHECK("owner param", emb != NULL && emb->data && emb->grad);
+    if (!emb) { lancius_module_destroy(m); return; }
+    fill_rand(emb->data, 6, 7);
+
+    lancius_param_t* head = lancius_module_add_tied_param(m, "head", emb);
+    CHECK("alias created", head != NULL && head->tied && !head->trainable);
+    CHECK("alias shares data and grad", head && head->data == emb->data && head->grad == emb->grad && head->n == emb->n);
+    CHECK("alias counted in the param list", m->nparams == 2);
+    CHECK("alias is not a trainable param", lancius_module_num_params(m) == 6);
+
+    double src[6] = {1, 2, 3, 4, 5, 6};
+    lancius_module_zero_grad(m);
+    lancius_param_accumulate_grad(head, src, 6);
+    CHECK("accumulate adds into the shared grad", emb->grad[0] == 1.0 && emb->grad[5] == 6.0);
+    lancius_param_accumulate_grad(emb, src, 6);
+    CHECK("both names accumulate", emb->grad[0] == 2.0);
+
+    lancius_module_scale_grads(m, 3.0);
+    CHECK("scaling applies once to the shared grad", emb->grad[0] == 6.0);
+
+    lancius_optimizer_t* opt = lancius_optimizer_create(LANC_OPT_SGD);
+    lancius_param_t* group[2] = {emb, head};
+    /* CHECK evaluates its condition twice, so never put a side effect in it. */
+    int add_rc = opt ? lancius_optimizer_add_group(opt, group, 2, 1.0, 0.0) : -1;
+    CHECK("optimizer accepts the group", add_rc == 0);
+    CHECK("optimizer skips the alias", opt && opt->ngroups == 1 && opt->groups[0].nparams == 1);
+
+    double before = emb->data[0];
+    if (opt) lancius_optimizer_step(opt, 0.1);
+    CHECK("owner was updated exactly once",
+          fabs(emb->data[0] - (before - 0.1 * 6.0)) < 1e-12);
+
+    lancius_param_t* only_tied[1] = {head};
+    lancius_clear_error();
+    int tied_rc = opt ? lancius_optimizer_add_group(opt, only_tied, 1, 1.0, 0.0) : -1;
+    CHECK("an all-alias group is rejected", tied_rc != 0);
+
+    if (opt) lancius_optimizer_destroy(opt);
+    /* ASan/LSan prove the shared buffers are freed exactly once. */
+    lancius_module_destroy(m);
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("  Lancius: TRAINING FRAMEWORK AUDIT\n");
@@ -760,6 +808,7 @@ int main(void) {
     test_optimizer_scheduler();
     test_dataset();
     test_trainer_checkpoint();
+    test_weight_tying();
     printf("\n============================================================\n");
     printf("  RESULT: %s (%d/%d checks)\n", FAILURES ? "FAIL" : "PASS", CHECKS - FAILURES, CHECKS);
     printf("============================================================\n");
