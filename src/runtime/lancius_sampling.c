@@ -438,3 +438,54 @@ int lancius_rejection_sample(lancius_sampler_t* s,
     free(cand);
     return 0;
 }
+
+int lancius_generate_majority(lancius_sampler_t* s,
+                              lancius_logits_fn logits_fn, void* ctx, size_t vocab,
+                              const uint32_t* prompt, size_t prompt_len,
+                              size_t max_new, const lancius_sample_config_t* cfg,
+                              uint32_t eos_token, int has_eos,
+                              lancius_answer_fn answer_of, void* answer_ctx,
+                              size_t n_samples,
+                              uint32_t* out_tokens, size_t out_cap, size_t* out_len,
+                              uint32_t* out_answer, size_t* out_votes) {
+    if (!s || !logits_fn || !answer_of || !out_tokens || !out_len || !out_answer || !out_votes) {
+        lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1;
+    }
+    if (n_samples == 0 || n_samples > 1024 || vocab == 0 || out_cap < prompt_len) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1;
+    }
+    uint32_t answers[1024];
+    size_t counts[1024];
+    size_t n_answers = 0;
+    uint32_t* cand = (uint32_t*)malloc(out_cap * sizeof(uint32_t));
+    if (!cand) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+
+    size_t best = 0;
+    for (size_t i = 0; i < n_samples; i++) {
+        size_t len = 0;
+        if (lancius_generate(s, logits_fn, ctx, vocab, prompt, prompt_len, max_new,
+                             cfg, eos_token, has_eos, cand, out_cap, &len) != 0) {
+            free(cand);
+            return -1;
+        }
+        uint32_t ans = 0;
+        if (answer_of(answer_ctx, cand, len, &ans) != 0) { free(cand); return -1; }
+        size_t slot = n_answers;
+        for (size_t a = 0; a < n_answers; a++) if (answers[a] == ans) { slot = a; break; }
+        if (slot == n_answers) { answers[n_answers] = ans; counts[n_answers] = 0; n_answers++; }
+        counts[slot]++;
+        if (counts[slot] > counts[best]) best = slot;
+        if (i == 0 || counts[slot] == counts[best]) {
+            /* Keep the first completion for the winning answer: on a tie the
+             * earliest answer wins, which `best` already encodes. */
+            if (answers[best] == ans) {
+                memcpy(out_tokens, cand, len * sizeof(uint32_t));
+                *out_len = len;
+            }
+        }
+    }
+    *out_answer = answers[best];
+    *out_votes = counts[best];
+    free(cand);
+    return 0;
+}
