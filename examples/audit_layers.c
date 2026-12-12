@@ -420,7 +420,106 @@ int main(void) {
         lancius_graph_destroy(g);
     }
 
-    /* ---- 6. contracts ---- */
+    /* ---- 6. parameter-owning layers ---- */
+    {
+        lancius_rng_t rng;
+        lancius_rng_seed(&rng, 123);
+        lancius_layer_config cfg_mha = {LANCIUS_LAYER_MHA, D, 0, H, 0, 1};
+        lancius_layer* lm = lancius_layer_create("mha", &cfg_mha, &rng);
+        check(lm != NULL, "MHA layer object creates");
+        if (lm) {
+            check(lancius_layer_kind_of(lm) == LANCIUS_LAYER_MHA, "layer reports its kind");
+            check(lancius_layer_num_params(lm) == 4 * D * D, "MHA layer owns 4*D*D params");
+            check(lancius_layer_module(lm) != NULL &&
+                  lancius_module_find_param(lancius_layer_module(lm), "wq") != NULL,
+                  "layer module exposes its params");
+
+            /* The object build must equal the function build with the same weights. */
+            lancius_graph* g1 = lancius_graph_create();
+            lancius_graph* g2 = lancius_graph_create();
+            lancius_node* X1 = lancius_input(g1, S, D);
+            lancius_node* X2 = lancius_input(g2, S, D);
+            lancius_node* o1 = X1 ? lancius_layer_forward(lm, g1, X1) : NULL;
+            lancius_module_t* lmod = lancius_layer_module(lm);
+            lancius_node* W[D] = {0};
+            lancius_node* WQ = NULL; lancius_node* WK = NULL; lancius_node* WV = NULL; lancius_node* WO = NULL;
+            (void)W;
+            lancius_param_t* pp;
+            if ((pp = lancius_module_find_param(lmod, "wq"))) { WQ = lancius_input(g2, D, D); if (WQ) lancius_node_bind_external(WQ, pp->data); }
+            if ((pp = lancius_module_find_param(lmod, "wk"))) { WK = lancius_input(g2, D, D); if (WK) lancius_node_bind_external(WK, pp->data); }
+            if ((pp = lancius_module_find_param(lmod, "wv"))) { WV = lancius_input(g2, D, D); if (WV) lancius_node_bind_external(WV, pp->data); }
+            if ((pp = lancius_module_find_param(lmod, "wo"))) { WO = lancius_input(g2, D, D); if (WO) lancius_node_bind_external(WO, pp->data); }
+            lancius_node* o2 = (X2 && WQ && WK && WV && WO)
+                ? lancius_layer_mha(g2, X2, WQ, WK, WV, WO, H) : NULL;
+            check(o1 != NULL && o2 != NULL, "both MHA builds succeed");
+            lancius_schedule* s1 = lancius_ir_schedule(g1);
+            lancius_schedule* s2 = lancius_ir_schedule(g2);
+            lancius_arena* a1 = lancius_arena_create(16 * 1024 * 1024);
+            lancius_arena* a2 = lancius_arena_create(16 * 1024 * 1024);
+            if (o1 && o2 && s1 && s2 && a1 && a2) {
+                X1->runtime_data = x;
+                X2->runtime_data = x;
+                double* d1 = NULL;
+                double* d2 = NULL;
+                int r1 = run_out(s1, a1, o1, &d1);
+                int r2 = run_out(s2, a2, o2, &d2);
+                check(r1 == 0 && r2 == 0, "both MHA graphs execute");
+                if (r1 == 0 && r2 == 0)
+                    check(memcmp(d1, d2, S * D * sizeof(double)) == 0,
+                          "layer object is bit-identical to the function build");
+                free(d1);
+                free(d2);
+            } else {
+                check(0, "MHA comparison schedules allocate");
+            }
+            if (s1) lancius_schedule_destroy(s1);
+            if (s2) lancius_schedule_destroy(s2);
+            if (a1) lancius_arena_destroy(a1);
+            if (a2) lancius_arena_destroy(a2);
+            lancius_graph_destroy(g1);
+            lancius_graph_destroy(g2);
+            lancius_layer_destroy(lm);
+        }
+
+        /* Param counts per kind. */
+        lancius_layer_config c1 = {LANCIUS_LAYER_RMSNORM, D, 0, H, 0, 1};
+        lancius_layer* l1 = lancius_layer_create("n", &c1, &rng);
+        check(l1 && lancius_layer_num_params(l1) == D, "RMSNorm layer owns D params");
+        if (l1) lancius_layer_destroy(l1);
+
+        lancius_layer_config c2 = {LANCIUS_LAYER_GQA, D, 0, 6, 2, 1};
+        lancius_layer* l2 = lancius_layer_create("gqa", &c2, &rng);
+        check(l2 && lancius_layer_num_params(l2) == D * D + 2 * D * 2 + D * D,
+              "GQA layer owns the KV-head-sized projections");
+        if (l2) lancius_layer_destroy(l2);
+
+        lancius_layer_config c3 = {LANCIUS_LAYER_DECODER_BLOCK, D, 8, H, 0, 1};
+        lancius_layer* l3 = lancius_layer_create("dec", &c3, &rng);
+        check(l3 && lancius_layer_num_params(l3) == 3 * D + 8 * D * D + 2 * D * 8,
+              "decoder block owns norms, both attention kinds and the MLP");
+        if (l3) {
+            lancius_graph* g3 = lancius_graph_create();
+            lancius_node* X3 = lancius_input(g3, S, D);
+            lancius_node* MEM = lancius_input(g3, 3, D);
+            lancius_node* o3 = (X3 && MEM) ? lancius_layer_forward_cond(l3, g3, X3, MEM, NULL) : NULL;
+            check(o3 != NULL && o3->shape[0] == S && o3->shape[1] == D,
+                  "decoder layer object builds forward_cond");
+            lancius_layer_config c4 = {LANCIUS_LAYER_MHA, D, 0, H, 0, 1};
+            lancius_clear_error();
+            check(lancius_layer_forward(l3, g3, X3) == NULL, "conditional layer rejects plain forward");
+            check(lancius_get_error() == LANCIUS_ERROR_INVALID_MODEL, "plain-forward error is INVALID_MODEL");
+            (void)c4;
+            lancius_graph_destroy(g3);
+            lancius_layer_destroy(l3);
+        }
+
+        lancius_clear_error();
+        lancius_layer_config bad = {LANCIUS_LAYER_MHA, D, 0, 4, 0, 1}; /* 4 does not divide 6 */
+        check(lancius_layer_create("bad", &bad, NULL) == NULL, "bad head count is rejected");
+        check(lancius_get_error() == LANCIUS_ERROR_INVALID_SHAPE, "bad layer config error is INVALID_SHAPE");
+    }
+
+    /* ---- 7. contracts ---- */
     {
         lancius_graph* g = lancius_graph_create();
         lancius_node* X = lancius_input(g, S, 5); /* 5 is not divisible by H=3 */
