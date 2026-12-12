@@ -87,7 +87,8 @@ lancius_module_t* lancius_module_create(const char* name) {
 void lancius_module_destroy(lancius_module_t* mod) {
     if (!mod) return;
     for (size_t i = 0; i < mod->nparams; i++) {
-        free(mod->params[i].name); free(mod->params[i].data); free(mod->params[i].grad);
+        free(mod->params[i].name);
+        if (!mod->params[i].tied) { free(mod->params[i].data); free(mod->params[i].grad); }
     }
     free(mod->params);
     for (size_t i = 0; i < mod->nbuffers; i++) { free(mod->buffers[i].name); free(mod->buffers[i].data); }
@@ -96,6 +97,37 @@ void lancius_module_destroy(lancius_module_t* mod) {
     free(mod->children);
     free(mod->name);
     free(mod);
+}
+
+lancius_param_t* lancius_module_add_tied_param(lancius_module_t* mod, const char* name, lancius_param_t* shared) {
+    if (!mod || !name || !shared) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (mod->nparams == mod->params_cap) {
+        size_t nc = mod->params_cap ? mod->params_cap * 2 : 4;
+        lancius_param_t* np = (lancius_param_t*)realloc(mod->params, nc * sizeof(*np));
+        if (!np) { lancius_set_error(LANCIUS_ERROR_OOM); return NULL; }
+        mod->params = np;
+        mod->params_cap = nc;
+    }
+    lancius_param_t* p = &mod->params[mod->nparams];
+    memset(p, 0, sizeof(*p));
+    size_t nl = strlen(name);
+    p->name = (char*)malloc(nl + 1);
+    if (!p->name) { lancius_set_error(LANCIUS_ERROR_OOM); return NULL; }
+    memcpy(p->name, name, nl + 1);
+    p->data = shared->data;
+    p->grad = shared->grad;
+    p->n = shared->n;
+    p->trainable = 0;
+    p->group = shared->group;
+    p->tied = 1;
+    mod->nparams++;
+    return p;
+}
+
+void lancius_param_accumulate_grad(lancius_param_t* p, const double* src, size_t n) {
+    if (!p || !src || !p->grad) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+    if (n != p->n) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return; }
+    for (size_t i = 0; i < n; i++) p->grad[i] += src[i];
 }
 
 lancius_module_t* lancius_module_add_child(lancius_module_t* parent, lancius_module_t* child) {
@@ -194,7 +226,7 @@ double* lancius_module_find_buffer(lancius_module_t* mod, const char* qualified_
 void lancius_module_zero_grad(lancius_module_t* mod) {
     if (!mod) return;
     for (size_t i = 0; i < mod->nparams; i++)
-        memset(mod->params[i].grad, 0, mod->params[i].n * sizeof(double));
+        if (!mod->params[i].tied) memset(mod->params[i].grad, 0, mod->params[i].n * sizeof(double));
     for (size_t c = 0; c < mod->nchildren; c++) lancius_module_zero_grad(mod->children[c]);
 }
 
@@ -265,6 +297,7 @@ static int flat_push(flat_list_t* L, const char* qualified, double* data, double
 static void flatten_rec(lancius_module_t* mod, const char* prefix, flat_list_t* L) {
     char buf[1024];
     for (size_t i = 0; i < mod->nparams; i++) {
+        if (mod->params[i].tied) continue;
         if (prefix[0]) snprintf(buf, sizeof(buf), "%s/%s", prefix, mod->params[i].name);
         else snprintf(buf, sizeof(buf), "%s", mod->params[i].name);
         flat_push(L, buf, mod->params[i].data, mod->params[i].grad, mod->params[i].n, 0,
@@ -419,17 +452,23 @@ int lancius_optimizer_add_group(lancius_optimizer_t* opt, lancius_param_t* const
         if (!nn) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
         opt->groups = nn; opt->groups_cap = nc;
     }
+    /* Tied aliases share their owner's storage: including one would apply
+     * the update twice (and double its optimizer state), so they are dropped. */
+    size_t real = 0;
+    for (size_t i = 0; i < nparams; i++) if (params[i] && !params[i]->tied) real++;
+    if (real == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
     lancius_param_group_t* g = &opt->groups[opt->ngroups];
     memset(g, 0, sizeof(*g));
-    g->params = (lancius_param_t**)malloc(nparams * sizeof(*g->params));
+    g->params = (lancius_param_t**)malloc(real * sizeof(*g->params));
     if (!g->params) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
-    size_t total = 0;
+    size_t total = 0, at = 0;
     for (size_t i = 0; i < nparams; i++) {
         if (!params[i] || !params[i]->data) { free(g->params); lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
-        g->params[i] = params[i];
+        if (params[i]->tied) continue;
+        g->params[at++] = params[i];
         total += params[i]->n;
     }
-    g->nparams = nparams; g->total_n = total;
+    g->nparams = real; g->total_n = total;
     g->lr_ratio = lr_ratio; g->wd = wd;
     g->momentum = 0.9; g->b1 = 0.9; g->b2 = 0.999; g->eps = 1e-8;
     if (opt->kind == LANC_OPT_SGDM || opt->kind == LANC_OPT_ADAM || opt->kind == LANC_OPT_ADAMW) {
@@ -776,8 +815,10 @@ void lancius_trainer_destroy(lancius_trainer_t* tr) { free(tr); }
 
 void lancius_module_scale_grads(lancius_module_t* mod, double f) {
     if (!mod) return;
-    for (size_t i = 0; i < mod->nparams; i++)
+    for (size_t i = 0; i < mod->nparams; i++) {
+        if (mod->params[i].tied) continue;
         for (size_t j = 0; j < mod->params[i].n; j++) mod->params[i].grad[j] *= f;
+    }
     for (size_t c = 0; c < mod->nchildren; c++) lancius_module_scale_grads(mod->children[c], f);
 }
 
