@@ -20,6 +20,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "lancius/lancius_tokenizer.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -62,6 +64,38 @@ size_t lancius_token_dfa_allowed(const lancius_token_dfa* dfa, uint32_t state);
  */
 int lancius_token_dfa_filter(void* ctx, const uint32_t* tokens, size_t n_tokens,
                              double* logits, size_t vocab);
+
+/*
+ * Character-level DFA: the source language a token DFA is compiled from.
+ * Transitions are over bytes (256 per state), UINT32_MAX = no transition.
+ */
+typedef struct lancius_char_dfa lancius_char_dfa;
+
+lancius_char_dfa* lancius_char_dfa_create(size_t n_states, uint32_t start_state);
+void lancius_char_dfa_destroy(lancius_char_dfa* dfa);
+size_t lancius_char_dfa_states(const lancius_char_dfa* dfa);
+uint32_t lancius_char_dfa_start(const lancius_char_dfa* dfa);
+int lancius_char_dfa_set_transition(lancius_char_dfa* dfa, uint32_t from, uint8_t byte, uint32_t to);
+/* All bytes in [begin, end) from `from` go to `to`. */
+int lancius_char_dfa_set_range(lancius_char_dfa* dfa, uint32_t from, uint8_t begin, uint8_t end, uint32_t to);
+int lancius_char_dfa_set_accept(lancius_char_dfa* dfa, uint32_t state, int accept);
+int lancius_char_dfa_accepts(const lancius_char_dfa* dfa, uint32_t state);
+
+/*
+ * Compile a character DFA against a tokenizer's vocabulary into a token DFA.
+ *
+ * A token-DFA state is the set of possible character states after its token
+ * sequence (token boundaries make the match nondeterministic). A token is
+ * allowed from a state when at least one member can consume all of its
+ * bytes; the state is accepting when any member is accepting.
+ *
+ * Returns NULL with a thread-local error when the state count would exceed
+ * max_states (the language is too large for the dense table), or when the
+ * tokenizer has a token longer than 1024 bytes.
+ */
+lancius_token_dfa* lancius_token_dfa_compile(const lancius_char_dfa* cd,
+                                             const lancius_tokenizer* tk,
+                                             size_t max_states);
 
 #ifdef __cplusplus
 }

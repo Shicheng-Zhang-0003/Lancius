@@ -51,6 +51,24 @@ int lancius_tokenizer_is_byte_level(const lancius_tokenizer* t) {
     return t ? t->byte_level : 0;
 }
 
+int lancius_tokenizer_token(const lancius_tokenizer* t, uint32_t id,
+                            char* buf, size_t cap, size_t* out_len) {
+    if (!t || !buf || !out_len) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (t->byte_level) {
+        if (id > 255) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
+        if (cap < 1) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+        buf[0] = (char)(unsigned char)id;
+        *out_len = 1;
+        return 0;
+    }
+    if ((size_t)id >= t->count) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
+    size_t len = t->len[id];
+    if (len > cap) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+    memcpy(buf, t->blob + t->off[id], len);
+    *out_len = len;
+    return 0;
+}
+
 /* FNV-1a over the token bytes. */
 static uint64_t hash_bytes(const char* p, size_t n) {
     uint64_t h = 1469598103934665603ull;
