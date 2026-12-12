@@ -200,6 +200,26 @@ int lancius_rejection_sample(lancius_sampler_t* s,
                              uint32_t* out_tokens, size_t stride, size_t max_accept,
                              size_t* out_lens, size_t* out_accepted);
 
+/*
+ * Self-consistency (majority vote): draw `n_samples` completions, extract a
+ * discrete answer from each with `answer_of` (e.g. the token after '='), and
+ * return the first completion whose answer is the most frequent one. Ties go
+ * to the answer that appeared first. *out_votes gets the winning count.
+ * n_samples is capped at 1024.
+ */
+typedef int (*lancius_answer_fn)(void* ctx, const uint32_t* tokens, size_t n_tokens,
+                                 uint32_t* answer);
+
+int lancius_generate_majority(lancius_sampler_t* s,
+                              lancius_logits_fn logits_fn, void* ctx, size_t vocab,
+                              const uint32_t* prompt, size_t prompt_len,
+                              size_t max_new, const lancius_sample_config_t* cfg,
+                              uint32_t eos_token, int has_eos,
+                              lancius_answer_fn answer_of, void* answer_ctx,
+                              size_t n_samples,
+                              uint32_t* out_tokens, size_t out_cap, size_t* out_len,
+                              uint32_t* out_answer, size_t* out_votes);
+
 #ifdef __cplusplus
 }
 #endif
