@@ -90,6 +90,39 @@ static int naive_attention_masked(double* out, const double* q, const double* k,
     return 0;
 }
 
+// Naive cross-attention: q [Tq,H,D] attends to kv [Sk,H,D] (no causal mask),
+// with an additive [Tq,Sk] mask broadcast over heads.
+static int naive_cross_attention(double* out, const double* q, const double* kv,
+                                 const double* mask, size_t tq, size_t sk, size_t h, size_t d) {
+    double* scores = (double*)malloc(sk * sizeof(double));
+    if (!scores) return -1;
+    double scale = 1.0 / sqrt((double)d);
+    for (size_t i = 0; i < tq; i++) {
+        for (size_t hh = 0; hh < h; hh++) {
+            double max_s = -INFINITY;
+            for (size_t j = 0; j < sk; j++) {
+                double s = 0.0;
+                for (size_t dd = 0; dd < d; dd++)
+                    s += q[(i * h + hh) * d + dd] * kv[(j * h + hh) * d + dd];
+                s *= scale;
+                if (mask) s += mask[i * sk + j];
+                scores[j] = s;
+                if (s > max_s) max_s = s;
+            }
+            double sum = 0.0;
+            for (size_t j = 0; j < sk; j++) { scores[j] = exp(scores[j] - max_s); sum += scores[j]; }
+            for (size_t j = 0; j < sk; j++) scores[j] /= sum;
+            for (size_t dd = 0; dd < d; dd++) {
+                double val = 0.0;
+                for (size_t j = 0; j < sk; j++) val += scores[j] * kv[(j * h + hh) * d + dd];
+                out[(i * h + hh) * d + dd] = val;
+            }
+        }
+    }
+    free(scores);
+    return 0;
+}
+
 static void clear_activations(lancius_graph* g) {
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* n = g->nodes[i];
@@ -268,7 +301,59 @@ static int audit_masked_attention(void) {
         lancius_graph_destroy(g3);
     }
 
-    if (fails == 0) printf("  ✅ masked attention: forward parity, fully-masked zeros, gradcheck, cache rejection, v2 round-trip\n");
+    /* Cross-attention from primitives: q [Tq,H,D] attends to kv [Sk,H,D]. */
+    {
+        enum { CTQ = 3, CSK = 5, CH = 2, CD = 3 };
+        double cq[CTQ * CH * CD], ckv[CSK * CH * CD], cmask[CTQ * CSK];
+        for (size_t i = 0; i < CTQ * CH * CD; i++) cq[i] = sin((double)i * 0.9);
+        for (size_t i = 0; i < CSK * CH * CD; i++) ckv[i] = cos((double)i * 0.4);
+        for (size_t i = 0; i < CTQ; i++)
+            for (size_t j = 0; j < CSK; j++)
+                cmask[i * CSK + j] = (j == 1 && i == 2) ? -INFINITY : 0.05 * (double)((i + j) % 3);
+
+        double cref[CTQ * CH * CD], cgot[CTQ * CH * CD];
+        if (naive_cross_attention(cref, cq, ckv, cmask, CTQ, CSK, CH, CD) != 0) {
+            printf("  ❌ cross-attention reference alloc\n");
+            fails++;
+        }
+        lancius_graph* gx = lancius_graph_create();
+        lancius_node* xq = lancius_input_3d(gx, CTQ, CH, CD);
+        lancius_node* xkv = lancius_input_3d(gx, CSK, CH, CD);
+        lancius_node* xm = lancius_input(gx, CTQ, CSK);
+        lancius_node* xa = (xq && xkv && xm) ? lancius_cross_attention_sdpa(gx, xq, xkv, xkv, xm) : NULL;
+        lancius_schedule* xs = lancius_ir_schedule(gx);
+        lancius_arena* xar = lancius_arena_create(16 * 1024 * 1024);
+        if (!xa || !xs || !xar) {
+            printf("  ❌ cross-attention graph builds\n");
+            fails++;
+        } else {
+            xq->runtime_data = cq;
+            xkv->runtime_data = ckv;
+            xm->runtime_data = cmask;
+            lancius_clear_error();
+            lancius_schedule_execute(xs, xar);
+            if (lancius_get_error() != LANCIUS_ERROR_OK) {
+                printf("  ❌ cross-attention executes (%s)\n", lancius_error_string(lancius_get_error()));
+                fails++;
+            } else {
+                memcpy(cgot, xa->runtime_data, sizeof(cgot));
+                double worst = 0.0;
+                for (size_t i = 0; i < CTQ * CH * CD; i++) {
+                    double dd = fabs(cref[i] - cgot[i]);
+                    if (dd > worst) worst = dd;
+                }
+                if (!(worst < 1e-12)) {
+                    printf("  ❌ cross-attention parity (max diff %e)\n", worst);
+                    fails++;
+                }
+            }
+        }
+        if (xs) lancius_schedule_destroy(xs);
+        if (xar) lancius_arena_destroy(xar);
+        lancius_graph_destroy(gx);
+    }
+
+    if (fails == 0) printf("  ✅ masked attention: forward parity, fully-masked zeros, gradcheck, cache rejection, v2 round-trip, cross-attention\n");
     return fails;
 }
 
