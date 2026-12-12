@@ -114,6 +114,43 @@ without one-hot targets:
   negative control). Loss and every gradient are bit-identical to plain
   autodiff; the planned peak on the 64-layer audit model drops to 0.52x
   (ASAP control: 1.01x).
+- Per-row NLL and advantage-weighted CE (policy/ranking primitive):
+  `CE_TOKENS_ROWS` (77) returns [R,1] negative log-likelihoods (0 for
+  ignored rows) and `CE_TOKENS_ROWS_BWD` (78) is its VJP
+  `(softmax - onehot) * grad_rows[r]`; both are wired through the registry,
+  scheduler, autodiff, v2 serialization and shape propagation.
+  `lancius_advantage_ce` composes them into `mean_r(A_r * nll_r)`, the
+  GRPO/PPO-style objective (no separate RL engine needed). Audited against
+  closed forms, central differences, ignored rows and OOV ids.
+- Grammar-constrained decoding (`lancius_grammar.h`): a token-level DFA
+  (dense transition table with a hard size bound) exposed as a
+  `lancius_logits_filter_fn`. The filter recomputes the state from the token
+  history each call and masks disallowed tokens with -INFINITY; a history
+  that left the DFA or a dead-end state fails loud. Audited on the language
+  a+ b* c EOS*: the grammar forces a valid sequence even when the model
+  prefers an invalid token, and invalid histories are rejected.
+- Reusable layers (`lancius_layers.h`): causal multi-head self-attention,
+  cross multi-head attention (separate K/V projections), an MLP block, and a
+  pre-norm transformer block with residuals - all composed from IR
+  primitives with inferred reshapes, so they follow respecialized shapes.
+  Audited against naive multi-head references, with a central-difference
+  gradient check on the block.
+- Beam search (`lancius_generate_beam`): batched decode session with
+  2 * beam_width slots (current/next halves), per-slot KV-cache copies
+  (`lancius_kv_cache_copy_at`, `lancius_decode_session_copy_slot`), EOS
+  hypotheses kept aside, and the best raw cumulative log-probability
+  returned. Audited against exhaustive enumeration of the same model.
+- Policy-training helpers: `lancius_kl_rows` (per-row KL between policy and
+  reference logits, [R,1], the reference term of a GRPO/PPO objective) and
+  `lancius_rejection_sample` (STaR-style: draw N completions, score them,
+  keep up to M passing a threshold, packed with their lengths). Both are
+  audited: KL against its closed form plus a central-difference gradient
+  check, rejection sampling for acceptance limits, scoring count and
+  first-candidate determinism.
+- Cross-attention from primitives: `lancius_cross_attention_sdpa(q [Tq,H,D],
+  kv [Sk,H,D], mask [Tq,Sk])` unrolls heads over the existing batched matmul
+  and softmax VJPs, giving encoder-decoder conditioning without a new op.
+  Parity-checked against a naive reference.
 - Masked fused attention: `lancius_attention_masked` adds an optional
   additive [seq,seq] mask operand to the fused causal ATTENTION op, forward
   and backward. -INFINITY fully masks a position, and a fully masked row now
