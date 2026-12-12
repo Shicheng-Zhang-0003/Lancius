@@ -16,6 +16,7 @@
  *  12. judge losses (BCE-with-logits, margin ranking) forward + gradient
  *  13. batched KV-cache decode (per-sequence lengths + session parity)
  *  14. paged KV cache (block pool parity, slot reset, overflow)
+ *  15. per-row NLL + advantage-weighted CE (forward + gradient)
  *
  * Exit 0 iff every check passes.
  */
@@ -88,9 +89,9 @@ static int run_loss(lancius_schedule* sched, lancius_arena* scratch, lancius_nod
 
 /* -------------------- 1. registry -------------------- */
 static void audit_registry(void) {
-    printf("[1/14] op registry\n");
+    printf("[1/15] op registry\n");
     size_t n = lancius_op_registry_count();
-    check(n == (size_t)LANCIUS_OP_WHERE + 1, "registry covers every enum id");
+    check(n == (size_t)LANCIUS_OP_CE_TOKENS_ROWS_BWD + 1, "registry covers every enum id");
 
     for (size_t i = 0; i < n; i++) {
         const lancius_op_info* info = lancius_op_info_get((lancius_opcode)i);
@@ -107,18 +108,20 @@ static void audit_registry(void) {
         check(!(bw && persist), "no op is both backward and persistable");
         check(!(bw && diff), "no backward op claims its own VJP");
         if (persist) {
-            check((uint32_t)i <= (uint32_t)LANCIUS_MODEL_OP_WHERE, "persistable op has a model-format id");
+            check((uint32_t)i <= (uint32_t)LANCIUS_MODEL_OP_CE_TOKENS_ROWS, "persistable op has a model-format id");
         }
     }
     check(lancius_op_is_backward(LANCIUS_OP_CE_TOKENS_BWD), "CE_TOKENS_BWD is backward");
     check(lancius_op_is_differentiable(LANCIUS_OP_CE_TOKENS), "CE_TOKENS is differentiable");
     check(lancius_op_is_differentiable(LANCIUS_OP_WHERE), "WHERE is differentiable");
+    check(lancius_op_is_differentiable(LANCIUS_OP_CE_TOKENS_ROWS), "CE_TOKENS_ROWS is differentiable");
+    check(lancius_op_is_backward(LANCIUS_OP_CE_TOKENS_ROWS_BWD), "CE_TOKENS_ROWS_BWD is backward");
     check(strcmp(lancius_op_name(LANCIUS_OP_CE_TOKENS), "ce_tokens") == 0, "name lookup works");
 }
 
 /* -------------------- 2/3. sparse CE -------------------- */
 static void audit_ce_tokens(void) {
-    printf("[2/14] sparse token cross-entropy (forward)\n");
+    printf("[2/15] sparse token cross-entropy (forward)\n");
     enum { R = 4, C = 5 };
     const double logits_data[R * C] = {
          0.2, -0.4,  1.1,  0.3, -0.7,
@@ -176,7 +179,7 @@ static void audit_ce_tokens(void) {
 }
 
 static void audit_ce_tokens_grad(void) {
-    printf("[3/14] sparse token cross-entropy (gradient)\n");
+    printf("[3/15] sparse token cross-entropy (gradient)\n");
     enum { R = 3, C = 4 };
     const double ids_data[R] = {1.0, kIgnore, 3.0};
     double x_data[R * C] = {
@@ -291,7 +294,7 @@ static void audit_ce_tokens_grad(void) {
 
 /* -------------------- 4. WHERE -------------------- */
 static void audit_where(void) {
-    printf("[4/14] WHERE forward + VJP\n");
+    printf("[4/15] WHERE forward + VJP\n");
     enum { R = 2, C = 3 };
     const double cond_data[R * C] = {1, 0, 1, 1, 0, 0};
     const double a_data[R * C] = {1, 2, 3, 4, 5, 6};
@@ -370,7 +373,7 @@ static void audit_where(void) {
 
 /* -------------------- 5. sampling -------------------- */
 static void audit_sampling(void) {
-    printf("[5/14] sampling contracts\n");
+    printf("[5/15] sampling contracts\n");
     const double logits[4] = {0.1, 2.0, -1.0, 0.5};
     uint32_t tok = 999;
     check(lancius_sample_argmax(logits, 4, &tok) == 0 && tok == 1, "argmax picks the max");
@@ -522,6 +525,17 @@ static int toy_logits(void* ctx, const uint32_t* tokens, size_t n_tokens, double
     return 0;
 }
 
+/* Token preferences for the DFA test: c > b > a > EOS > x. */
+static int grammar_logits(void* ctx, const uint32_t* tokens, size_t n_tokens, double* out) {
+    (void)ctx; (void)tokens; (void)n_tokens;
+    out[0] = 1.0;  /* a */
+    out[1] = 2.0;  /* b */
+    out[2] = 3.0;  /* c */
+    out[3] = 0.0;  /* EOS */
+    out[4] = -1.0; /* x */
+    return 0;
+}
+
 typedef struct {
     uint32_t allow_mask; /* bit i set = token i allowed */
     int abort;
@@ -578,7 +592,7 @@ static int stream_cb(void* ctx, uint32_t token, size_t index) {
 }
 
 static void audit_generate(void) {
-    printf("[6/14] generation loop\n");
+    printf("[6/15] generation loop\n");
     lancius_sampler_t s;
     lancius_sampler_seed(&s, 42);
     lancius_sample_config_t greedy = {0.0, 0, 1.0, 1.0, 0.0, 0.0, 0.0};
@@ -631,6 +645,112 @@ static void audit_generate(void) {
                                       stream_cb, &sc, out, 8, &out_len) == 0 &&
               sc.n == 4 && out_len == 6,
               "stream without stop emits every token");
+
+    /* DFA-constrained decoding: the token language a+ b* c EOS*. */
+    {
+        enum { NA = 0, N1 = 1, N2 = 2, NDONE = 3, NST = 4, GV = 5 };
+        /* vocab: 0='a' 1='b' 2='c' 3=EOS 4='x' */
+        uint32_t accept[1] = {NDONE};
+        lancius_token_dfa* dfa = lancius_token_dfa_create(NST, GV, NA, accept, 1);
+        check(dfa != NULL, "token DFA creates");
+        if (dfa) {
+            check(lancius_token_dfa_set_transition(dfa, NA, 0, N1) == 0 &&
+                  lancius_token_dfa_set_transition(dfa, N1, 0, N1) == 0 &&
+                  lancius_token_dfa_set_transition(dfa, N1, 1, N2) == 0 &&
+                  lancius_token_dfa_set_transition(dfa, N2, 1, N2) == 0 &&
+                  lancius_token_dfa_set_transition(dfa, N1, 2, NDONE) == 0 &&
+                  lancius_token_dfa_set_transition(dfa, N2, 2, NDONE) == 0 &&
+                  lancius_token_dfa_set_transition(dfa, NDONE, 3, NDONE) == 0,
+                  "DFA transitions defined");
+            check(lancius_token_dfa_allowed(dfa, NA) == 1, "the start state allows only 'a'");
+            check(lancius_token_dfa_n_states(dfa) == NST && lancius_token_dfa_vocab(dfa) == GV,
+                  "DFA geometry accessors");
+
+            double lg[GV] = {1, 1, 1, 1, 1};
+            check(lancius_token_dfa_filter(dfa, NULL, 0, lg, GV) == 0 &&
+                  lg[0] == 1.0 && lg[1] == -INFINITY && lg[3] == -INFINITY,
+                  "filter masks tokens with no transition");
+            uint32_t st = 0;
+            check(lancius_token_dfa_state(dfa, (uint32_t[]){0, 1, 2}, 3, &st) == 0 && st == NDONE,
+                  "state walks the history");
+            check(lancius_token_dfa_is_accept(dfa, NDONE) == 1 &&
+                  lancius_token_dfa_is_accept(dfa, N1) == 0, "accept states");
+
+            double lg2[GV] = {0, 0, 0, 0, 0};
+            lancius_clear_error();
+            check(lancius_token_dfa_filter(dfa, (uint32_t[]){1}, 1, lg2, GV) != 0,
+                  "a history that left the DFA is rejected");
+            check(lancius_get_error() == LANCIUS_ERROR_INVALID_MODEL,
+                  "invalid history error is INVALID_MODEL");
+
+            /* Greedy generation prefers c > b > a > eos > x, so the grammar
+             * forces a, c, eos even though b would win unconstrained. */
+            lancius_sampler_t sd;
+            lancius_sampler_seed(&sd, 17);
+            lancius_sample_config_t greedy = {0.0, 0, 1.0, 1.0, 0.0, 0.0, 0.0};
+            uint32_t seq_out[10];
+            size_t sl = 0;
+            calls = 0;
+            check(lancius_generate_constrained(&sd, grammar_logits, &calls,
+                                               lancius_token_dfa_filter, dfa, GV,
+                                               NULL, 0, 6, &greedy, 3, 1,
+                                               NULL, NULL, seq_out, 10, &sl) == 0,
+                  "DFA-constrained generation runs");
+            check(sl == 3 && seq_out[0] == 0 && seq_out[1] == 2 && seq_out[2] == 3,
+                  "the grammar forces a c EOS");
+
+            lancius_token_dfa_destroy(dfa);
+        }
+
+        /* A dead-end state fails loud instead of sampling an all-masked row. */
+        lancius_token_dfa* dead = lancius_token_dfa_create(1, 3, 0, NULL, 0);
+        check(dead != NULL, "dead-end DFA creates");
+        if (dead) {
+            double dl[3] = {0, 0, 0};
+            lancius_clear_error();
+            check(lancius_token_dfa_filter(dead, NULL, 0, dl, 3) != 0, "dead end is rejected");
+            check(lancius_get_error() == LANCIUS_ERROR_INVALID_MODEL, "dead end error is INVALID_MODEL");
+            lancius_token_dfa_destroy(dead);
+        }
+        lancius_clear_error();
+        check(lancius_token_dfa_create((size_t)1 << 40, 2, 0, NULL, 0) == NULL, "oversized DFA is rejected");
+        check(lancius_get_error() == LANCIUS_ERROR_LIMIT, "oversized DFA error is LIMIT");
+    }
+
+    /* Rejection sampling: accept up to max_accept passing candidates. */
+    {
+        enum { STRIDE = 8, NACC = 3 };
+        uint32_t acc[NACC][STRIDE];
+        size_t acc_len[NACC];
+        size_t nacc = 0;
+        score_ctx_t rs = {0};
+        lancius_sample_config_t full = {1.0, 0, 1.0, 1.0, 0.0, 0.0, 0.0};
+        lancius_sampler_t sr;
+        lancius_sampler_seed(&sr, 31);
+        calls = 0;
+        check(lancius_rejection_sample(&sr, toy_logits, &calls, 5, NULL, 0, 4, &full,
+                                       0, 0, sum_score, &rs, 5, 0.0,
+                                       &acc[0][0], STRIDE, NACC, acc_len, &nacc) == 0,
+              "rejection sampling runs");
+        check(nacc == NACC && rs.calls == NACC, "keeps max_accept candidates and stops scoring");
+        check(acc_len[0] == 4 && acc[0][0] == 0 && acc[0][1] == 1, "accepted sequence is the generated one");
+
+        lancius_sampler_t ss;
+        lancius_sampler_seed(&ss, 31);
+        uint32_t solo[STRIDE];
+        size_t solo_len = 0;
+        check(lancius_generate(&ss, toy_logits, &calls, 5, NULL, 0, 4, &full,
+                               0, 0, solo, STRIDE, &solo_len) == 0 &&
+              solo_len == acc_len[0] && memcmp(solo, acc[0], solo_len * sizeof(uint32_t)) == 0,
+              "first accepted candidate equals a standalone draw");
+
+        nacc = 99;
+        lancius_sampler_seed(&sr, 5);
+        check(lancius_rejection_sample(&sr, toy_logits, &calls, 5, NULL, 0, 4, &full,
+                                       0, 0, sum_score, &rs, 5, 1e9,
+                                       &acc[0][0], STRIDE, NACC, acc_len, &nacc) == 0 && nacc == 0,
+              "a high threshold rejects everything");
+    }
     }
 
     /* Constrained generation: the filter owns the admissible token set. */
@@ -703,7 +823,7 @@ static void fill_rand(double* p, size_t n, unsigned seed) {
 }
 
 static void audit_kv_cache(void) {
-    printf("[7/14] KV-cache prefill + decode parity\n");
+    printf("[7/15] KV-cache prefill + decode parity\n");
     enum { HEADS = 2, DIM = 4, PROMPT = 3 };
 
     double q3[PROMPT * HEADS * DIM], k3[PROMPT * HEADS * DIM], v3[PROMPT * HEADS * DIM];
@@ -1005,7 +1125,7 @@ static void audit_kv_cache(void) {
 
 /* -------------------- 8. v2 serialization round-trip -------------------- */
 static void audit_serialize_new_ops(void) {
-    printf("[8/14] v2 serialization round-trip\n");
+    printf("[8/15] v2 serialization round-trip\n");
     enum { R = 3, C = 4 };
     const double logits_data[R * C] = {
          0.2, -0.1,  0.7,  0.0,
@@ -1104,7 +1224,7 @@ static void audit_serialize_new_ops(void) {
 
 /* -------------------- 9. decode session -------------------- */
 static void audit_decode_session(void) {
-    printf("[9/14] decode session introspection\n");
+    printf("[9/15] decode session introspection\n");
     enum { DV = 6, DD = 4, DP = 3 };
     double emb[DV * DD], posw[DP * DD], head[DD * DV];
     for (int i = 0; i < DV * DD; i++) emb[i] = 0.01 * (i + 1);
@@ -1380,7 +1500,7 @@ static void write_bytes_file(const char* path, const char* bytes, size_t n) {
 }
 
 static void audit_tokenizer(void) {
-    printf("[10/14] tokenizer\n");
+    printf("[10/15] tokenizer\n");
     const char* path = "/tmp/audit_tokenizer_vocab.txt";
 
     lancius_tokenizer* bt = lancius_tokenizer_byte_level();
@@ -1480,7 +1600,7 @@ static void write_st_raw(const char* path, const char* json, const void* data, s
 }
 
 static void audit_safetensors(void) {
-    printf("[11/14] safetensors read/write\n");
+    printf("[11/15] safetensors read/write\n");
     const char* path = "/tmp/audit_st.safetensors";
     const char* bad = "/tmp/audit_st_bad.safetensors";
 
@@ -1711,7 +1831,7 @@ static double loss_grad_max_rel(lancius_graph* g, lancius_node* loss, lancius_no
 }
 
 static void audit_judge_losses(void) {
-    printf("[12/14] judge losses (BCE-with-logits + margin ranking)\n");
+    printf("[12/15] judge losses (BCE-with-logits + margin ranking)\n");
     double x_data[4] = {0.3, -0.7, 1.1, 0.2};
     double w_data[4] = {0.5, -0.3, 0.2, 0.8};
     double y_data[4] = {1.0, 0.0, 1.0, 0.0};
@@ -1796,6 +1916,91 @@ static void audit_judge_losses(void) {
     free(Y->runtime_data);
     free(Z->runtime_data);
     lancius_graph_destroy(g);
+
+    /* KL rows: closed form per row, then a gradient check. */
+    {
+        enum { KR = 2, KC = 4 };
+        const double p_data[KR * KC] = {0.5, -0.2, 1.0, 0.3, -0.7, 0.4, 0.2, 0.9};
+        const double q_data[KR * KC] = {0.1, 0.3, -0.4, 0.8, 0.6, -0.5, 0.2, 0.0};
+        lancius_graph* gk = lancius_graph_create();
+        lancius_node* P = lancius_input(gk, KR, KC);
+        lancius_node* Q = lancius_input(gk, KR, KC);
+        lancius_node* kl = (P && Q) ? lancius_kl_rows(gk, P, Q) : NULL;
+        check(kl != NULL && kl->ndim == 2 && kl->shape[0] == KR && kl->shape[1] == 1,
+              "KL rows builds [R,1]");
+        if (kl) {
+            P->runtime_data = (double*)malloc(sizeof(p_data));
+            Q->runtime_data = (double*)malloc(sizeof(q_data));
+            memcpy(P->runtime_data, p_data, sizeof(p_data));
+            memcpy(Q->runtime_data, q_data, sizeof(q_data));
+            lancius_schedule* sk = lancius_ir_schedule(gk);
+            lancius_arena* ak = lancius_arena_create(16 * 1024 * 1024);
+            check(sk && ak, "KL schedule allocates");
+            if (sk && ak) {
+                double ignored = 0.0;
+                check(run_loss(sk, ak, kl, &ignored) == 0, "KL rows executes");
+                int ok = 1;
+                for (int r = 0; r < KR; r++) {
+                    double mp = -INFINITY, mq = -INFINITY;
+                    for (int c = 0; c < KC; c++) {
+                        if (p_data[r * KC + c] > mp) mp = p_data[r * KC + c];
+                        if (q_data[r * KC + c] > mq) mq = q_data[r * KC + c];
+                    }
+                    double sp = 0.0, sq = 0.0;
+                    for (int c = 0; c < KC; c++) {
+                        sp += exp(p_data[r * KC + c] - mp);
+                        sq += exp(q_data[r * KC + c] - mq);
+                    }
+                    double want = 0.0;
+                    for (int c = 0; c < KC; c++) {
+                        double lp = (p_data[r * KC + c] - mp) - log(sp);
+                        double lq = (q_data[r * KC + c] - mq) - log(sq);
+                        want += exp(lp) * (lp - lq);
+                    }
+                    if (fabs(kl->runtime_data[r] - want) > 1e-13 * (1.0 + fabs(want))) ok = 0;
+                }
+                check(ok, "KL rows matches sum p (log p - log q)");
+            }
+            if (sk) lancius_schedule_destroy(sk);
+            if (ak) lancius_arena_destroy(ak);
+            free(P->runtime_data);
+            free(Q->runtime_data);
+        }
+        lancius_graph_destroy(gk);
+    }
+
+    /* KL gradient through a matmul parameter. */
+    {
+        enum { KR = 2, KC = 4, KD = 3 };
+        double x_data[KR * KD], w_data[KD * KC], q2_data[KR * KC];
+        fill_rand(x_data, KR * KD, 411);
+        fill_rand(w_data, KD * KC, 412);
+        fill_rand(q2_data, KR * KC, 413);
+        lancius_graph* gg = lancius_graph_create();
+        lancius_node* X = lancius_input(gg, KR, KD);
+        lancius_node* W = lancius_input(gg, KD, KC);
+        lancius_node* Q = lancius_input(gg, KR, KC);
+        lancius_node* lg = (X && W) ? lancius_matmul(gg, X, W) : NULL;
+        lancius_node* kl = (lg && Q) ? lancius_kl_rows(gg, lg, Q) : NULL;
+        lancius_node* loss = kl ? lancius_sum(gg, kl) : NULL;
+        check(loss != NULL, "KL grad graph builds");
+        if (loss) {
+            X->runtime_data = x_data;
+            W->runtime_data = w_data;
+            Q->runtime_data = q2_data;
+            lancius_schedule* f2 = lancius_ir_schedule(gg);
+            lancius_arena* a2 = lancius_arena_create(16 * 1024 * 1024);
+            check(f2 && a2, "KL grad schedules allocate");
+            if (f2 && a2) {
+                double rel = loss_grad_max_rel(gg, loss, W, f2, a2);
+                check(rel >= 0.0 && rel < 2e-5, "KL analytic grad matches central differences");
+                if (rel >= 2e-5) printf("        max relative error %.3e\n", rel);
+            }
+            if (f2) lancius_schedule_destroy(f2);
+            if (a2) lancius_arena_destroy(a2);
+        }
+        lancius_graph_destroy(gg);
+    }
 }
 
 /* -------------------- 13. batched KV-cache decode -------------------- */
@@ -1839,7 +2044,7 @@ static void destroy_batch_fixture(batch_fixture* r) {
 }
 
 static void audit_batched_decode(void) {
-    printf("[13/14] batched KV-cache decode\n");
+    printf("[13/15] batched KV-cache decode\n");
     enum { H = 2, D = 4, B = 3, MAXS = 8 };
     const size_t HD = H * D;
 
@@ -2038,6 +2243,79 @@ static void audit_batched_decode(void) {
         for (size_t b = 0; b < B; b++) destroy_batch_fixture(&refs[b]);
         destroy_batch_fixture(&batched);
     }
+
+    /* Beam search against exhaustive enumeration of the same model. The
+     * fixture keeps a real attention cache, so branching exercises the cache
+     * copies. Width 4 over two steps is exact: the global best pair is always
+     * in the top-4 of its second step. */
+    {
+        enum { BV = 4, BD = 4, BP = 8, BW = 4 };
+        double emb[BV * BD], posw[BP * BD], head[BD * BV];
+        fill_rand(emb, BV * BD, 501);
+        fill_rand(posw, BP * BD, 502);
+        fill_rand(head, BD * BV, 503);
+
+        batch_fixture bf;
+        int ok = (build_batch_fixture(&bf, 2 * BW, BV, BP, 1, BD, emb, posw, head) == 0);
+        check(ok, "beam fixture builds (batch 2*width)");
+
+        if (ok) {
+            uint32_t prompt = 2;
+            enum { STEPS = 2 };
+            double best_ref = -INFINITY;
+            uint32_t ref_seq[STEPS] = {0, 0};
+
+            /* Enumerate every continuation with the session itself. */
+            for (uint32_t t1 = 0; t1 < BV; t1++)
+                for (uint32_t t2 = 0; t2 < BV; t2++) {
+                    uint32_t cand[STEPS] = {t1, t2};
+                    double sc = 0.0;
+                    int good = 1;
+                    if (lancius_decode_session_reset(bf.sess) != 0) good = 0;
+                    for (int t = 0; good && t <= STEPS; t++) {
+                        uint32_t tok[2 * BW];
+                        size_t pos[2 * BW];
+                        for (size_t b = 0; b < 2 * BW; b++) { tok[b] = 0; pos[b] = 0; }
+                        tok[0] = (t == 0) ? prompt : cand[t - 1];
+                        pos[0] = (size_t)t;
+                        double lg[2 * BW * BV];
+                        if (lancius_decode_session_step_batched(bf.sess, tok, pos, lg) != 0) { good = 0; break; }
+                        if (t == STEPS) break;
+                        double m = lg[0];
+                        for (int v = 1; v < BV; v++) if (lg[v] > m) m = lg[v];
+                        double sum = 0.0;
+                        for (int v = 0; v < BV; v++) sum += exp(lg[v] - m);
+                        sc += (lg[cand[t]] - m) - log(sum);
+                    }
+                    if (good && sc > best_ref) {
+                        best_ref = sc;
+                        ref_seq[0] = t1;
+                        ref_seq[1] = t2;
+                    }
+                }
+
+            lancius_beam_config_t bc = {BW, STEPS, 0.0, 0, 0};
+            uint32_t out[8];
+            size_t out_len = 0;
+            double best_lp = 0.0;
+            check(lancius_generate_beam(bf.sess, &prompt, 1, &bc, out, 8, &out_len, &best_lp) == 0,
+                  "beam search runs");
+            check(out_len == 1 + STEPS && out[0] == prompt, "beam output is prompt + new tokens");
+            check(fabs(best_lp - best_ref) < 1e-12, "beam finds the enumerated best log-prob");
+            if (out_len == 3) {
+                check(out[1] == ref_seq[0] && out[2] == ref_seq[1],
+                      "beam returns the best sequence (no score ties expected)");
+            }
+
+            lancius_beam_config_t bad = {BW + 1, STEPS, 0.0, 0, 0};
+            lancius_clear_error();
+            check(lancius_generate_beam(bf.sess, &prompt, 1, &bad, out, 8, &out_len, &best_lp) != 0,
+                  "beam rejects a mismatched session batch");
+            check(lancius_get_error() == LANCIUS_ERROR_INVALID_SHAPE,
+                  "beam batch error is INVALID_SHAPE");
+        }
+        destroy_batch_fixture(&bf);
+    }
 }
 
 /* -------------------- 14. paged KV cache -------------------- */
@@ -2051,7 +2329,7 @@ static void clear_activations(lancius_graph* g) {
 }
 
 static void audit_paged_cache(void) {
-    printf("[14/14] paged KV cache\n");
+    printf("[14/15] paged KV cache\n");
     enum { H = 2, D = 4, MAXS = 8, NTOK = 5 };
 
     lancius_kv_cache* cont = lancius_kv_cache_create(MAXS, H, D, LANCIUS_DTYPE_FP64);
@@ -2149,6 +2427,138 @@ static void audit_paged_cache(void) {
     lancius_kv_cache_destroy(paged);
 }
 
+/* -------------------- 15. per-row NLL + advantage CE -------------------- */
+static void audit_ce_rows(void) {
+    printf("[15/15] per-row NLL + advantage CE\n");
+    enum { R = 3, C = 4 };
+    const double logits_data[R * C] = {
+         0.2, -0.4,  1.1,  0.3,
+         1.7,  0.1, -0.2,  0.4,
+        -0.3,  0.8,  0.0,  1.2
+    };
+    const double ids_data[R] = {2.0, kIgnore, 1.0};
+    const double adv_data[R] = {1.5, 0.0, -0.5};
+
+    /* Closed-form per-row NLL. */
+    double want_rows[R];
+    for (int r = 0; r < R; r++) {
+        if (ids_data[r] == kIgnore) { want_rows[r] = 0.0; continue; }
+        const double* row = logits_data + r * C;
+        double m = row[0];
+        for (int c = 1; c < C; c++) if (row[c] > m) m = row[c];
+        double sum = 0.0;
+        for (int c = 0; c < C; c++) sum += exp(row[c] - m);
+        want_rows[r] = -((row[(size_t)ids_data[r]] - m) - log(sum));
+    }
+    double want_loss = 0.0;
+    for (int r = 0; r < R; r++) want_loss += adv_data[r] * want_rows[r];
+    want_loss /= (double)R;
+
+    lancius_graph* g = lancius_graph_create();
+    check(g != NULL, "rows graph create");
+    if (!g) return;
+    lancius_node* logits = lancius_input(g, R, C);
+    lancius_node* ids = lancius_input(g, R, 1);
+    lancius_node* adv = lancius_input(g, R, 1);
+    lancius_node* rows = (logits && ids) ? lancius_cross_entropy_tokens_rows(g, logits, ids, kIgnore) : NULL;
+    lancius_node* loss = (logits && ids && adv) ? lancius_advantage_ce(g, logits, ids, adv, kIgnore) : NULL;
+    check(rows && loss, "rows + advantage CE build");
+    if (!rows || !loss) { lancius_graph_destroy(g); return; }
+    check(rows->ndim == 2 && rows->shape[0] == R && rows->shape[1] == 1, "rows output is [R,1]");
+
+    logits->runtime_data = (double*)malloc(sizeof(logits_data));
+    ids->runtime_data = (double*)malloc(sizeof(ids_data));
+    adv->runtime_data = (double*)malloc(sizeof(adv_data));
+    memcpy(logits->runtime_data, logits_data, sizeof(logits_data));
+    memcpy(ids->runtime_data, ids_data, sizeof(ids_data));
+    memcpy(adv->runtime_data, adv_data, sizeof(adv_data));
+
+    lancius_schedule* sched = lancius_ir_schedule(g);
+    lancius_arena* scratch = lancius_arena_create(16 * 1024 * 1024);
+    check(sched && scratch, "rows schedule + arena");
+    if (sched && scratch) {
+        double ignored = 0.0;
+        check(run_loss(sched, scratch, loss, &ignored) == 0, "rows graph executes");
+        int rows_ok = 1;
+        for (int r = 0; r < R; r++)
+            if (fabs(rows->runtime_data[r] - want_rows[r]) > 1e-13 * (1.0 + fabs(want_rows[r]))) rows_ok = 0;
+        check(rows_ok, "per-row NLL matches the closed form (ignored row is 0)");
+        check_close(loss->runtime_data[0], want_loss, 1e-13, "advantage CE matches mean(A * nll)");
+
+        /* Corrupt ids must fail loud, not skip. */
+        ids->runtime_data[0] = (double)C;
+        lancius_clear_error();
+        double dummy = 0.0;
+        check(run_loss(sched, scratch, loss, &dummy) != 0, "OOV id is an error");
+        check(lancius_get_error() == LANCIUS_ERROR_NUMERICAL, "rows OOV error is NUMERICAL");
+        ids->runtime_data[0] = 2.0;
+    }
+    if (scratch) lancius_arena_destroy(scratch);
+    if (sched) lancius_schedule_destroy(sched);
+    free(logits->runtime_data);
+    free(ids->runtime_data);
+    free(adv->runtime_data);
+    lancius_graph_destroy(g);
+
+    /* v2 round-trip keeps the rows op and its [R,1] shape. */
+    {
+        const char* path = "/tmp/audit_ce_rows_roundtrip.lancius";
+        lancius_graph* rg = lancius_graph_create();
+        lancius_node* rl = lancius_input(rg, R, C);
+        lancius_node* ri = lancius_input(rg, R, 1);
+        lancius_node* rr = (rl && ri) ? lancius_cross_entropy_tokens_rows(rg, rl, ri, kIgnore) : NULL;
+        check(rr != NULL && lancius_graph_save_v2(rg, path) == 0, "rows graph saves");
+        lancius_graph* lg = lancius_graph_load_v2(path);
+        check(lg != NULL, "rows graph loads");
+        if (lg) {
+            lancius_node* found = NULL;
+            for (uint32_t i = 0; i < lg->node_count; i++)
+                if (lg->nodes[i]->op == LANCIUS_OP_CE_TOKENS_ROWS) { found = lg->nodes[i]; break; }
+            check(found && found->input_count == 2 && found->shape[0] == R && found->shape[1] == 1,
+                  "loaded rows op keeps its operands and shape");
+            lancius_graph_destroy(lg);
+        }
+        remove(path);
+        lancius_graph_destroy(rg);
+    }
+
+    /* Gradient: d(advantage CE)/dW against central differences. */
+    {
+        double x_data[R * C], w_data[C * C];
+        fill_rand(x_data, R * C, 401);
+        fill_rand(w_data, C * C, 402);
+        lancius_graph* gg = lancius_graph_create();
+        lancius_node* X = lancius_input(gg, R, C);
+        lancius_node* W = lancius_input(gg, C, C);
+        lancius_node* IDS = lancius_input(gg, R, 1);
+        lancius_node* ADV = lancius_input(gg, R, 1);
+        lancius_node* lg = (X && W) ? lancius_matmul(gg, X, W) : NULL;
+        lancius_node* l2 = (lg && IDS && ADV) ? lancius_advantage_ce(gg, lg, IDS, ADV, kIgnore) : NULL;
+        check(l2 != NULL, "advantage CE grad graph builds");
+        if (l2) {
+            X->runtime_data = x_data;
+            W->runtime_data = w_data;
+            IDS->runtime_data = (double*)malloc(sizeof(ids_data));
+            ADV->runtime_data = (double*)malloc(sizeof(adv_data));
+            memcpy(IDS->runtime_data, ids_data, sizeof(ids_data));
+            memcpy(ADV->runtime_data, adv_data, sizeof(adv_data));
+            lancius_schedule* f2 = lancius_ir_schedule(gg);
+            lancius_arena* a2 = lancius_arena_create(16 * 1024 * 1024);
+            check(f2 && a2, "advantage CE grad schedules allocate");
+            if (f2 && a2) {
+                double rel = loss_grad_max_rel(gg, l2, W, f2, a2);
+                check(rel >= 0.0 && rel < 2e-5, "advantage CE analytic grad matches central differences");
+                if (rel >= 2e-5) printf("        max relative error %.3e\n", rel);
+            }
+            if (f2) lancius_schedule_destroy(f2);
+            if (a2) lancius_arena_destroy(a2);
+            free(IDS->runtime_data);
+            free(ADV->runtime_data);
+        }
+        lancius_graph_destroy(gg);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && strcmp(argv[1], "--write-decode-fixture") == 0)
         return write_decode_fixture(argv[2], 4, 1);
@@ -2186,6 +2596,7 @@ int main(int argc, char** argv) {
     audit_judge_losses();
     audit_batched_decode();
     audit_paged_cache();
+    audit_ce_rows();
 
     printf("================================================================\n");
     printf("  CREATION AUDIT COMPLETE: %d checks, %d failures\n", g_checks, g_fails);
