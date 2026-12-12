@@ -88,7 +88,12 @@ typedef enum {
      * CE_TOKENS_BWD is a training artifact, never persisted. */
     LANCIUS_OP_CE_TOKENS,
     LANCIUS_OP_CE_TOKENS_BWD,
-    LANCIUS_OP_WHERE
+    LANCIUS_OP_WHERE,
+    /* Policy/ranking line: per-row NLL keeps each sequence's log-prob
+     * separate so advantages, weights or pairwise margins can scale rows
+     * before the reduction. _BWD is a training artifact. */
+    LANCIUS_OP_CE_TOKENS_ROWS,
+    LANCIUS_OP_CE_TOKENS_ROWS_BWD
 } lancius_opcode;
 
 typedef struct lancius_node {
@@ -340,6 +345,14 @@ lancius_node* lancius_cross_entropy_tokens(lancius_graph* g, const lancius_node*
 lancius_node* lancius_cross_entropy_tokens_bwd(lancius_graph* g, const lancius_node* logits,
                                                const lancius_node* ids, const lancius_node* grad_out,
                                                double ignore_index);
+/* Per-row NLL: out is [R,1], out[r] = -log p(id_r) (0 for ignored rows). */
+lancius_node* lancius_cross_entropy_tokens_rows(lancius_graph* g, const lancius_node* logits,
+                                                const lancius_node* ids, double ignore_index);
+/* VJP of the above: dlogits[r,c] = (softmax - onehot) * grad_rows[r]. */
+lancius_node* lancius_cross_entropy_tokens_rows_bwd(lancius_graph* g, const lancius_node* logits,
+                                                    const lancius_node* ids,
+                                                    const lancius_node* grad_rows,
+                                                    double ignore_index);
 /* Elementwise select: out = cond != 0 ? a : b. Exact-shape operands only
  * (use broadcast_to_shape explicitly); differentiable w.r.t. a and b. */
 lancius_node* lancius_where(lancius_graph* g, const lancius_node* cond,
@@ -370,6 +383,12 @@ lancius_node* lancius_attention(lancius_graph* g, const lancius_node* q, const l
 /* Fused causal attention with an additive [seq,seq] mask (padding/grammar). */
 lancius_node* lancius_attention_masked(lancius_graph* g, const lancius_node* q, const lancius_node* k,
                                        const lancius_node* v, const lancius_node* mask);
+/* Encoder-decoder cross-attention: q [Tq,H,D] attends to k/v [Sk,H,D] (no
+ * causal mask; an optional additive [Tq,Sk] mask is broadcast over heads).
+ * Composed from differentiable primitives. */
+lancius_node* lancius_cross_attention_sdpa(lancius_graph* g, const lancius_node* q,
+                                          const lancius_node* k, const lancius_node* v,
+                                          const lancius_node* mask);
 lancius_node* lancius_layernorm(lancius_graph* g, const lancius_node* in, const lancius_node* gamma, const lancius_node* beta);
 lancius_node* lancius_gelu(lancius_graph* g, const lancius_node* in);
 
