@@ -370,6 +370,15 @@ from it through audited KV-cache decode. The exact boundary:
     owns no parameters and has no dropout, weight tying, or activation
     checkpointing built in. Cross-MHA is the composed path (slower than a
     fused kernel).
+-   Self-consistency (`lancius_generate_majority`) is sequential and
+    single-threaded, caps at 1024 samples, and relies on the caller's answer
+    extractor (the runtime has no notion of a task's answer format).
+-   The RL objectives (`lancius_grpo_loss`, `lancius_ppo_loss`,
+    `lancius_dpo_loss`) are single-batch loss builders, not trainers: there is
+    no rollout loop, old-policy bookkeeping, value loss, GAE or KL controller
+    around them. Weight tying is manual: create the alias, bind both graph
+    inputs to the shared buffer, and accumulate (not overwrite) gradients for
+    the alias.
 -   `lancius_kl_rows` computes KL(softmax(p) || softmax(q)) as
     sum p (log p - log q) using softmax-then-log, so it is finite only while
     logit gaps stay in the underflow range; extreme logits can produce

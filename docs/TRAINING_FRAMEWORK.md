@@ -72,6 +72,23 @@ training graph -- backward artifacts are not propagated. The audit uses the
 builders as the oracle and additionally requires bit-identical execution
 after respecialization.
 
+## Policy optimization (GRPO)
+
+`train_grpo` is the reference loop for the RL objectives:
+`lancius_grpo_loss` = `lancius_advantage_ce` + beta * mean `lancius_kl_rows`
+against a frozen reference snapshot. Each iteration samples a group of
+completions per prompt from the decode session, rewards them with an exact
+checker (verifiable rewards), normalizes rewards inside each group into
+advantages, and trains one epoch over the sampled sequences. Only the
+generated tokens carry the advantage (the prompt is conditioned on, not
+optimized). The reference model is a second module tree; its forward graph
+shares the token/position/mask buffers and its logits feed the policy loss as
+a constant input.
+
+Two rules this example enforces for any second graph over the same module:
+bind existing parameters (`lancius_module_find_param`) instead of calling the
+parameter-creating builders again, and cache child modules by name.
+
 ## Distributed (data-parallel) training
 
 `lancius_distributed.h` is a hand-written TCP ring: rank r listens on its own
