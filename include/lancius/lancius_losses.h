@@ -119,6 +119,32 @@ lancius_node* lancius_dpo_loss(lancius_graph* g,
                                double beta,
                                double ignore_index);
 
+/*
+ * Generalized advantage estimation (host-side, no graph):
+ *
+ *   delta_t     = rewards[t] + gamma * values[t+1] - values[t]
+ *   advantages[t] = delta_t + gamma * lambda * advantages[t+1]
+ *   returns[t]  = advantages[t] + values[t]
+ *
+ * values has n entries; values[n] is the bootstrap and is taken as 0, so
+ * append the terminal value to `values` (or pass n+1 rewards/values) when
+ * the episode is truncated. advantages and returns each hold n doubles and
+ * may alias neither rewards nor values.
+ */
+int lancius_gae(const double* rewards, const double* values, size_t n,
+                double gamma, double lambda, double* advantages, double* returns);
+
+/*
+ * Clipped value loss, mean over elements:
+ *   mean( max( (v - ret)^2, (clip(v, old +/- eps) - ret)^2 ) )
+ * `values` and `old_values` and `returns` share a shape.
+ */
+lancius_node* lancius_ppo_value_loss(lancius_graph* g,
+                                     const lancius_node* values,
+                                     const lancius_node* old_values,
+                                     const lancius_node* returns,
+                                     double clip_eps);
+
 #ifdef __cplusplus
 }
 #endif

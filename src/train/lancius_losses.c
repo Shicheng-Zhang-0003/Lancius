@@ -203,3 +203,54 @@ lancius_node* lancius_dpo_loss(lancius_graph* g,
      * which is exactly the mean DPO term. */
     return (x && ones) ? lancius_bce_with_logits(g, x, ones) : NULL;
 }
+
+int lancius_gae(const double* rewards, const double* values, size_t n,
+                double gamma, double lambda, double* advantages, double* returns) {
+    if (!rewards || !values || !advantages || !returns) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (!(gamma >= 0.0) || gamma > 1.0 || !(lambda >= 0.0) || lambda > 1.0) {
+        lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1;
+    }
+    double next = 0.0;
+    for (size_t i = n; i-- > 0;) {
+        /* values[n] is the bootstrap; treated as 0 after the last step. */
+        double v_next = (i + 1 < n) ? values[i + 1] : 0.0;
+        double delta = rewards[i] + gamma * v_next - values[i];
+        next = delta + gamma * lambda * next;
+        advantages[i] = next;
+        returns[i] = next + values[i];
+    }
+    return 0;
+}
+
+lancius_node* lancius_ppo_value_loss(lancius_graph* g,
+                                     const lancius_node* values,
+                                     const lancius_node* old_values,
+                                     const lancius_node* returns,
+                                     double clip_eps) {
+    if (!g || !values || !old_values || !returns) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!same_shape(values, old_values) || !same_shape(values, returns)) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+    if (!(clip_eps > 0.0) || !isfinite(clip_eps)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return NULL; }
+    size_t ne = loss_elems(values);
+    if (ne == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    const uint8_t nd = values->ndim;
+
+    /* err1^2 */
+    lancius_node* e1 = lancius_sub(g, values, returns);
+    lancius_node* l1 = e1 ? lancius_mul(g, e1, e1) : NULL;
+    /* clip values into [old-eps, old+eps] via relu */
+    lancius_node* lo = lancius_const_scalar(g, -clip_eps, nd);
+    lancius_node* hi = lancius_const_scalar(g, clip_eps, nd);
+    lancius_node* shifted = lo ? lancius_add(g, old_values, lo) : NULL;
+    lancius_node* upper = hi ? lancius_add(g, old_values, hi) : NULL;
+    lancius_node* lifted = (values && shifted) ? lancius_add(g, shifted, lancius_relu(g, lancius_sub(g, values, shifted))) : NULL;
+    lancius_node* clipped = (lifted && upper) ? lancius_sub(g, lifted, lancius_relu(g, lancius_sub(g, lifted, upper))) : NULL;
+    lancius_node* e2 = clipped ? lancius_sub(g, clipped, returns) : NULL;
+    lancius_node* l2 = e2 ? lancius_mul(g, e2, e2) : NULL;
+    /* max(l1, l2) = l1 + relu(l2 - l1) */
+    lancius_node* mx = (l1 && l2) ? lancius_add(g, l1, lancius_relu(g, lancius_sub(g, l2, l1))) : NULL;
+    lancius_node* tot = mx ? lancius_sum(g, mx) : NULL;
+    lancius_node* inv = lancius_const_scalar(g, 1.0 / (double)ne, 2);
+    return (tot && inv) ? lancius_mul(g, tot, inv) : NULL;
+}
