@@ -292,6 +292,9 @@ break;
             case LANCIUS_OP_CE_TOKENS:
                 n = lancius_cross_entropy_tokens(tg->graph, in0, in1, old->attr_val);
                 break;
+            case LANCIUS_OP_CE_TOKENS_ROWS:
+                n = lancius_cross_entropy_tokens_rows(tg->graph, in0, in1, old->attr_val);
+                break;
             case LANCIUS_OP_WHERE:
                 n = lancius_where(tg->graph, in0, in1, in2);
                 break;
@@ -621,6 +624,19 @@ static lancius_training_graph* autodiff_build(lancius_graph* fwd_g, lancius_node
             accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
                        lancius_cross_entropy_tokens_bwd(tg->graph, logits_full, ids_full,
                                                         grad_out, fwd_n->attr_val),
+                       fwd_to_full);
+        } else if (fwd_n->op == LANCIUS_OP_CE_TOKENS_ROWS) {
+            /* Per-row NLL: dlogits[r,c] = (softmax - onehot) * grad_rows[r];
+             * the id tensor carries no gradient. */
+            lancius_node* logits_full = fwd_to_full[fwd_n->inputs[0]->id];
+            lancius_node* ids_full = fwd_to_full[fwd_n->inputs[1]->id];
+            if (!logits_full || !ids_full || !grad_out) {
+                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                autodiff_abort(tg, fwd_to_full, grad_map); return NULL;
+            }
+            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+                       lancius_cross_entropy_tokens_rows_bwd(tg->graph, logits_full, ids_full,
+                                                             grad_out, fwd_n->attr_val),
                        fwd_to_full);
         } else if (fwd_n->op == LANCIUS_OP_WHERE) {
             /* out = cond ? a : b  =>  ga = where(cond, g, 0), gb = where(cond, 0, g) */

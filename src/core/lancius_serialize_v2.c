@@ -351,7 +351,7 @@ lancius_graph* lancius_graph_load_v2(const char* path) {
         if (rn.input_count > 16u) goto fail;
         if (rn.weight_elems > 100000000ull) goto fail;
         if (!lancius_dtype_is_valid(rn.dtype)) goto fail;
-        if (rn.op > LANCIUS_MODEL_OP_WHERE) goto fail;
+        if (rn.op > LANCIUS_MODEL_OP_CE_TOKENS_ROWS) goto fail; /* last persistable */
         if (!lancius_op_is_persistable((lancius_opcode)rn.op)) goto fail;
         if (rn.dtype != LANCIUS_DTYPE_FP64 && rn.dtype != LANCIUS_DTYPE_INT8 && rn.dtype != LANCIUS_DTYPE_FP32) goto fail;
         // Hostile fix: bound sparse id (DoS via 10M-pointer realloc + O(n^2))
@@ -622,6 +622,10 @@ break;
 
             case LANCIUS_MODEL_OP_CE_TOKENS:
                 n = lancius_cross_entropy_tokens(g, in0, in1, rn.attr);
+                break;
+
+            case LANCIUS_MODEL_OP_CE_TOKENS_ROWS:
+                n = lancius_cross_entropy_tokens_rows(g, in0, in1, rn.attr);
                 break;
 
             case LANCIUS_MODEL_OP_WHERE:

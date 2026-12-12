@@ -23,6 +23,10 @@ _Static_assert((int)LANCIUS_OP_CE_TOKENS_BWD == (int)LANCIUS_MODEL_OP_CE_TOKENS_
                "CE_TOKENS_BWD id drift between IR and model format");
 _Static_assert((int)LANCIUS_OP_WHERE == (int)LANCIUS_MODEL_OP_WHERE,
                "WHERE id drift between IR and model format");
+_Static_assert((int)LANCIUS_OP_CE_TOKENS_ROWS == (int)LANCIUS_MODEL_OP_CE_TOKENS_ROWS,
+               "CE_TOKENS_ROWS id drift between IR and model format");
+_Static_assert((int)LANCIUS_OP_CE_TOKENS_ROWS_BWD == (int)LANCIUS_MODEL_OP_CE_TOKENS_ROWS_BWD,
+               "CE_TOKENS_ROWS_BWD id drift between IR and model format");
 _Static_assert((int)LANCIUS_OP_LINEAR_GELU == (int)LANCIUS_MODEL_OP_LINEAR_GELU,
                "last pre-generation op id drift between IR and model format");
 

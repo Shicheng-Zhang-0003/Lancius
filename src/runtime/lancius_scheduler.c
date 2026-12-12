@@ -1435,6 +1435,52 @@ static void execute_node_math(lancius_node* n) {
                                  grad[0], n->attr_val) != 0) return;
         return;
     }
+    if (n->op == LANCIUS_OP_CE_TOKENS_ROWS) {
+        if (!n->inputs || n->input_count < 2 || !n->inputs[0] || !n->inputs[1]) {
+            lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return;
+        }
+        const lancius_node* logits_n = n->inputs[0];
+        const lancius_node* ids_n = n->inputs[1];
+        if (logits_n->ndim != 2 || ids_n->ndim < 1 || ids_n->ndim > 2) {
+            lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return;
+        }
+        double* logits = logits_n->runtime_data;
+        double* ids = ids_n->runtime_data;
+        if (!logits || !ids) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        size_t R = logits_n->shape[0], C = logits_n->shape[1];
+        size_t id_elems = 0, logit_elems = 0;
+        if (!lancius_node_elements_checked(ids_n, &id_elems) || id_elems != R ||
+            !lancius_node_elements_checked(logits_n, &logit_elems) || logit_elems != R * C) {
+            lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return;
+        }
+        if (!n->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return; }
+        if (kernel_ce_tokens_rows_fwd(n->runtime_data, logits, ids, R, C, n->attr_val, NULL) != 0) return;
+        return;
+    }
+    if (n->op == LANCIUS_OP_CE_TOKENS_ROWS_BWD) {
+        if (!n->inputs || n->input_count < 3 || !n->inputs[0] || !n->inputs[1] || !n->inputs[2]) {
+            lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return;
+        }
+        const lancius_node* logits_n = n->inputs[0];
+        const lancius_node* ids_n = n->inputs[1];
+        const lancius_node* grad_n = n->inputs[2];
+        if (logits_n->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return; }
+        double* logits = logits_n->runtime_data;
+        double* ids = ids_n->runtime_data;
+        double* grad = grad_n->runtime_data;
+        if (!logits || !ids || !grad || !n->runtime_data) {
+            lancius_set_error(LANCIUS_ERROR_NULL_PTR); return;
+        }
+        size_t R = logits_n->shape[0], C = logits_n->shape[1];
+        size_t ge = 0, id_elems = 0, out_elems = 0;
+        if (!lancius_node_elements_checked(grad_n, &ge) || ge != R ||
+            !lancius_node_elements_checked(ids_n, &id_elems) || id_elems != R ||
+            !lancius_node_elements_checked(n, &out_elems) || out_elems != R * C) {
+            lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return;
+        }
+        if (kernel_ce_tokens_rows_bwd(n->runtime_data, logits, ids, grad, R, C, n->attr_val) != 0) return;
+        return;
+    }
     if (n->op == LANCIUS_OP_WHERE) {
         if (!n->inputs || n->input_count < 3 || !n->inputs[0] || !n->inputs[1] || !n->inputs[2]) {
             lancius_set_error(LANCIUS_ERROR_GRAPH_INVALID); return;

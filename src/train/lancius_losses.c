@@ -69,3 +69,36 @@ lancius_node* lancius_margin_ranking(lancius_graph* g,
     lancius_node* inv = lancius_const_scalar(g, 1.0 / (double)n, 2);
     return (tot && inv) ? lancius_mul(g, tot, inv) : NULL;
 }
+
+lancius_node* lancius_advantage_ce(lancius_graph* g,
+                                  const lancius_node* logits,
+                                  const lancius_node* ids,
+                                  const lancius_node* advantages,
+                                  double ignore_index) {
+    if (!g || !logits || !ids || !advantages) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (logits->ndim != 2 || advantages->ndim != 2 ||
+        advantages->shape[0] != logits->shape[0] || advantages->shape[1] != 1) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH);
+        return NULL;
+    }
+    lancius_node* rows = lancius_cross_entropy_tokens_rows(g, logits, ids, ignore_index);
+    lancius_node* weighted = rows ? lancius_mul(g, rows, advantages) : NULL;
+    lancius_node* total = weighted ? lancius_sum(g, weighted) : NULL;
+    lancius_node* inv = lancius_const_scalar(g, 1.0 / (double)logits->shape[0], 2);
+    return (total && inv) ? lancius_mul(g, total, inv) : NULL;
+}
+
+lancius_node* lancius_kl_rows(lancius_graph* g,
+                              const lancius_node* logits_p,
+                              const lancius_node* logits_q) {
+    if (!g || !logits_p || !logits_q) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (logits_p->ndim != 2 || logits_q->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (!same_shape(logits_p, logits_q)) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* sp = lancius_softmax(g, logits_p);
+    lancius_node* sq = lancius_softmax(g, logits_q);
+    lancius_node* lp = sp ? lancius_log(g, sp) : NULL;
+    lancius_node* lq = sq ? lancius_log(g, sq) : NULL;
+    lancius_node* diff = (lp && lq) ? lancius_sub(g, lp, lq) : NULL;
+    lancius_node* prod = (sp && diff) ? lancius_mul(g, sp, diff) : NULL;
+    return prod ? lancius_sum_axis1(g, prod) : NULL;
+}

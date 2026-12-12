@@ -326,11 +326,12 @@ static int infer_node(lancius_node* n) {
             return 0;
         }
 
-        case LANCIUS_OP_CE_TOKENS: {
+        case LANCIUS_OP_CE_TOKENS:
+        case LANCIUS_OP_CE_TOKENS_ROWS: {
             if (!in0 || !in1 || in0->ndim != 2 || in1->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return -1; }
             if (in1->shape[0] != in0->shape[0] || in1->shape[1] != 1) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return -1; }
             n->ndim = 2;
-            n->shape[0] = 1;
+            n->shape[0] = n->op == LANCIUS_OP_CE_TOKENS_ROWS ? in0->shape[0] : 1;
             n->shape[1] = 1;
             n->shape[2] = n->shape[3] = 0;
             return 0;

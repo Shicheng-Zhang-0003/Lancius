@@ -1535,6 +1535,70 @@ int kernel_ce_tokens_fwd(double* out_loss, const double* logits, const double* i
     return 0;
 }
 
+int kernel_ce_tokens_rows_fwd(double* out_rows, const double* logits, const double* ids,
+                              size_t rows, size_t classes, double ignore_index,
+                              size_t* out_valid_rows) {
+    if (!out_rows || !logits || !ids) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (rows == 0 || classes == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    size_t valid = 0;
+    for (size_t r = 0; r < rows; r++) {
+        size_t target = 0;
+        int ignore = 0;
+        if (ce_tokens_validate_id(ids[r], classes, ignore_index, &target, &ignore) != 0) return -1;
+        if (ignore) { out_rows[r] = 0.0; continue; }
+        const double* row = logits + r * classes;
+        double m = row[0];
+        if (!isfinite(m)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        for (size_t c = 1; c < classes; c++) {
+            if (!isfinite(row[c])) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+            if (row[c] > m) m = row[c];
+        }
+        double sum = 0.0;
+        for (size_t c = 0; c < classes; c++) sum += exp(row[c] - m);
+        if (!(sum > 0.0) || !isfinite(sum)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        double log_prob = (row[target] - m) - log(sum);
+        if (!isfinite(log_prob)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        out_rows[r] = -log_prob;
+        valid++;
+    }
+    if (out_valid_rows) *out_valid_rows = valid;
+    return 0;
+}
+
+int kernel_ce_tokens_rows_bwd(double* dlogits, const double* logits, const double* ids,
+                              const double* grad_rows, size_t rows, size_t classes,
+                              double ignore_index) {
+    if (!dlogits || !logits || !ids || !grad_rows) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (rows == 0 || classes == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    for (size_t r = 0; r < rows; r++) {
+        size_t target = 0;
+        int ignore = 0;
+        if (ce_tokens_validate_id(ids[r], classes, ignore_index, &target, &ignore) != 0) return -1;
+        if (!isfinite(grad_rows[r])) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        double* drow = dlogits + r * classes;
+        if (ignore) {
+            for (size_t c = 0; c < classes; c++) drow[c] = 0.0;
+            continue;
+        }
+        const double* row = logits + r * classes;
+        double m = row[0];
+        if (!isfinite(m)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        for (size_t c = 1; c < classes; c++) {
+            if (!isfinite(row[c])) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+            if (row[c] > m) m = row[c];
+        }
+        double sum = 0.0;
+        for (size_t c = 0; c < classes; c++) sum += exp(row[c] - m);
+        if (!(sum > 0.0) || !isfinite(sum)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        for (size_t c = 0; c < classes; c++) {
+            double sm = exp(row[c] - m) / sum;
+            double onehot = (c == target) ? 1.0 : 0.0;
+            drow[c] = (sm - onehot) * grad_rows[r];
+        }
+    }
+    return 0;
+}
+
 int kernel_ce_tokens_bwd(double* dlogits, const double* logits, const double* ids,
                          size_t rows, size_t classes, double grad_out,
                          double ignore_index) {

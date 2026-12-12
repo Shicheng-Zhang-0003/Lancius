@@ -160,6 +160,14 @@ int kernel_ce_tokens_fwd(double* out_loss, const double* logits, const double* i
 int kernel_ce_tokens_bwd(double* dlogits, const double* logits, const double* ids,
                          size_t rows, size_t classes, double grad_out,
                          double ignore_index);
+/* Per-row variant: out_rows is [rows,1] (0 for ignored rows) and the
+ * backward takes one upstream gradient per row ([rows,1]). */
+int kernel_ce_tokens_rows_fwd(double* out_rows, const double* logits, const double* ids,
+                              size_t rows, size_t classes, double ignore_index,
+                              size_t* out_valid_rows);
+int kernel_ce_tokens_rows_bwd(double* dlogits, const double* logits, const double* ids,
+                              const double* grad_rows, size_t rows, size_t classes,
+                              double ignore_index);
 
 
 
