@@ -364,19 +364,25 @@ from it through audited KV-cache decode. The exact boundary:
     when `q_seq == 1`; RoPE positions are taken from the cache during decode.
     `ATTENTION` and `GQA` share this contract (a GQA cache stores KV heads).
 -   The token-DFA grammar (`lancius_token_dfa`) is a dense [states, vocab]
-    table with a 64M-entry cap; it matches whole tokens, so a grammar must be
-    compiled to token ids offline. Dead-end states are errors, not stops.
--   The layer library (`lancius_layers.h`) is graph composition only: it
-    owns no parameters and has no dropout, weight tying, or activation
-    checkpointing built in. Cross-MHA is the composed path (slower than a
-    fused kernel).
+    table with a 64M-entry cap. `lancius_token_dfa_compile` builds it eagerly
+    from a character DFA, so an ambiguous grammar can exceed the state cap
+    (a loud LIMIT, not a partial grammar). There is no JSON-schema or CFG
+    front-end yet -- you express the language as a character DFA -- and token
+    strings are capped at 1024 bytes. Dead-end states are errors, not stops.
+-   The layer library (`lancius_layers.h`) has both pure builders and
+    parameter-owning `lancius_layer_t` objects (which own a module subtree).
+    It has no dropout, activation checkpointing, BatchNorm, recurrent or MoE
+    layers, and cross-MHA is the composed path (slower than a fused kernel).
+    A layer's module must not be destroyed twice (by the layer and its owner).
 -   Self-consistency (`lancius_generate_majority`) is sequential and
     single-threaded, caps at 1024 samples, and relies on the caller's answer
     extractor (the runtime has no notion of a task's answer format).
 -   The RL objectives (`lancius_grpo_loss`, `lancius_ppo_loss`,
-    `lancius_dpo_loss`) are single-batch loss builders, not trainers: there is
-    no rollout loop, old-policy bookkeeping, value loss, GAE or KL controller
-    around them. Weight tying is manual: create the alias, bind both graph
+    `lancius_dpo_loss`) are single-batch loss builders. `train_grpo` and
+    `train_dpo` are reference loops around them; there is still no PPO driver
+    with old-policy bookkeeping, minibatch epochs, a value loss or a KL
+    controller, and no preference dataset format (DPO pairs are generated in
+    the example). Weight tying is manual: create the alias, bind both graph
     inputs to the shared buffer, and accumulate (not overwrite) gradients for
     the alias.
 -   `lancius_kl_rows` computes KL(softmax(p) || softmax(q)) as
