@@ -41,6 +41,21 @@
 
 typedef struct { lancius_node* node; lancius_param_t* param; } binding_t;
 
+
+/* The reference tree mirrors the policy tree exactly (same builder, same
+ * order), so copy parameters positionally. Unqualified names are ambiguous
+ * across layers, so a name lookup would be wrong even if it found one. */
+static int sync_tree(lancius_module_t* dst, lancius_module_t* src) {
+    if (dst->nparams != src->nparams || dst->nchildren != src->nchildren) return -1;
+    for (size_t i = 0; i < dst->nparams; i++) {
+        if (dst->params[i].n != src->params[i].n) return -1;
+        memcpy(dst->params[i].data, src->params[i].data, dst->params[i].n * sizeof(double));
+    }
+    for (size_t c = 0; c < dst->nchildren; c++)
+        if (sync_tree(dst->children[c], src->children[c]) != 0) return -1;
+    return 0;
+}
+
 static void clear_activations(lancius_graph* g);
 
 typedef struct {
@@ -550,6 +565,7 @@ int main(int argc, char** argv) {
     if (build_model(&rr, ref, 0, 0.0) != 0) { fprintf(stderr, "ref build failed\n"); return 1; }
     lancius_arena* ref_arena = lancius_arena_create(256 * 1024 * 1024);
     if (!ref_arena) return 1;
+    if (sync_tree(ref, policy) != 0) { fprintf(stderr, "ref sync failed\n"); return 1; }
     p.ref_g = rr.g;
     p.ref_sched = rr.fwd_sched;
     p.ref_logits = rr.logits;
