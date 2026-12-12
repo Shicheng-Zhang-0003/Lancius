@@ -25,6 +25,8 @@
 #include "lancius/lancius_safetensors.h"
 #include "lancius/lancius_losses.h"
 #include "lancius/lancius_distributed.h"
+#include "lancius/lancius_grammar.h"
+#include "lancius/lancius_layers.h"
 #include "lancius/lancius_train.h"
 #include "lancius/lancius_sandbox.h"
 
