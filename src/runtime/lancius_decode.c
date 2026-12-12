@@ -273,6 +273,14 @@ int lancius_decode_session_reset(lancius_decode_session* s) {
     return 0;
 }
 
+int lancius_decode_session_copy_slot(lancius_decode_session* s, size_t dst, size_t src) {
+    if (!s) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (dst >= s->batch || src >= s->batch) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+    for (size_t i = 0; i < s->layer_count; i++)
+        if (lancius_kv_cache_copy_at(s->layers[i].cache, dst, s->layers[i].cache, src) != 0) return -1;
+    return 0;
+}
+
 int lancius_decode_session_reset_at(lancius_decode_session* s, size_t index) {
     if (!s) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
     if (index >= s->batch) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
@@ -413,4 +421,172 @@ int lancius_decode_batched_logits_fn(void* ctx, const uint32_t* tokens,
     free(pos);
     a->fed = n_tokens;
     return 0;
+}
+
+int lancius_generate_beam(lancius_decode_session* s,
+                          const uint32_t* prompt, size_t prompt_len,
+                          const lancius_beam_config_t* cfg,
+                          uint32_t* out_tokens, size_t out_cap, size_t* out_len,
+                          double* best_logprob) {
+    if (!s || !prompt || !cfg || !out_tokens || !out_len) {
+        lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1;
+    }
+    size_t B = cfg->beam_width;
+    if (B == 0 || s->batch != 2 * B) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    if (prompt_len == 0 || prompt_len > s->max_seq) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    if (cfg->max_new == 0 || cfg->max_new > s->max_seq - prompt_len) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+    if (out_cap < prompt_len + cfg->max_new) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+    if (s->vocab > SIZE_MAX / sizeof(double)) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return -1; }
+
+    const size_t V = s->vocab;
+    const size_t max_total = prompt_len + cfg->max_new;
+    const double inv_t = cfg->temperature > 0.0 ? 1.0 / cfg->temperature : 1.0;
+
+    uint32_t* seq = (uint32_t*)malloc(B * max_total * sizeof(uint32_t));
+    size_t* seq_len = (size_t*)calloc(B, sizeof(size_t));
+    double* score = (double*)malloc(B * sizeof(double));
+    uint32_t* fin_seq = (uint32_t*)malloc(B * max_total * sizeof(uint32_t));
+    size_t* fin_len = (size_t*)calloc(B, sizeof(size_t));
+    double* fin_score = (double*)malloc(B * sizeof(double));
+    uint32_t* tok = (uint32_t*)malloc(2 * B * sizeof(uint32_t));
+    size_t* pos = (size_t*)malloc(2 * B * sizeof(size_t));
+    double* logits = (double*)malloc(2 * B * V * sizeof(double));
+    if (!seq || !seq_len || !score || !fin_seq || !fin_len || !fin_score ||
+        !tok || !pos || !logits) {
+        free(seq); free(seq_len); free(score); free(fin_seq); free(fin_len); free(fin_score);
+        free(tok); free(pos); free(logits);
+        lancius_set_error(LANCIUS_ERROR_OOM);
+        return -1;
+    }
+    size_t nfin = 0;
+    int rc = -1;
+
+    /* Start every beam from an empty cache and the same prompt. */
+    if (lancius_decode_session_reset(s) != 0) goto out;
+    for (size_t t = 0; t < prompt_len; t++) {
+        for (size_t b = 0; b < 2 * B; b++) {
+            tok[b] = b < B ? prompt[t] : 0;
+            pos[b] = b < B ? t : 0;
+        }
+        if (lancius_decode_session_step_batched(s, tok, pos, logits) != 0) goto out;
+    }
+    for (size_t b = 0; b < B; b++) {
+        memcpy(seq + b * max_total, prompt, prompt_len * sizeof(uint32_t));
+        seq_len[b] = prompt_len;
+        score[b] = 0.0;
+    }
+
+    size_t cur = 0;      /* current beam half */
+    for (size_t step = 0; step < cfg->max_new; step++) {
+        size_t other = cur == 0 ? B : 0;
+
+        /* Top-B candidates over all active beams (EOS goes to the finished
+         * list and is skipped for the active beams). */
+        int32_t pick_b[256];
+        uint32_t pick_v[256];
+        double pick_s[256];
+        size_t npick = 0;
+        if (B > 256) goto out;
+        unsigned char* used = (unsigned char*)calloc(B * V, 1);
+        if (!used) { lancius_set_error(LANCIUS_ERROR_OOM); goto out; }
+        size_t active = 0;
+        for (size_t b = 0; b < B; b++) if (seq_len[b] > 0) active++;
+        size_t want = B < active * V ? B : active * V;
+        int exhausted = 0;
+        for (size_t it = 0; it < want && !exhausted; it++) {
+            double best = -INFINITY;
+            size_t bb = 0, bv = 0;
+            int found = 0;
+            for (size_t b = 0; b < B; b++) {
+                if (seq_len[b] == 0) continue;
+                const double* row = logits + (cur + b) * V;
+                double m = row[0];
+                for (size_t v = 1; v < V; v++) if (row[v] > m) m = row[v];
+                double sum = 0.0;
+                for (size_t v = 0; v < V; v++) sum += exp((row[v] - m) * inv_t);
+                if (!(sum > 0.0) || !isfinite(sum) || !isfinite(m)) { free(used); lancius_set_error(LANCIUS_ERROR_NUMERICAL); goto out; }
+                for (size_t v = 0; v < V; v++) {
+                    if (used[b * V + v]) continue;
+                    double lp = ((row[v] - m) * inv_t) - log(sum);
+                    double cs = score[b] + lp;
+                    if (!found || cs > best) { best = cs; bb = b; bv = v; found = 1; }
+                }
+            }
+            if (!found) { exhausted = 1; break; }
+            used[bb * V + bv] = 1;
+            if (cfg->has_eos && bv == cfg->eos_token) {
+                /* keep the best B finished hypotheses by score */
+                size_t worst = 0;
+                for (size_t f = 1; f < nfin; f++) if (fin_score[f] < fin_score[worst]) worst = f;
+                if (nfin < B || best > fin_score[worst]) {
+                    size_t at = nfin < B ? nfin : worst;
+                    memcpy(fin_seq + at * max_total, seq + bb * max_total, seq_len[bb] * sizeof(uint32_t));
+                    fin_seq[at * max_total + seq_len[bb]] = bv;
+                    fin_len[at] = seq_len[bb] + 1;
+                    fin_score[at] = best;
+                    if (nfin < B) nfin++;
+                }
+                continue;
+            }
+            pick_b[npick] = (int32_t)bb;
+            pick_v[npick] = bv;
+            pick_s[npick] = best;
+            npick++;
+        }
+        free(used);
+        if (npick == 0) break;
+
+        /* Branch: copy each parent's cache into the next half and extend. */
+        for (size_t i = 0; i < npick; i++) {
+            size_t pb = (size_t)pick_b[i];
+            if (lancius_decode_session_copy_slot(s, other + i, cur + pb) != 0) goto out;
+            memcpy(seq + i * max_total, seq + pb * max_total, seq_len[pb] * sizeof(uint32_t));
+            seq[i * max_total + seq_len[pb]] = pick_v[i];
+            seq_len[i] = seq_len[pb] + 1;
+            score[i] = pick_s[i];
+        }
+        for (size_t i = npick; i < B; i++) seq_len[i] = 0;
+
+        /* Feed the chosen tokens for the next step; the old half is reset. */
+        for (size_t b = 0; b < 2 * B; b++) {
+            if (b >= other && b < other + npick) {
+                tok[b] = seq[(b - other) * max_total + seq_len[b - other] - 1];
+                pos[b] = seq_len[b - other] - 1;
+            } else {
+                if (lancius_decode_session_reset_at(s, b) != 0) goto out;
+                tok[b] = 0;
+                pos[b] = 0;
+            }
+        }
+        if (lancius_decode_session_step_batched(s, tok, pos, logits) != 0) goto out;
+        cur = other;
+    }
+
+    /* Best of the finished and still-active beams (raw score). */
+    {
+        size_t best_i = 0;
+        int have = 0;
+        double best = -INFINITY;
+        for (size_t f = 0; f < nfin; f++) if (fin_score[f] > best) { best = fin_score[f]; best_i = f; have = 1; }
+        size_t best_beam = 0;
+        for (size_t b = 0; b < B; b++) {
+            if (seq_len[b] == 0) continue;
+            if (!have || score[b] > best) { best = score[b]; best_beam = b; have = 2; }
+        }
+        if (!have) { lancius_set_error(LANCIUS_ERROR_INTERNAL); goto out; }
+        if (have == 1) {
+            memcpy(out_tokens, fin_seq + best_i * max_total, fin_len[best_i] * sizeof(uint32_t));
+            *out_len = fin_len[best_i];
+        } else {
+            memcpy(out_tokens, seq + best_beam * max_total, seq_len[best_beam] * sizeof(uint32_t));
+            *out_len = seq_len[best_beam];
+        }
+        if (best_logprob) *best_logprob = best;
+        rc = 0;
+    }
+
+out:
+    free(seq); free(seq_len); free(score); free(fin_seq); free(fin_len); free(fin_score);
+    free(tok); free(pos); free(logits);
+    return rc;
 }
