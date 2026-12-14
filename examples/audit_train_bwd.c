@@ -278,6 +278,262 @@ static void t_matmul_batched(void) {
     free(A->runtime_data); free(B->runtime_data); free(Y->runtime_data);
     lancius_graph_destroy(g);
 }
+/* Higher-order gradients: differentiate the backward graph again.
+ * f(x) = x^3 -> f' = 3x^2, f'' = 6x; f(x) = tanh(x) -> f' = 1-t^2,
+ * f'' = -2t(1-t^2). Exact values, no finite differences. */
+static void t_higher_order(void) {
+    {
+        lancius_graph* g = lancius_graph_create();
+        lancius_node* X = lancius_input(g, 1, 1);
+        lancius_node* A = lancius_mul(g, X, X);
+        lancius_node* L = lancius_mul(g, A, X);
+        CHECK(g && X && A && L, "higher-order graph builds");
+        if (!L) { lancius_graph_destroy(g); return; }
+        double xv = 3.0;
+        X->runtime_data = &xv;
+        lancius_training_graph* t1 = lancius_ir_autodiff(g, L);
+        CHECK(t1 != NULL, "first-order graph builds");
+        if (t1) {
+            lancius_schedule* s1 = lancius_ir_schedule(t1->graph);
+            CHECK(s1 != NULL, "first-order schedule builds");
+            if (s1) {
+                double g1 = floss(s1, t1->grad_nodes[X->id]);
+                CHECK(fabs(g1 - 27.0) < 1e-12, "first derivative of x^3 is 3x^2");
+                lancius_training_graph* t2 = lancius_ir_autodiff_grad(t1, t1->grad_nodes[X->id]);
+                CHECK(t2 != NULL, "second-order graph builds");
+                if (t2) {
+                    lancius_schedule* s2 = lancius_ir_schedule(t2->graph);
+                    CHECK(s2 != NULL, "second-order schedule builds");
+                    if (s2) {
+                        lancius_node* g2n = lancius_second_grad(t2, t1, X->id);
+                        CHECK(g2n != NULL, "second-order gradient node is addressable");
+                        if (g2n) {
+                            double g2 = floss(s2, g2n);
+                            CHECK(fabs(g2 - 18.0) < 1e-12, "second derivative of x^3 is 6x");
+                        }
+                        lancius_schedule_destroy(s2);
+                    }
+                    lancius_training_graph_destroy(t2);
+                }
+                lancius_schedule_destroy(s1);
+            }
+            lancius_training_graph_destroy(t1);
+        }
+        lancius_graph_destroy(g);
+    }
+    {
+        /* x^4: every VJP is a forward op (MUL), so it is twice differentiable.
+         * f' = 4x^3, f'' = 12x^2. */
+        lancius_graph* g = lancius_graph_create();
+        lancius_node* X = lancius_input(g, 1, 1);
+        lancius_node* A = X ? lancius_mul(g, X, X) : NULL;
+        lancius_node* L = A ? lancius_mul(g, A, A) : NULL;
+        CHECK(L != NULL, "x^4 graph builds");
+        if (L) {
+            double xv = 2.0;
+            X->runtime_data = &xv;
+            lancius_training_graph* t1 = lancius_ir_autodiff(g, L);
+            lancius_schedule* s1 = t1 ? lancius_ir_schedule(t1->graph) : NULL;
+            if (t1 && s1) {
+                double g1 = floss(s1, t1->grad_nodes[X->id]);
+                CHECK(fabs(g1 - 32.0) < 1e-12, "first derivative of x^4 is 4x^3");
+                lancius_training_graph* t2 = lancius_ir_autodiff_grad(t1, t1->grad_nodes[X->id]);
+                lancius_schedule* s2 = t2 ? lancius_ir_schedule(t2->graph) : NULL;
+                if (t2 && s2) {
+                    lancius_node* g2n = lancius_second_grad(t2, t1, X->id);
+                    double g2 = g2n ? floss(s2, g2n) : 1e300;
+                    CHECK(fabs(g2 - 48.0) < 1e-12, "second derivative of x^4 is 12x^2");
+                } else {
+                    CHECK(0, "x^4 second-order graph builds");
+                }
+                if (s2) lancius_schedule_destroy(s2);
+                if (t2) lancius_training_graph_destroy(t2);
+            } else {
+                CHECK(0, "x^4 first-order graph builds");
+            }
+            if (s1) lancius_schedule_destroy(s1);
+            if (t1) lancius_training_graph_destroy(t1);
+        }
+        lancius_graph_destroy(g);
+    }
+    {
+        /* tanh's VJP is TANH_BWD, a backward artifact: second-order
+         * differentiation must refuse it loudly, never return a wrong value. */
+        lancius_graph* g = lancius_graph_create();
+        lancius_node* X = lancius_input(g, 1, 1);
+        lancius_node* T = X ? lancius_tanh(g, X) : NULL;
+        CHECK(T != NULL, "tanh graph builds");
+        if (T) {
+            double xv = 0.7;
+            X->runtime_data = &xv;
+            lancius_training_graph* t1 = lancius_ir_autodiff(g, T);
+            lancius_schedule* s1 = t1 ? lancius_ir_schedule(t1->graph) : NULL;
+            if (t1 && s1) {
+                (void)floss(s1, t1->grad_nodes[X->id]);
+                lancius_clear_error();
+                lancius_training_graph* t2 = lancius_ir_autodiff_grad(t1, t1->grad_nodes[X->id]);
+                CHECK(t2 == NULL, "second-order through tanh is refused");
+                CHECK(lancius_get_error() == LANCIUS_ERROR_INVALID_MODEL,
+                      "refusal error is INVALID_MODEL");
+                if (t2) lancius_training_graph_destroy(t2);
+            } else {
+                CHECK(0, "tanh first-order graph builds");
+            }
+            if (s1) lancius_schedule_destroy(s1);
+            if (t1) lancius_training_graph_destroy(t1);
+        }
+        lancius_graph_destroy(g);
+    }
+}
+
+/* Per-sample gradients: a per-row loss with a one-hot seed gives exactly that
+ * sample's gradient, and summing the rows matches the ordinary backward. */
+static void t_per_sample(void) {
+    enum { B = 3, D = 2 };
+    double X[B * D], Y[B], W[D];
+    for (int i = 0; i < B * D; i++) X[i] = 0.2 * (double)(i + 1) - 0.4;
+    for (int i = 0; i < B; i++) Y[i] = 0.3 - 0.1 * (double)i;
+    W[0] = 0.5;
+    W[1] = -0.25;
+
+    lancius_graph* g = lancius_graph_create();
+    lancius_node* xn = lancius_input(g, B, D);
+    lancius_node* wn = lancius_input(g, D, 1);
+    lancius_node* yn = lancius_input(g, B, 1);
+    lancius_node* pred = (xn && wn) ? lancius_matmul(g, xn, wn) : NULL;
+    lancius_node* diff = (pred && yn) ? lancius_sub(g, pred, yn) : NULL;
+    lancius_node* rows = diff ? lancius_mul(g, diff, diff) : NULL; /* [B,1] */
+    CHECK(rows != NULL, "per-sample loss graph builds");
+    if (!rows) { lancius_graph_destroy(g); return; }
+    xn->runtime_data = X;
+    wn->runtime_data = W;
+    yn->runtime_data = Y;
+
+    double seed[B] = {0};
+    lancius_training_graph* tg = lancius_ir_autodiff_seeded(g, rows, seed);
+    CHECK(tg != NULL, "seeded autodiff builds");
+    if (!tg) { lancius_graph_destroy(g); return; }
+    lancius_schedule* bwd = lancius_ir_schedule(tg->graph);
+    lancius_arena* ar = lancius_arena_create(16 * 1024 * 1024);
+    CHECK(bwd && ar, "seeded backward schedules");
+
+    if (bwd && ar) {
+        double per[B * D];
+        CHECK(lancius_per_sample_grads(tg, wn, bwd, ar, seed, B, per) == 0,
+              "per-sample gradients run");
+        int ok = 1;
+        for (int r = 0; r < B; r++) {
+            double pr = X[r * D] * W[0] + X[r * D + 1] * W[1] - Y[r];
+            for (int d = 0; d < D; d++) {
+                double want = 2.0 * pr * X[r * D + d];
+                if (fabs(per[r * D + d] - want) > 1e-12 * (1.0 + fabs(want))) ok = 0;
+            }
+        }
+        CHECK(ok, "each per-sample gradient is 2*(x.w - y)*x");
+
+        /* Sum of per-sample grads == gradient of the summed loss. */
+        double sum[D] = {0, 0};
+        for (int r = 0; r < B; r++) for (int d = 0; d < D; d++) sum[d] += per[r * D + d];
+        double ones[B] = {1, 1, 1};
+        lancius_training_graph* tg1 = lancius_ir_autodiff_seeded(g, rows, ones);
+        lancius_schedule* b1 = tg1 ? lancius_ir_schedule(tg1->graph) : NULL;
+        if (b1) {
+            for (uint32_t w = 0; w < b1->wave_count; w++)
+                for (uint32_t k = 0; k < b1->waves[w].node_count; k++) {
+                    lancius_node* n = b1->waves[w].nodes[k];
+                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                }
+            lancius_clear_error();
+            lancius_schedule_execute(b1, ar);
+            lancius_node* gw = tg1 ? tg1->grad_nodes[wn->id] : NULL;
+            int sum_ok = gw && gw->runtime_data;
+            if (sum_ok)
+                for (int d = 0; d < D; d++)
+                    if (fabs(sum[d] - gw->runtime_data[d]) > 1e-12 * (1.0 + fabs(gw->runtime_data[d]))) sum_ok = 0;
+            CHECK(sum_ok, "per-sample grads sum to the summed-loss gradient");
+        } else {
+            CHECK(0, "ones-seed backward builds");
+        }
+        if (b1) lancius_schedule_destroy(b1);
+        if (tg1) lancius_training_graph_destroy(tg1);
+    }
+    if (bwd) lancius_schedule_destroy(bwd);
+    if (ar) lancius_arena_destroy(ar);
+    lancius_training_graph_destroy(tg);
+    lancius_graph_destroy(g);
+}
+
+typedef struct { size_t calls; double cap; } hook_ctx_t;
+
+static int cap_hook(void* ctx, uint32_t fwd_id, double* grad, size_t n) {
+    (void)fwd_id;
+    hook_ctx_t* h = (hook_ctx_t*)ctx;
+    h->calls++;
+    for (size_t i = 0; i < n; i++) {
+        if (grad[i] > h->cap) grad[i] = h->cap;
+        else if (grad[i] < -h->cap) grad[i] = -h->cap;
+    }
+    return 0;
+}
+
+static int abort_hook(void* ctx, uint32_t fwd_id, double* grad, size_t n) {
+    (void)ctx; (void)fwd_id; (void)grad; (void)n;
+    return 1;
+}
+
+/* Post-backward grad hooks: they see every harvested gradient, can modify it,
+ * and can abort. */
+static void t_grad_hooks(void) {
+    lancius_graph* g = lancius_graph_create();
+    lancius_node* X = lancius_input(g, 2, 2);
+    lancius_node* W = lancius_input(g, 2, 1);
+    lancius_node* P = (X && W) ? lancius_matmul(g, X, W) : NULL;
+    lancius_node* L = P ? lancius_sum(g, P) : NULL;
+    CHECK(L != NULL, "hook graph builds");
+    if (!L) { lancius_graph_destroy(g); return; }
+    double xd[4] = {0.5, -1.0, 2.0, 0.25};
+    double wd[2] = {3.0, -2.0};
+    X->runtime_data = xd;
+    W->runtime_data = wd;
+    lancius_training_graph* tg = lancius_ir_autodiff(g, L);
+    lancius_schedule* bwd = tg ? lancius_ir_schedule(tg->graph) : NULL;
+    CHECK(tg && bwd, "hook backward schedules");
+    if (tg && bwd) {
+        lancius_arena_reset(sc);
+        lancius_schedule_execute(bwd, sc);
+        size_t live = 0;
+        for (uint32_t i = 0; i < tg->max_id; i++)
+            if (tg->grad_nodes[i] && tg->grad_nodes[i]->runtime_data) live++;
+
+        hook_ctx_t h = {0, 0.5};
+        CHECK(lancius_training_graph_add_grad_hook(tg, cap_hook, &h) == 0, "hook registered");
+        CHECK(lancius_training_graph_apply_grad_hooks(tg) == 0, "hooks apply");
+        CHECK(h.calls == live, "the hook saw every harvested gradient");
+        int capped = 1;
+        for (uint32_t i = 0; i < tg->max_id; i++) {
+            lancius_node* gn = tg->grad_nodes[i];
+            if (!gn || !gn->runtime_data) continue;
+            size_t n = 0;
+            (void)lancius_node_elements_checked(gn, &n);
+            for (size_t k = 0; k < n; k++)
+                if (fabs(gn->runtime_data[k]) > 0.5 + 1e-15) capped = 0;
+        }
+        CHECK(capped, "the hook's clipping is visible in the grads");
+
+        CHECK(lancius_training_graph_add_grad_hook(tg, abort_hook, NULL) == 0, "abort hook registered");
+        lancius_clear_error();
+        CHECK(lancius_training_graph_apply_grad_hooks(tg) != 0, "an aborting hook fails the pass");
+        CHECK(lancius_get_error() != LANCIUS_ERROR_OK, "abort sets an error");
+
+        int rc = 0;
+        for (int i = 0; i < 8; i++) rc = lancius_training_graph_add_grad_hook(tg, cap_hook, &h);
+        CHECK(rc != 0, "the hook list is bounded");
+    }
+    if (bwd) lancius_schedule_destroy(bwd);
+    if (tg) lancius_training_graph_destroy(tg);
+    lancius_graph_destroy(g);
+}
+
 int main(void) {
     printf("TRAIN BACKWARD AUDIT (R3-2)\n");
     sc = lancius_arena_create(64 * 1024 * 1024);
@@ -287,6 +543,9 @@ int main(void) {
     t_rmsnorm();
     t_matmul_batched();
     t_broadcast_vjp();
+    t_higher_order();
+    t_per_sample();
+    t_grad_hooks();
     lancius_arena_destroy(sc);
     printf("TRAIN BACKWARD AUDIT COMPLETE: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

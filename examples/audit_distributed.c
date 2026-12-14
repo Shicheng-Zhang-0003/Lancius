@@ -33,6 +33,10 @@
 #define COUNT 257
 
 typedef struct {
+    double tp[2][20];      /* [rank][4*5] tensor-parallel matmul result */
+    double zero_w[2][2][4]; /* [rank][param][elem] after shard+step+gather */
+    size_t zero_np[2];     /* group params held by each rank */
+    double zero_tot[2];    /* group state elements held by each rank */
     double sum[WORLD][COUNT];
     double maxv[WORLD][COUNT];
     double minv[WORLD][COUNT];
@@ -178,6 +182,52 @@ static void train_rows(trow_t* rows, size_t n, size_t offset) {
         for (int d = 0; d < 4; d++) rows[i].x[d] = sin((double)(j * 4 + d) * 0.31);
         rows[i].y = 0.5 * rows[i].x[0] - 0.25 * rows[i].x[1] + 0.125 * rows[i].x[2];
     }
+}
+
+/* One sharded AdamW step: each rank owns half the params, then gathers. */
+static void child_zero(int rank, const lancius_dist_endpoint* eps, shared_t* sh) {
+    lancius_dist* d = lancius_dist_create(rank, 2, eps, 10000);
+    if (!d) _exit(30);
+    lancius_module_t* mod = lancius_module_create("z");
+    lancius_param_t* p0 = lancius_module_add_param(mod, "w0", 4, 1);
+    lancius_param_t* p1 = lancius_module_add_param(mod, "w1", 4, 1);
+    if (!mod || !p0 || !p1) _exit(31);
+    for (int i = 0; i < 4; i++) {
+        p0->data[i] = 0.1 * (i + 1);
+        p0->grad[i] = 0.2 - 0.05 * i;
+        p1->data[i] = -0.3 + 0.1 * i;
+        p1->grad[i] = -0.1 + 0.03 * i;
+    }
+    lancius_optimizer_t* opt = lancius_optimizer_create(LANC_OPT_ADAMW);
+    lancius_param_t* all[2] = {p0, p1};
+    if (!opt || lancius_optimizer_add_group(opt, all, 2, 1.0, 0.01) != 0) _exit(32);
+    if (lancius_optimizer_shard_group(opt, 0, d) != 0) _exit(33);
+    lancius_optimizer_step(opt, 0.05);
+    if (lancius_optimizer_gather_params(opt, d) != 0) _exit(34);
+    sh->zero_np[rank] = opt->groups[0].nparams;
+    sh->zero_tot[rank] = (double)opt->groups[0].total_n;
+    for (int i = 0; i < 4; i++) {
+        sh->zero_w[rank][0][i] = p0->data[i];
+        sh->zero_w[rank][1][i] = p1->data[i];
+    }
+    lancius_optimizer_destroy(opt);
+    lancius_module_destroy(mod);
+    lancius_dist_destroy(d);
+    _exit(0);
+}
+
+/* Tensor-parallel linear: the output columns are split, then gathered. */
+static void child_tp(int rank, const lancius_dist_endpoint* eps, shared_t* sh) {
+    lancius_dist* d = lancius_dist_create(rank, 2, eps, 10000);
+    if (!d) _exit(40);
+    enum { M = 4, K = 6, N = 5 };
+    double a[M * K], w[K * N], out[M * N];
+    for (int i = 0; i < M * K; i++) a[i] = 0.1 * (double)(i + 1) - 0.4;
+    for (int i = 0; i < K * N; i++) w[i] = 0.2 - 0.03 * (double)i;
+    if (lancius_parallel_matmul(d, out, a, w, M, K, N) != 0) _exit(41);
+    for (int i = 0; i < M * N; i++) sh->tp[rank][i] = out[i];
+    lancius_dist_destroy(d);
+    _exit(0);
 }
 
 int main(void) {
@@ -362,6 +412,93 @@ int main(void) {
         lancius_dist* d = lancius_dist_create(0, 2, pair, 300);
         check(d == NULL, "unreachable peer is rejected");
         check(lancius_get_error() != LANCIUS_ERROR_OK, "unreachable peer sets an error");
+    }
+
+    /* ZeRO-1: sharded optimizer state, gathered weights. */
+    {
+        int zports[2] = {pick_free_port(), pick_free_port()};
+        lancius_dist_endpoint zeps[2];
+        for (int i = 0; i < 2; i++) { zeps[i].host = "127.0.0.1"; zeps[i].port = zports[i]; }
+        pid_t kids3[2];
+        int ok_fork = 1;
+        for (int r = 0; r < 2; r++) {
+            pid_t pid = fork();
+            if (pid == 0) child_zero(r, zeps, sh);
+            if (pid < 0) { ok_fork = 0; break; }
+            kids3[r] = pid;
+        }
+        check(ok_fork, "ZeRO ranks forked");
+        int exit_ok = 1;
+        for (int r = 0; r < 2; r++) {
+            int st = 0;
+            if (waitpid(kids3[r], &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) exit_ok = 0;
+        }
+        check(exit_ok, "ZeRO ranks exited cleanly");
+        check(sh->zero_np[0] == 1 && sh->zero_np[1] == 1, "each rank holds half the parameters");
+        check(sh->zero_tot[0] == 4.0 && sh->zero_tot[1] == 4.0, "optimizer state is halved per rank");
+
+        /* Serial reference with the same init and grads. */
+        lancius_module_t* mod = lancius_module_create("z");
+        lancius_param_t* p0 = lancius_module_add_param(mod, "w0", 4, 1);
+        lancius_param_t* p1 = lancius_module_add_param(mod, "w1", 4, 1);
+        if (p0 && p1) {
+            for (int i = 0; i < 4; i++) {
+                p0->data[i] = 0.1 * (i + 1);
+                p0->grad[i] = 0.2 - 0.05 * i;
+                p1->data[i] = -0.3 + 0.1 * i;
+                p1->grad[i] = -0.1 + 0.03 * i;
+            }
+            lancius_optimizer_t* opt = lancius_optimizer_create(LANC_OPT_ADAMW);
+            lancius_param_t* all[2] = {p0, p1};
+            if (opt && lancius_optimizer_add_group(opt, all, 2, 1.0, 0.01) == 0) {
+                lancius_optimizer_step(opt, 0.05);
+                int same = 1;
+                for (int r = 0; r < 2; r++)
+                    for (int i = 0; i < 4; i++) {
+                        if (sh->zero_w[r][0][i] != p0->data[i]) same = 0;
+                        if (sh->zero_w[r][1][i] != p1->data[i]) same = 0;
+                    }
+                check(same, "gathered weights equal a serial optimizer step exactly");
+            } else {
+                check(0, "serial reference optimizer builds");
+            }
+            if (opt) lancius_optimizer_destroy(opt);
+        }
+        lancius_module_destroy(mod);
+    }
+
+    /* Tensor parallel: split columns, gather, match a serial matmul. */
+    {
+        int tports[2] = {pick_free_port(), pick_free_port()};
+        lancius_dist_endpoint teps[2];
+        for (int i = 0; i < 2; i++) { teps[i].host = "127.0.0.1"; teps[i].port = tports[i]; }
+        pid_t kids4[2];
+        int ok_fork = 1;
+        for (int r = 0; r < 2; r++) {
+            pid_t pid = fork();
+            if (pid == 0) child_tp(r, teps, sh);
+            if (pid < 0) { ok_fork = 0; break; }
+            kids4[r] = pid;
+        }
+        check(ok_fork, "tensor-parallel ranks forked");
+        int exit_ok = 1;
+        for (int r = 0; r < 2; r++) {
+            int st = 0;
+            if (waitpid(kids4[r], &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) exit_ok = 0;
+        }
+        check(exit_ok, "tensor-parallel ranks exited cleanly");
+        {
+            enum { M = 4, K = 6, N = 5 };
+            double a[M * K], w[K * N], ref[M * N];
+            for (int i = 0; i < M * K; i++) a[i] = 0.1 * (double)(i + 1) - 0.4;
+            for (int i = 0; i < K * N; i++) w[i] = 0.2 - 0.03 * (double)i;
+            kernel_matmul(ref, a, w, M, K, N);
+            int same = 1;
+            for (int r = 0; r < 2; r++)
+                for (int i = 0; i < M * N; i++)
+                    if (sh->tp[r][i] != ref[i]) same = 0;
+            check(same, "tensor-parallel matmul equals the serial matmul exactly");
+        }
     }
 
     /* Environment plumbing for multi-process launches. */

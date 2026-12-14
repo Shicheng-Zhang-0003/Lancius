@@ -794,6 +794,112 @@ static void test_weight_tying(void) {
     lancius_module_destroy(m);
 }
 
+static void test_sequence_packing(void) {
+    printf("\n-- sequence packing --\n");
+    /* Three sequences (len 3, 2, 4) concatenated in `seqs`, packed into
+     * rows of 6 with pad token 9. */
+    uint32_t seqs[9] = {1, 2, 3,  4, 5,  6, 7, 8, 9};
+    size_t lens[3] = {3, 2, 4};
+    enum { ROW = 6, MAXR = 4 };
+    uint32_t rows[MAXR * ROW];
+    uint32_t seg[MAXR * ROW];
+    size_t row_lens[MAXR];
+    int n = lancius_pack_sequences(seqs, lens, 3, 9, ROW, rows, row_lens, seg, MAXR);
+    CHECK("three sequences pack into two rows", n == 2);
+    CHECK("first row is full (3 + 2 + pad)", row_lens[0] == 5);
+    CHECK("second row holds the 4-token sequence", row_lens[1] == 4);
+    CHECK("tokens are concatenated in order",
+          rows[0] == 1 && rows[1] == 2 && rows[2] == 3 && rows[3] == 4 && rows[4] == 5 && rows[5] == 9);
+    CHECK("second row continues the stream",
+          rows[ROW] == 6 && rows[ROW + 3] == 9 && rows[ROW + 4] == 9 && rows[ROW + 5] == 9);
+    CHECK("segments are per source sequence",
+          seg[0] == 1 && seg[2] == 1 && seg[3] == 2 && seg[4] == 2 && seg[5] == 0);
+    CHECK("second row is a new segment",
+          seg[ROW] == 3 && seg[ROW + 3] == 3 && seg[ROW + 4] == 0);
+
+    /* Block-diagonal causal mask: no attention across segments. */
+    double mask[ROW * ROW];
+    CHECK("mask builds", lancius_pack_mask(seg, ROW, mask, -1e30) == 0);
+    CHECK("token 4 (segment 2) cannot see segment 1", mask[4 * ROW + 0] == -1e30);
+    CHECK("token 4 sees itself and its predecessor", mask[4 * ROW + 4] == 0.0 && mask[4 * ROW + 3] == 0.0);
+    CHECK("causal: token 3 cannot see token 4", mask[3 * ROW + 4] == -1e30);
+    CHECK("padding row is fully masked", mask[5 * ROW + 0] == -1e30 && mask[5 * ROW + 5] == -1e30);
+
+    /* A sequence longer than the row is rejected. */
+    size_t long_len[1] = {ROW + 1};
+    lancius_clear_error();
+    CHECK("an over-long sequence is rejected",
+          lancius_pack_sequences(seqs, long_len, 1, 9, ROW, rows, row_lens, seg, MAXR) != 0);
+    /* Too few rows is rejected rather than silently truncating. */
+    lancius_clear_error();
+    CHECK("too few rows is rejected",
+          lancius_pack_sequences(seqs, lens, 3, 9, ROW, rows, row_lens, seg, 1) != 0);
+}
+
+static int counting_transform(void* ctx, void* row, size_t row_bytes) {
+    (void)row; (void)row_bytes;
+    (*(int*)ctx)++;
+    return 0;
+}
+
+static int failing_transform(void* ctx, void* row, size_t row_bytes) {
+    (void)ctx; (void)row; (void)row_bytes;
+    return 1;
+}
+
+static void test_prefetch(void) {
+    printf("\n-- loader transform + prefetch --\n");
+    enum { NR = 100, W = 4, B = 8 };
+    uint32_t data[NR][W];
+    for (int r = 0; r < NR; r++)
+        for (int w = 0; w < W; w++) data[r][w] = (uint32_t)(r * W + w);
+    lancius_dataset_t* ds = lancius_dataset_wrap(data, NR, sizeof(data[0]));
+    CHECK("dataset wraps", ds != NULL);
+    if (!ds) return;
+    lancius_data_iter_t* plain = lancius_data_iter_create(ds, B, 1, 7, 0);
+    lancius_data_iter_t* pf = lancius_data_iter_create(ds, B, 1, 7, 0);
+    CHECK("iterators create", plain && pf);
+    if (!plain || !pf) return;
+    int pf_rc = lancius_data_iter_enable_prefetch(pf); /* stateful: never inside CHECK */
+    CHECK("prefetch enables", pf_rc == 0);
+    int tc_plain = 0, tc_pf = 0;
+    lancius_data_iter_set_transform(plain, counting_transform, &tc_plain);
+    lancius_data_iter_set_transform(pf, counting_transform, &tc_pf);
+
+    int same = 1;
+    size_t nb = 0;
+    for (;;) {
+        int a = lancius_data_iter_next(plain);
+        int b = lancius_data_iter_next(pf);
+        if (a != b) { same = 0; break; }
+        if (!a) break;
+        if (plain->batch_n != pf->batch_n ||
+            memcmp(plain->batch_ptr, pf->batch_ptr, plain->batch_n * sizeof(data[0])) != 0) same = 0;
+        nb++;
+    }
+    CHECK("prefetch yields the same batches in the same order", same);
+    CHECK("all batches seen (including the partial last one)", nb == (NR + B - 1) / B);
+    CHECK("transform runs per row (plain)", tc_plain == NR);
+    CHECK("transform runs per row (prefetch)", tc_pf == NR);
+
+    /* Epoch restart after the worker ran. */
+    lancius_data_iter_reset_epoch(pf);
+    int restart = lancius_data_iter_next(pf);
+    CHECK("epoch restarts with the worker", restart == 1);
+
+    /* A failing transform surfaces as an error, not a silent short epoch. */
+    lancius_data_iter_set_transform(pf, failing_transform, NULL);
+    lancius_clear_error();
+    int r = 1;
+    while (r) r = lancius_data_iter_next(pf);
+    CHECK("a failing transform stops the epoch with an error",
+          lancius_get_error() != LANCIUS_ERROR_OK);
+
+    lancius_data_iter_destroy(pf);
+    lancius_data_iter_destroy(plain);
+    lancius_dataset_close(ds);
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("  Lancius: TRAINING FRAMEWORK AUDIT\n");
@@ -809,6 +915,8 @@ int main(void) {
     test_dataset();
     test_trainer_checkpoint();
     test_weight_tying();
+    test_sequence_packing();
+    test_prefetch();
     printf("\n============================================================\n");
     printf("  RESULT: %s (%d/%d checks)\n", FAILURES ? "FAIL" : "PASS", CHECKS - FAILURES, CHECKS);
     printf("============================================================\n");
