@@ -123,6 +123,12 @@ typedef struct {
     size_t total_n;
     double* m;                  /* owned state (SGDM/Adam/AdamW) */
     double* v;                  /* owned state (Adam/AdamW), NULL for SGD/SGDM */
+    /* ZeRO-1 sharding (see lancius_optimizer_shard_group). */
+    int sharded;
+    size_t shard_world;
+    lancius_param_t** shard_all; /* every param of the original group */
+    size_t shard_all_n;
+    size_t* shard_owner;         /* [shard_all_n]: rank owning each param */
 } lancius_param_group_t;
 
 typedef struct lancius_optimizer {
@@ -130,12 +136,27 @@ typedef struct lancius_optimizer {
     lancius_param_group_t* groups;
     size_t ngroups, groups_cap;
     long step;                  /* global step count (info) */
+    lancius_dist* dist;         /* set by lancius_optimizer_set_distributed */
 } lancius_optimizer_t;
 
 lancius_optimizer_t* lancius_optimizer_create(lancius_opt_kind_t kind);
 void lancius_optimizer_destroy(lancius_optimizer_t* opt);
 /* lr_ratio/wd are group settings; momentum/betas/eps default to
  * 0.9 / 0.9 / 0.999 / 1e-8 unless set afterwards via the group struct. */
+/*
+ * ZeRO-1 optimizer-state sharding: after the gradients are averaged, each rank
+ * keeps only its slice of the group (params are partitioned by index modulo
+ * world size), so the m/v state is 1/world of the full size. lancius_optimizer_step
+ * updates the slice and lancius_optimizer_gather_params broadcasts the updated
+ * values, so every rank ends with the full model again. The group's pointer
+ * list of all params is kept for the gather; only optimizer state is sharded.
+ * With tr->dist set the trainer performs the gather after the step.
+ */
+int lancius_optimizer_shard_group(lancius_optimizer_t* opt, size_t group, lancius_dist* dist);
+int lancius_optimizer_gather_params(lancius_optimizer_t* opt, lancius_dist* dist);
+/* Make the trainer gather after each optimizer step (needs tr->dist). */
+int lancius_optimizer_set_distributed(lancius_optimizer_t* opt, lancius_dist* dist);
+
 int lancius_optimizer_add_group(lancius_optimizer_t* opt, lancius_param_t* const* params,
                                 size_t nparams, double lr_ratio, double wd);
 /* One step over all groups at base_lr (per-group lr = base_lr*lr_ratio).
@@ -208,10 +229,34 @@ typedef struct lancius_dataset {
 
 /* Memory-map a raw row file (row_bytes per row) read-only; falls back
  * to a heap copy when mmap is unavailable. */
+/*
+ * Sequence packing for variable-length corpora: concatenate sequences into
+ * fixed `row_len` windows. Each source sequence gets its own segment id
+ * (starting at 1); unused tail positions are filled with `pad` and segment 0.
+ * out_rows is [max_rows, row_len], out_lens [max_rows], out_seg
+ * [max_rows, row_len]. Returns the number of rows written, or -1 (a sequence
+ * longer than row_len, or more sequences than max_rows can hold).
+ */
+int lancius_pack_sequences(const uint32_t* seqs, const size_t* lens, size_t n,
+                           uint32_t pad, size_t row_len,
+                           uint32_t* out_rows, size_t* out_lens,
+                           uint32_t* out_seg, size_t max_rows);
+
+/*
+ * Block-diagonal causal mask for a packed row: mask[t,u] = 0 iff u <= t and
+ * seg[u] == seg[t] != 0, else neg_inf. Padding rows (seg 0) are fully masked,
+ * which the attention op maps to zeros.
+ */
+int lancius_pack_mask(const uint32_t* seg, size_t row_len, double* mask, double neg_inf);
+
 lancius_dataset_t* lancius_dataset_open(const char* path, size_t row_bytes);
 /* Wrap existing memory (not owned, not copied). */
 lancius_dataset_t* lancius_dataset_wrap(const void* rows, size_t nrows, size_t row_bytes);
 void lancius_dataset_close(lancius_dataset_t* ds);
+
+/* Per-row transform applied while gathering (e.g. decoding, augmentation).
+ * Return 0 to keep the row, nonzero to fail the epoch with an error. */
+typedef int (*lancius_row_transform_fn)(void* ctx, void* row, size_t row_bytes);
 
 typedef struct lancius_data_iter {
     const lancius_dataset_t* ds;
@@ -225,6 +270,21 @@ typedef struct lancius_data_iter {
     void* buffer;               /* gathered batch rows (owned) */
     const void* batch_ptr;      /* == buffer when nrows>0 */
     size_t batch_n;
+    lancius_row_transform_fn transform;
+    void* transform_ctx;
+    /* Optional one-batch lookahead on a worker thread. */
+    int prefetch;
+    void* buffer_alt;
+    void* worker;               /* pthread_t storage, opaque to callers */
+    void* mu;
+    void* cond;
+    int worker_started;
+    int stop;
+    int fetch_request;
+    int pending_ready;
+    int pending_n;
+    int epoch_done;
+    int worker_error;
 } lancius_data_iter_t;
 
 lancius_data_iter_t* lancius_data_iter_create(const lancius_dataset_t* ds, size_t batch,
@@ -234,6 +294,17 @@ void lancius_data_iter_destroy(lancius_data_iter_t* it);
 void lancius_data_iter_reset_epoch(lancius_data_iter_t* it);
 /* Returns 1 when a batch is ready in it->batch_ptr/it->batch_n, 0 at epoch end. */
 int lancius_data_iter_next(lancius_data_iter_t* it);
+/* Apply fn to every gathered row (before the batch is returned). */
+void lancius_data_iter_set_transform(lancius_data_iter_t* it,
+                                     lancius_row_transform_fn fn, void* ctx);
+/*
+ * Enable a one-batch lookahead: a worker thread gathers (and transforms) the
+ * next batch while the trainer consumes the current one. next() keeps its
+ * contract; errors from the worker surface as a 0 return with a
+ * thread-local error. Call before the epoch loop; reset_epoch and destroy
+ * stop the worker safely.
+ */
+int lancius_data_iter_enable_prefetch(lancius_data_iter_t* it);
 
 /* ---------------- trainer ---------------- */
 typedef struct lancius_trainer lancius_trainer_t;

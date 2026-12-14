@@ -335,3 +335,52 @@ int lancius_barrier(lancius_dist* d) {
     }
     return 0;
 }
+
+int lancius_parallel_matmul(lancius_dist* d, double* out, const double* a,
+                            const double* w, size_t M, size_t K, size_t N) {
+    if (!d || !out || !a || !w) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (M == 0 || K == 0 || N == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    if (M > SIZE_MAX / K || M > SIZE_MAX / N || M * N > SIZE_MAX / sizeof(double)) {
+        lancius_set_error(LANCIUS_ERROR_OVERFLOW); return -1;
+    }
+    size_t world = (size_t)lancius_dist_world_size(d);
+    size_t rank = (size_t)lancius_dist_rank(d);
+    if (world == 0 || rank >= world || world > N) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+
+    /* Contiguous partition of N columns: rank r owns [start, end). */
+    size_t base = N / world, rem = N % world;
+    size_t start = 0;
+    for (size_t r = 0; r < rank; r++) start += base + (r < rem ? 1 : 0);
+    size_t count = base + (rank < rem ? 1 : 0);
+    size_t max_count = base + (rem ? 1 : 0);
+
+    double* local = (double*)malloc((M * max_count > 0 ? M * max_count : 1) * sizeof(double));
+    if (!local) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+    for (size_t r = 0; r < M; r++)
+        for (size_t c = 0; c < count; c++) {
+            double acc = 0.0;
+            for (size_t k = 0; k < K; k++) acc += a[r * K + k] * w[k * N + start + c];
+            local[r * max_count + c] = acc;
+        }
+
+    /* All-gather: rank r broadcasts its slice, everyone copies it in place. */
+    int rc = 0;
+    size_t off = 0;
+    for (size_t r = 0; r < world && rc == 0; r++) {
+        size_t rcount = base + (r < rem ? 1 : 0);
+        double* flat = (double*)malloc((M * rcount > 0 ? M * rcount : 1) * sizeof(double));
+        if (!flat) { rc = -1; break; }
+        if (rank == r)
+            for (size_t row = 0; row < M; row++)
+                memcpy(flat + row * rcount, local + row * max_count, rcount * sizeof(double));
+        if (lancius_dist_broadcast(d, flat, M * rcount, (int)r) != 0) rc = -1;
+        else
+            for (size_t row = 0; row < M; row++)
+                memcpy(out + row * N + off, flat + row * rcount, rcount * sizeof(double));
+        free(flat);
+        off += rcount;
+    }
+    free(local);
+    if (rc != 0) lancius_set_error(LANCIUS_ERROR_IO);
+    return rc;
+}

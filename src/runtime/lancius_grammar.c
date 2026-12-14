@@ -200,6 +200,239 @@ int lancius_char_dfa_accepts(const lancius_char_dfa* dfa, uint32_t state) {
     return dfa->accept[state] ? 1 : 0;
 }
 
+int lancius_char_dfa_match(const lancius_char_dfa* dfa, const char* text, size_t n,
+                           uint32_t* out_state) {
+    if (!dfa || (!text && n > 0) || !out_state) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    uint32_t st = dfa->start;
+    for (size_t i = 0; i < n; i++) {
+        st = dfa->table[(size_t)st * 256 + (uint8_t)text[i]];
+        if (st == UINT32_MAX) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
+    }
+    *out_state = st;
+    return 0;
+}
+
+/* ---------------- JSON grammar ---------------- */
+
+enum {
+    JP_VALUE, JP_OBJ_KEY_FIRST, JP_OBJ_KEY, JP_OBJ_COLON, JP_OBJ_NEXT,
+    JP_ARR_FIRST, JP_ARR_VALUE, JP_ARR_NEXT,
+    JP_VSTR, JP_VESC, JP_VU1, JP_VU2, JP_VU3, JP_VU4,
+    JP_KSTR, JP_KESC, JP_KU1, JP_KU2, JP_KU3, JP_KU4,
+    JP_NUM_MINUS, JP_NUM_ZERO, JP_NUM_INT, JP_NUM_DOT, JP_NUM_FRAC,
+    JP_NUM_E, JP_NUM_ESIGN, JP_NUM_EEXP,
+    JP_LIT_T, JP_LIT_TR, JP_LIT_TRU,
+    JP_LIT_F, JP_LIT_FA, JP_LIT_FAL, JP_LIT_FALS,
+    JP_LIT_N, JP_LIT_NU, JP_LIT_NUL,
+    JP_DONE, JP_COUNT
+};
+
+typedef struct { lancius_char_dfa* d; size_t nstack; size_t max_depth; } jbuild;
+
+static uint32_t jid(const jbuild* j, uint32_t phase, size_t stack) {
+    return (uint32_t)(phase * j->nstack + stack);
+}
+
+static int jset(jbuild* j, uint32_t fp, size_t fs, uint8_t byte, uint32_t tp, size_t ts) {
+    return lancius_char_dfa_set_transition(j->d, jid(j, fp, fs), byte, jid(j, tp, ts));
+}
+
+static int jrange(jbuild* j, uint32_t fp, size_t fs, uint8_t b0, uint8_t b1, uint32_t tp, size_t ts) {
+    return lancius_char_dfa_set_range(j->d, jid(j, fp, fs), b0, b1, jid(j, tp, ts));
+}
+
+static size_t sk_len(size_t code) {
+    size_t l = 0;
+    while ((code >> l) > 1) l++;
+    return l;
+}
+
+/* push puts the newest context in bit 0 (code = (code << 1) | bit), so the
+ * top of the stack is the low bit, and pop is a right shift. */
+static size_t sk_top(size_t code) {
+    return code & 1u;
+}
+
+static int is_ws(uint8_t b) { return b == ' ' || b == '\t' || b == '\n' || b == '\r'; }
+
+/* The phase after a value completes at `code`. */
+static uint32_t after_phase(size_t code) {
+    if (code == 1) return JP_DONE;
+    return sk_top(code) == 0 ? JP_OBJ_NEXT : JP_ARR_NEXT;
+}
+
+/* Transitions out of a completed number for a structural byte. */
+static int jnumber_struct(jbuild* j, uint32_t phase, size_t code, uint8_t b) {
+    if (is_ws(b)) return jset(j, phase, code, b, after_phase(code), code);
+    if (code == 1) return 0; /* top-level number: only ws may follow */
+    size_t top = sk_top(code);
+    if (b == ',' && top == 0) return jset(j, phase, code, b, JP_OBJ_KEY, code);
+    if (b == ',' && top == 1) return jset(j, phase, code, b, JP_ARR_VALUE, code);
+    if (b == '}' && top == 0) return jset(j, phase, code, b, after_phase(code >> 1), code >> 1);
+    if (b == ']' && top == 1) return jset(j, phase, code, b, after_phase(code >> 1), code >> 1);
+    return 0;
+}
+
+/* Transitions of "a value may start here" (no array-close option). */
+static int jvalue_starts(jbuild* j, uint32_t phase, size_t code, size_t depth) {
+    if (jrange(j, phase, code, ' ', ' ' + 1, phase, code) != 0) return -1;
+    if (jset(j, phase, code, '\t', phase, code) != 0) return -1;
+    if (jset(j, phase, code, '\n', phase, code) != 0) return -1;
+    if (jset(j, phase, code, '\r', phase, code) != 0) return -1;
+    if (depth < j->max_depth) {
+        if (jset(j, phase, code, '{', JP_OBJ_KEY_FIRST, (code << 1) | 0) != 0) return -1;
+        if (jset(j, phase, code, '[', JP_ARR_FIRST, (code << 1) | 1) != 0) return -1;
+    }
+    if (jset(j, phase, code, '"', JP_VSTR, code) != 0) return -1;
+    if (jset(j, phase, code, '-', JP_NUM_MINUS, code) != 0) return -1;
+    if (jset(j, phase, code, '0', JP_NUM_ZERO, code) != 0) return -1;
+    if (jrange(j, phase, code, '1', '9' + 1, JP_NUM_INT, code) != 0) return -1;
+    if (jset(j, phase, code, 't', JP_LIT_T, code) != 0) return -1;
+    if (jset(j, phase, code, 'f', JP_LIT_F, code) != 0) return -1;
+    if (jset(j, phase, code, 'n', JP_LIT_N, code) != 0) return -1;
+    return 0;
+}
+
+static int jstring_states(jbuild* j, size_t code, uint32_t body, uint32_t esc,
+                          uint32_t u1, uint32_t u2, uint32_t u3, uint32_t u4) {
+    for (unsigned b = 0; b < 256; b++) {
+        if (b < 0x20 || b == '"' || b == '\\') continue;
+        if (jset(j, body, code, (uint8_t)b, body, code) != 0) return -1;
+    }
+    if (jset(j, body, code, '\\', esc, code) != 0) return -1;
+    const char simple[] = "\"\\/bfnrt";
+    for (size_t i = 0; i < sizeof(simple) - 1; i++)
+        if (jset(j, esc, code, (uint8_t)simple[i], body, code) != 0) return -1;
+    if (jset(j, esc, code, 'u', u1, code) != 0) return -1;
+    const uint32_t hx[4] = {u1, u2, u3, u4};
+    for (int i = 0; i < 4; i++) {
+        uint32_t next = (i == 3) ? body : hx[i + 1];
+        if (jrange(j, hx[i], code, '0', '9' + 1, next, code) != 0) return -1;
+        if (jrange(j, hx[i], code, 'a', 'f' + 1, next, code) != 0) return -1;
+        if (jrange(j, hx[i], code, 'A', 'F' + 1, next, code) != 0) return -1;
+    }
+    return 0;
+}
+
+lancius_char_dfa* lancius_json_char_dfa(size_t max_depth) {
+    if (max_depth == 0 || max_depth > 8) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    jbuild j;
+    j.nstack = (size_t)1 << (max_depth + 1);
+    j.max_depth = max_depth;
+    j.d = lancius_char_dfa_create((size_t)JP_COUNT * j.nstack, jid(&j, JP_VALUE, 1));
+    if (!j.d) return NULL;
+    size_t depth_max = max_depth;
+
+    for (size_t code = 1; code < j.nstack; code++) {
+        size_t depth = sk_len(code);
+        if (depth > depth_max) continue;
+
+        /* value starts, and the array variants */
+        if (jvalue_starts(&j, JP_VALUE, code, depth) != 0) goto fail;
+        if (jvalue_starts(&j, JP_ARR_VALUE, code, depth) != 0) goto fail;
+        if (jvalue_starts(&j, JP_ARR_FIRST, code, depth) != 0) goto fail;
+        if (jset(&j, JP_ARR_FIRST, code, ']', after_phase(code >> 1), code >> 1) != 0) goto fail;
+
+        /* object structure */
+        if (jrange(&j, JP_OBJ_KEY_FIRST, code, ' ', ' ' + 1, JP_OBJ_KEY_FIRST, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_KEY_FIRST, code, '\t', JP_OBJ_KEY_FIRST, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_KEY_FIRST, code, '\n', JP_OBJ_KEY_FIRST, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_KEY_FIRST, code, '\r', JP_OBJ_KEY_FIRST, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_KEY_FIRST, code, '}', after_phase(code >> 1), code >> 1) != 0) goto fail;
+        if (jset(&j, JP_OBJ_KEY_FIRST, code, '"', JP_KSTR, code) != 0) goto fail;
+        if (jrange(&j, JP_OBJ_KEY, code, ' ', ' ' + 1, JP_OBJ_KEY, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_KEY, code, '\t', JP_OBJ_KEY, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_KEY, code, '\n', JP_OBJ_KEY, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_KEY, code, '\r', JP_OBJ_KEY, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_KEY, code, '"', JP_KSTR, code) != 0) goto fail;
+        if (jrange(&j, JP_OBJ_COLON, code, ' ', ' ' + 1, JP_OBJ_COLON, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_COLON, code, '\t', JP_OBJ_COLON, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_COLON, code, '\n', JP_OBJ_COLON, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_COLON, code, '\r', JP_OBJ_COLON, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_COLON, code, ':', JP_VALUE, code) != 0) goto fail;
+        if (jrange(&j, JP_OBJ_NEXT, code, ' ', ' ' + 1, JP_OBJ_NEXT, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_NEXT, code, '\t', JP_OBJ_NEXT, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_NEXT, code, '\n', JP_OBJ_NEXT, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_NEXT, code, '\r', JP_OBJ_NEXT, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_NEXT, code, ',', JP_OBJ_KEY, code) != 0) goto fail;
+        if (jset(&j, JP_OBJ_NEXT, code, '}', after_phase(code >> 1), code >> 1) != 0) goto fail;
+        if (jrange(&j, JP_ARR_NEXT, code, ' ', ' ' + 1, JP_ARR_NEXT, code) != 0) goto fail;
+        if (jset(&j, JP_ARR_NEXT, code, '\t', JP_ARR_NEXT, code) != 0) goto fail;
+        if (jset(&j, JP_ARR_NEXT, code, '\n', JP_ARR_NEXT, code) != 0) goto fail;
+        if (jset(&j, JP_ARR_NEXT, code, '\r', JP_ARR_NEXT, code) != 0) goto fail;
+        if (jset(&j, JP_ARR_NEXT, code, ',', JP_ARR_VALUE, code) != 0) goto fail;
+        if (jset(&j, JP_ARR_NEXT, code, ']', after_phase(code >> 1), code >> 1) != 0) goto fail;
+
+        /* strings: value body closes into the enclosing structure, key body
+         * expects a colon */
+        if (jstring_states(&j, code, JP_VSTR, JP_VESC, JP_VU1, JP_VU2, JP_VU3, JP_VU4) != 0) goto fail;
+        if (jset(&j, JP_VSTR, code, '"', after_phase(code), code) != 0) goto fail;
+        if (jstring_states(&j, code, JP_KSTR, JP_KESC, JP_KU1, JP_KU2, JP_KU3, JP_KU4) != 0) goto fail;
+        if (jset(&j, JP_KSTR, code, '"', JP_OBJ_COLON, code) != 0) goto fail;
+
+        /* numbers */
+        if (jset(&j, JP_NUM_MINUS, code, '0', JP_NUM_ZERO, code) != 0) goto fail;
+        if (jrange(&j, JP_NUM_MINUS, code, '1', '9' + 1, JP_NUM_INT, code) != 0) goto fail;
+        if (jset(&j, JP_NUM_ZERO, code, '.', JP_NUM_DOT, code) != 0) goto fail;
+        if (jset(&j, JP_NUM_ZERO, code, 'e', JP_NUM_E, code) != 0) goto fail;
+        if (jset(&j, JP_NUM_ZERO, code, 'E', JP_NUM_E, code) != 0) goto fail;
+        if (jrange(&j, JP_NUM_INT, code, '0', '9' + 1, JP_NUM_INT, code) != 0) goto fail;
+        if (jset(&j, JP_NUM_INT, code, '.', JP_NUM_DOT, code) != 0) goto fail;
+        if (jset(&j, JP_NUM_INT, code, 'e', JP_NUM_E, code) != 0) goto fail;
+        if (jset(&j, JP_NUM_INT, code, 'E', JP_NUM_E, code) != 0) goto fail;
+        if (jrange(&j, JP_NUM_DOT, code, '0', '9' + 1, JP_NUM_FRAC, code) != 0) goto fail;
+        if (jrange(&j, JP_NUM_FRAC, code, '0', '9' + 1, JP_NUM_FRAC, code) != 0) goto fail;
+        if (jset(&j, JP_NUM_FRAC, code, 'e', JP_NUM_E, code) != 0) goto fail;
+        if (jset(&j, JP_NUM_FRAC, code, 'E', JP_NUM_E, code) != 0) goto fail;
+        if (jset(&j, JP_NUM_E, code, '+', JP_NUM_ESIGN, code) != 0) goto fail;
+        if (jset(&j, JP_NUM_E, code, '-', JP_NUM_ESIGN, code) != 0) goto fail;
+        if (jrange(&j, JP_NUM_E, code, '0', '9' + 1, JP_NUM_EEXP, code) != 0) goto fail;
+        if (jrange(&j, JP_NUM_ESIGN, code, '0', '9' + 1, JP_NUM_EEXP, code) != 0) goto fail;
+        if (jrange(&j, JP_NUM_EEXP, code, '0', '9' + 1, JP_NUM_EEXP, code) != 0) goto fail;
+        const uint32_t num_final[3] = {JP_NUM_ZERO, JP_NUM_INT, JP_NUM_FRAC};
+        for (int i = 0; i < 3; i++)
+            for (unsigned b = 0; b < 256; b++)
+                if (is_ws((uint8_t)b) || b == ',' || b == '}' || b == ']')
+                    if (jnumber_struct(&j, num_final[i], code, (uint8_t)b) != 0) goto fail;
+        if (jnumber_struct(&j, JP_NUM_EEXP, code, ' ') != 0) goto fail;
+        for (unsigned b = 0; b < 256; b++)
+            if (is_ws((uint8_t)b) || b == ',' || b == '}' || b == ']')
+                if (jnumber_struct(&j, JP_NUM_EEXP, code, (uint8_t)b) != 0) goto fail;
+
+        /* literals */
+        if (jset(&j, JP_LIT_T, code, 'r', JP_LIT_TR, code) != 0) goto fail;
+        if (jset(&j, JP_LIT_TR, code, 'u', JP_LIT_TRU, code) != 0) goto fail;
+        if (jset(&j, JP_LIT_TRU, code, 'e', after_phase(code), code) != 0) goto fail;
+        if (jset(&j, JP_LIT_F, code, 'a', JP_LIT_FA, code) != 0) goto fail;
+        if (jset(&j, JP_LIT_FA, code, 'l', JP_LIT_FAL, code) != 0) goto fail;
+        if (jset(&j, JP_LIT_FAL, code, 's', JP_LIT_FALS, code) != 0) goto fail;
+        if (jset(&j, JP_LIT_FALS, code, 'e', after_phase(code), code) != 0) goto fail;
+        if (jset(&j, JP_LIT_N, code, 'u', JP_LIT_NU, code) != 0) goto fail;
+        if (jset(&j, JP_LIT_NU, code, 'l', JP_LIT_NUL, code) != 0) goto fail;
+        if (jset(&j, JP_LIT_NUL, code, 'l', after_phase(code), code) != 0) goto fail;
+    }
+
+    /* top-level trailing whitespace is accepted */
+    for (size_t code = 1; code < j.nstack; code++) {
+        if (jrange(&j, JP_DONE, code, ' ', ' ' + 1, JP_DONE, code) != 0) goto fail;
+        if (jset(&j, JP_DONE, code, '\t', JP_DONE, code) != 0) goto fail;
+        if (jset(&j, JP_DONE, code, '\n', JP_DONE, code) != 0) goto fail;
+        if (jset(&j, JP_DONE, code, '\r', JP_DONE, code) != 0) goto fail;
+        if (lancius_char_dfa_set_accept(j.d, jid(&j, JP_DONE, code), 1) != 0) goto fail;
+    }
+    /* A top-level number is complete at EOF even without trailing space. */
+    {
+        const uint32_t num_final[4] = {JP_NUM_ZERO, JP_NUM_INT, JP_NUM_FRAC, JP_NUM_EEXP};
+        for (int i = 0; i < 4; i++)
+            if (lancius_char_dfa_set_accept(j.d, jid(&j, num_final[i], 1), 1) != 0) goto fail;
+    }
+    return j.d;
+
+fail:
+    lancius_char_dfa_destroy(j.d);
+    return NULL;
+}
+
 static uint64_t set_hash(const uint64_t* bits, size_t words) {
     uint64_t h = 1469598103934665603ull;
     for (size_t i = 0; i < words; i++) {

@@ -400,3 +400,124 @@ int lancius_graph_propagate_shapes(lancius_graph* g) {
     }
     return 0;
 }
+
+/* ---------------- symbolic dimensions ---------------- */
+
+#define SYM_MAX 64
+#define SYM_AXES_MAX 256
+
+typedef struct {
+    char name[32];
+    size_t value;
+} sym_entry;
+
+typedef struct {
+    size_t input_index;
+    uint8_t axis;
+    size_t sym;
+} sym_axis;
+
+struct lancius_shape_spec {
+    sym_entry syms[SYM_MAX];
+    size_t nsyms;
+    sym_axis axes[SYM_AXES_MAX];
+    size_t naxes;
+};
+
+static lancius_node* input_by_index(lancius_graph* g, size_t index) {
+    size_t at = 0;
+    for (uint32_t i = 0; i < g->node_count; i++) {
+        lancius_node* n = g->nodes[i];
+        if (!n || n->op != LANCIUS_OP_INPUT) continue;
+        if (at == index) return n;
+        at++;
+    }
+    return NULL;
+}
+
+int lancius_graph_declare_symbol(lancius_graph* g, size_t input_index, uint8_t axis,
+                                 const char* name, size_t nominal) {
+    if (!g || !name) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (nominal == 0 || strlen(name) >= 32) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    lancius_node* in = input_by_index(g, input_index);
+    if (!in || axis >= in->ndim) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    if (!g->shape_spec) {
+        g->shape_spec = (struct lancius_shape_spec*)calloc(1, sizeof(struct lancius_shape_spec));
+        if (!g->shape_spec) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+    }
+    struct lancius_shape_spec* spec = g->shape_spec;
+
+    size_t sym = spec->nsyms;
+    for (size_t i = 0; i < spec->nsyms; i++)
+        if (strcmp(spec->syms[i].name, name) == 0) { sym = i; break; }
+    if (sym == spec->nsyms) {
+        if (spec->nsyms == SYM_MAX) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+        snprintf(spec->syms[sym].name, sizeof(spec->syms[sym].name), "%s", name);
+        spec->syms[sym].value = nominal;
+        spec->nsyms++;
+    }
+
+    size_t ax = spec->naxes;
+    for (size_t i = 0; i < spec->naxes; i++)
+        if (spec->axes[i].input_index == input_index && spec->axes[i].axis == axis) { ax = i; break; }
+    if (ax == spec->naxes) {
+        if (spec->naxes == SYM_AXES_MAX) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+        spec->naxes++;
+    }
+    spec->axes[ax].input_index = input_index;
+    spec->axes[ax].axis = axis;
+    spec->axes[ax].sym = sym;
+
+    in->shape[axis] = spec->syms[sym].value;
+    return lancius_graph_propagate_shapes(g);
+}
+
+size_t lancius_graph_symbol(const lancius_graph* g, const char* name, int* found) {
+    if (found) *found = 0;
+    if (!g || !name || !g->shape_spec) return 0;
+    const struct lancius_shape_spec* spec = g->shape_spec;
+    for (size_t i = 0; i < spec->nsyms; i++)
+        if (strcmp(spec->syms[i].name, name) == 0) {
+            if (found) *found = 1;
+            return spec->syms[i].value;
+        }
+    return 0;
+}
+
+int lancius_graph_set_symbol(lancius_graph* g, const char* name, size_t value) {
+    if (!g || !name) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (value == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    if (!g->shape_spec) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
+    struct lancius_shape_spec* spec = g->shape_spec;
+    size_t sym = spec->nsyms;
+    for (size_t i = 0; i < spec->nsyms; i++)
+        if (strcmp(spec->syms[i].name, name) == 0) { sym = i; break; }
+    if (sym == spec->nsyms) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
+
+    size_t old = spec->syms[sym].value;
+    if (old == value) return 0;
+    spec->syms[sym].value = value;
+    for (size_t i = 0; i < spec->naxes; i++) {
+        if (spec->axes[i].sym != sym) continue;
+        lancius_node* in = input_by_index(g, spec->axes[i].input_index);
+        if (in) in->shape[spec->axes[i].axis] = value;
+    }
+    if (lancius_graph_propagate_shapes(g) != 0) {
+        /* Roll back so the graph stays consistent. */
+        spec->syms[sym].value = old;
+        for (size_t i = 0; i < spec->naxes; i++) {
+            if (spec->axes[i].sym != sym) continue;
+            lancius_node* in = input_by_index(g, spec->axes[i].input_index);
+            if (in) in->shape[spec->axes[i].axis] = old;
+        }
+        lancius_clear_error();
+        lancius_graph_propagate_shapes(g);
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH);
+        return -1;
+    }
+    return 0;
+}
+
+void lancius_shape_spec_destroy(struct lancius_shape_spec* spec) {
+    free(spec);
+}
