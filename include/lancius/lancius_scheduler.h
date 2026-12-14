@@ -5,6 +5,7 @@
 #ifndef Lancius_LANCIUS_SCHEDULER_H
 #define Lancius_LANCIUS_SCHEDULER_H
 #include "lancius/lancius_ir.h"
+#include <stdio.h>
 #include "lancius/lancius_threadpool.h"
 
 typedef struct { lancius_node** nodes; uint32_t node_count; } lancius_wave;
@@ -12,6 +13,16 @@ struct lancius_memory_plan;
 typedef struct { lancius_wave* waves; uint32_t wave_count; struct lancius_memory_plan* plan; void* static_pool; } lancius_schedule;
 
 lancius_schedule* lancius_ir_schedule(const lancius_graph* g);
+
+/*
+ * Debug execution with anomaly detection: after every node, its output is
+ * scanned for NaN/Inf; the first offender is reported to `err` (node id and
+ * opcode) and the run stops with LANCIUS_ERROR_NUMERICAL. Without this mode a
+ * NaN propagates silently, which makes a bad training step very hard to
+ * attribute. Costs O(elements) per node, so it is debug-only.
+ */
+void lancius_schedule_execute_anomaly(lancius_schedule* schedule, lancius_arena* scratch,
+                                      FILE* err);
 /*
  * Insertion-ordered variant: waves are monotone in the graph's node order and
  * each node sits strictly after its inputs. This preserves a deliberately

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(Lancius VERSION 1.2.0 LANGUAGES C)
+project(Lancius VERSION 1.3.0 LANGUAGES C)
 
 set(LANCIUS_MILESTONE "V1.2-Stable")
 

@@ -1,5 +1,10 @@
 # Lancius Current Status
 
+Current release candidate: **V1.3-RC1** (tag `V1.3-RC1`, version `v1.3.0-rc1`)
+Internal line: **v13R1** - Training Framework
+The V1.2-Stable notes below are the inherited baseline; the training framework
+line is summarized in `docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`.
+
 Current release: **V1.2-Stable** (public tag `V1.2-Stable`, version `v1.2.0`)
 Internal line: **v12R2** (V1.2 cycle, R2 phase — closed by this release)
 Previous stable baseline: **V1.1-Stable**

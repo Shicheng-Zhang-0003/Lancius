@@ -20,6 +20,10 @@ struct lancius_tokenizer {
     uint32_t* table; /* id+1, 0 = empty; NULL for byte level */
     size_t table_cap;
     size_t max_token_len;
+    /* BPE merges (optional): merge i produces token 256+i from (ml[i], mr[i]). */
+    uint32_t* ml;
+    uint32_t* mr;
+    size_t n_merges;
 };
 
 #define TOKENIZER_MAX_VOCAB 1048576u
@@ -40,6 +44,8 @@ void lancius_tokenizer_destroy(lancius_tokenizer* t) {
     free(t->off);
     free(t->len);
     free(t->table);
+    free(t->ml);
+    free(t->mr);
     free(t);
 }
 
@@ -269,6 +275,37 @@ int lancius_tokenizer_encode(const lancius_tokenizer* t,
         *out_n = len;
         return 0;
     }
+    if (t->n_merges > 0) {
+        /* Standard BPE: start from bytes, repeatedly merge the lowest-rank
+         * adjacent pair until no pair has a rank. */
+        if (len > SIZE_MAX / sizeof(uint32_t)) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return -1; }
+        uint32_t* sym = (uint32_t*)malloc((len ? len : 1) * sizeof(uint32_t));
+        if (!sym) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+        size_t n = len;
+        for (size_t i = 0; i < len; i++) sym[i] = (uint32_t)(unsigned char)text[i];
+        for (;;) {
+            size_t best_rank = SIZE_MAX;
+            size_t best_at = SIZE_MAX;
+            for (size_t i = 0; i + 1 < n; i++) {
+                for (size_t r = 0; r < t->n_merges; r++) {
+                    if (t->ml[r] == sym[i] && t->mr[r] == sym[i + 1]) {
+                        if (r < best_rank) { best_rank = r; best_at = i; }
+                        break;
+                    }
+                }
+            }
+            if (best_at == SIZE_MAX) break;
+            uint32_t merged = (uint32_t)(256 + best_rank);
+            sym[best_at] = merged;
+            memmove(sym + best_at + 1, sym + best_at + 2, (n - best_at - 2) * sizeof(uint32_t));
+            n--;
+        }
+        if (n > out_cap) { free(sym); lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+        memcpy(out_ids, sym, n * sizeof(uint32_t));
+        *out_n = n;
+        free(sym);
+        return 0;
+    }
 
     size_t n = 0, pos = 0;
     while (pos < len) {
@@ -315,4 +352,149 @@ int lancius_tokenizer_decode(const lancius_tokenizer* t,
     }
     *out_len = at;
     return 0;
+}
+
+size_t lancius_tokenizer_merge_count(const lancius_tokenizer* t) {
+    return t ? t->n_merges : 0;
+}
+
+lancius_tokenizer* lancius_tokenizer_load_bpe(const char* vocab_path, const char* merges_path) {
+    lancius_tokenizer* t = lancius_tokenizer_load(vocab_path);
+    if (!t) return NULL;
+    if (!merges_path) return t;
+
+    FILE* f = fopen(merges_path, "rb");
+    if (!f) { lancius_tokenizer_destroy(t); lancius_set_error(LANCIUS_ERROR_IO); return NULL; }
+    size_t cap = 64, n = 0;
+    uint32_t* ml = (uint32_t*)malloc(cap * sizeof(uint32_t));
+    uint32_t* mr = (uint32_t*)malloc(cap * sizeof(uint32_t));
+    if (!ml || !mr) { free(ml); free(mr); fclose(f); lancius_tokenizer_destroy(t); lancius_set_error(LANCIUS_ERROR_OOM); return NULL; }
+    unsigned long long l = 0, r = 0;
+    while (fscanf(f, "%llu %llu", &l, &r) == 2) {
+        /* Each merge must reference existing ids and produce the next one. */
+        if (l >= 256 + n || r >= 256 + n || 256 + n >= t->count) {
+            free(ml); free(mr); fclose(f);
+            lancius_tokenizer_destroy(t);
+            lancius_set_error(LANCIUS_ERROR_INVALID_MODEL);
+            return NULL;
+        }
+        if (n == cap) {
+            size_t nc = cap * 2;
+            uint32_t* nml = (uint32_t*)realloc(ml, nc * sizeof(uint32_t));
+            if (!nml) { free(ml); free(mr); fclose(f); lancius_tokenizer_destroy(t); lancius_set_error(LANCIUS_ERROR_OOM); return NULL; }
+            ml = nml;
+            uint32_t* nmr = (uint32_t*)realloc(mr, nc * sizeof(uint32_t));
+            if (!nmr) { free(ml); free(mr); fclose(f); lancius_tokenizer_destroy(t); lancius_set_error(LANCIUS_ERROR_OOM); return NULL; }
+            mr = nmr;
+            cap = nc;
+        }
+        ml[n] = (uint32_t)l;
+        mr[n] = (uint32_t)r;
+        n++;
+    }
+    fclose(f);
+    t->ml = ml;
+    t->mr = mr;
+    t->n_merges = n;
+    return t;
+}
+
+static int write_escaped(FILE* f, const char* p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        const char* esc = NULL;
+        char hex[8];
+        if (c == '\\') esc = "\\\\";
+        else if (c == '\n') esc = "\\n";
+        else if (c == '\r') esc = "\\r";
+        else if (c == '\t') esc = "\\t";
+        else if (c < 0x20 || c >= 0x7F) { snprintf(hex, sizeof(hex), "\\x%02x", c); esc = hex; }
+        if (esc) { if (fputs(esc, f) < 0) return -1; }
+        else if (fputc(c, f) < 0) return -1;
+    }
+    return 0;
+}
+
+int lancius_bpe_train(const char* text, size_t len, size_t vocab_size,
+                      const char* out_vocab_path, const char* out_merges_path) {
+    if ((!text && len > 0) || !out_vocab_path || !out_merges_path) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (vocab_size <= 256 || vocab_size > 65536 || len == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    if (len > SIZE_MAX / sizeof(uint32_t)) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return -1; }
+
+    uint32_t* sym = (uint32_t*)malloc(len * sizeof(uint32_t));
+    if (!sym) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+    size_t n = len;
+    for (size_t i = 0; i < len; i++) sym[i] = (uint32_t)(unsigned char)text[i];
+
+    size_t want_merges = vocab_size - 256;
+    uint32_t* ml = (uint32_t*)malloc(want_merges * sizeof(uint32_t));
+    uint32_t* mr = (uint32_t*)malloc(want_merges * sizeof(uint32_t));
+    /* Full token bytes for every id (bytes concatenate on each merge). */
+    char** tok = (char**)calloc(vocab_size, sizeof(char*));
+    uint32_t* tlen = (uint32_t*)calloc(vocab_size, sizeof(uint32_t));
+    if (!ml || !mr || !tok || !tlen) { free(ml); free(mr); free(tok); free(tlen); free(sym); lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+
+    int rc = -1;
+    for (size_t i = 0; i < 256; i++) {
+        tok[i] = (char*)malloc(1);
+        if (!tok[i]) goto done;
+        tok[i][0] = (char)(unsigned char)i;
+        tlen[i] = 1;
+    }
+
+    size_t learned = 0;
+    while (learned < want_merges) {
+        /* Most frequent adjacent pair (ties: first seen). */
+        size_t best_count = 0;
+        uint32_t best_l = 0, best_r = 0;
+        for (size_t i = 0; i + 1 < n; i++) {
+            uint32_t l = sym[i], r = sym[i + 1];
+            size_t cnt = 0;
+            for (size_t j = i; j + 1 < n; j++) if (sym[j] == l && sym[j + 1] == r) cnt++;
+            if (cnt > best_count) { best_count = cnt; best_l = l; best_r = r; }
+        }
+        if (best_count < 2) break; /* nothing left to merge */
+        uint32_t id = (uint32_t)(256 + learned);
+        uint32_t nl = tlen[best_l] + tlen[best_r];
+        tok[id] = (char*)malloc(nl);
+        if (!tok[id]) goto done;
+        memcpy(tok[id], tok[best_l], tlen[best_l]);
+        memcpy(tok[id] + tlen[best_l], tok[best_r], tlen[best_r]);
+        tlen[id] = nl;
+        ml[learned] = best_l;
+        mr[learned] = best_r;
+        learned++;
+        size_t w = 0;
+        for (size_t i = 0; i < n;) {
+            if (i + 1 < n && sym[i] == best_l && sym[i + 1] == best_r) { sym[w++] = id; i += 2; }
+            else sym[w++] = sym[i++];
+        }
+        n = w;
+    }
+
+    {
+        FILE* fv = fopen(out_vocab_path, "wb");
+        if (!fv) { lancius_set_error(LANCIUS_ERROR_IO); goto done; }
+        int ok = 1;
+        for (size_t id = 0; id < 256 + learned && ok; id++)
+            if (write_escaped(fv, tok[id], tlen[id]) != 0 || fputc('\n', fv) < 0) ok = 0;
+        if (fclose(fv) != 0) ok = 0;
+        if (!ok) { lancius_set_error(LANCIUS_ERROR_IO); goto done; }
+        FILE* fm = fopen(out_merges_path, "wb");
+        if (!fm) { lancius_set_error(LANCIUS_ERROR_IO); goto done; }
+        for (size_t i = 0; i < learned && ok; i++)
+            if (fprintf(fm, "%u %u\n", ml[i], mr[i]) < 0) ok = 0;
+        if (fclose(fm) != 0) ok = 0;
+        if (!ok) { lancius_set_error(LANCIUS_ERROR_IO); goto done; }
+    }
+    rc = 0;
+
+done:
+    if (tok) for (size_t i = 0; i < vocab_size; i++) free(tok[i]);
+    free(tok);
+    free(tlen);
+    free(ml);
+    free(mr);
+    free(sym);
+    return rc;
 }
