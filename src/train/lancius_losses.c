@@ -254,3 +254,18 @@ lancius_node* lancius_ppo_value_loss(lancius_graph* g,
     lancius_node* inv = lancius_const_scalar(g, 1.0 / (double)ne, 2);
     return (tot && inv) ? lancius_mul(g, tot, inv) : NULL;
 }
+
+lancius_node* lancius_pairwise_reward_loss(lancius_graph* g,
+                                          const lancius_node* chosen,
+                                          const lancius_node* rejected) {
+    if (!g || !chosen || !rejected) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (chosen->ndim != 2 || !same_shape(chosen, rejected)) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH);
+        return NULL;
+    }
+    if (loss_elems(chosen) == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    lancius_node* diff = lancius_sub(g, chosen, rejected);
+    lancius_node* ones = lancius_const(g, 1.0, chosen->shape[0], chosen->shape[1]);
+    /* -log sigmoid(diff) is exactly BCE-with-logits against 1. */
+    return (diff && ones) ? lancius_bce_with_logits(g, diff, ones) : NULL;
+}

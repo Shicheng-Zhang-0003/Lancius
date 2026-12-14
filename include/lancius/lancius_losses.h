@@ -145,6 +145,17 @@ lancius_node* lancius_ppo_value_loss(lancius_graph* g,
                                      const lancius_node* returns,
                                      double clip_eps);
 
+/*
+ * Bradley-Terry pairwise reward loss, mean over rows:
+ *   -log sigmoid(chosen_r - rejected_r)
+ * `chosen` and `rejected` are [R,1] reward logits for the preferred and
+ * dispreferred samples. This is what a reward model trains with (the judge
+ * head of train_create_judge is one such model).
+ */
+lancius_node* lancius_pairwise_reward_loss(lancius_graph* g,
+                                          const lancius_node* chosen,
+                                          const lancius_node* rejected);
+
 #ifdef __cplusplus
 }
 #endif
