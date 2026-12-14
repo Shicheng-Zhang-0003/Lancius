@@ -1,10 +1,14 @@
 #include "lancius/lancius_ir.h"
+#include "lancius/lancius_op_registry.h"
 #include "lancius/lancius_validate.h"
 #include "lancius/lancius_checked.h"
+
+void lancius_shape_spec_destroy(struct lancius_shape_spec* spec);
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <math.h>
 
 static void track(lancius_graph* g, lancius_node* n) {
     if (!g || !n) return;
@@ -51,8 +55,26 @@ static void lancius_ensure_runtime_capacity(lancius_graph* g, uint32_t id) {
 
 static lancius_node* alloc_node(lancius_graph* g, lancius_opcode op, uint8_t ndim, uint32_t in_count);
 
-lancius_graph* lancius_graph_create(void) {
-    /* A4: graph_create error instrumentation */
+size_t lancius_graph_set_activation_dtype(lancius_graph* g, lancius_dtype dtype) {
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return 0; }
+    if (dtype != LANCIUS_DTYPE_FP64 && dtype != LANCIUS_DTYPE_FP32 &&
+        dtype != LANCIUS_DTYPE_BF16) {
+        lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE);
+        return 0;
+    }
+    size_t changed = 0;
+    for (uint32_t i = 0; i < g->node_count; i++) {
+        lancius_node* n = g->nodes[i];
+        if (!n) continue;
+        if (n->op == LANCIUS_OP_INPUT || n->op == LANCIUS_OP_CONST || n->op == LANCIUS_OP_NOP) continue;
+        n->dtype = dtype;
+        if (n->rt) n->rt->dtype = dtype;
+        changed++;
+    }
+    return changed;
+}
+
+lancius_graph* lancius_graph_create(void) {    /* A4: graph_create error instrumentation */
     lancius_graph* g = (lancius_graph*)calloc(1, sizeof(lancius_graph));
     if (!g) {
         lancius_set_error(LANCIUS_ERROR_OOM);
@@ -103,6 +125,29 @@ lancius_node* lancius_attention(lancius_graph* g, const lancius_node* q, const l
     if (n) { n->shape[0] = q->shape[0]; n->shape[1] = q->shape[1]; n->shape[2] = q->shape[2]; n->inputs[0] = q; n->inputs[1] = k; n->inputs[2] = v; }
     return n;
 }
+lancius_node* lancius_attention_masked(lancius_graph* g, const lancius_node* q, const lancius_node* k,
+                                       const lancius_node* v, const lancius_node* mask) {
+    if (!q || !k || !v || !mask) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (q->ndim != 3 || k->ndim != 3 || v->ndim != 3) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (q->shape[1] == 0 || q->shape[2] == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    if (k->shape[1] != q->shape[1] || k->shape[2] != q->shape[2]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    if (v->shape[1] != q->shape[1] || v->shape[2] != q->shape[2]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    /* Additive mask [seq, seq], broadcast over heads. */
+    if (mask->ndim != 2 || mask->shape[0] != q->shape[0] || mask->shape[1] != q->shape[0]) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH);
+        return NULL;
+    }
+    size_t shape[3] = {q->shape[0], q->shape[1], q->shape[2]};
+    if (lancius_validate_shape(shape, 3) != LANCIUS_ERROR_OK) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_ATTENTION, 3, 4);
+    if (n) {
+        n->shape[0] = shape[0]; n->shape[1] = shape[1]; n->shape[2] = shape[2];
+        n->inputs[0] = q; n->inputs[1] = k; n->inputs[2] = v; n->inputs[3] = mask;
+    }
+    return n;
+}
+
 lancius_node* lancius_layernorm(lancius_graph* g, const lancius_node* in, const lancius_node* gamma, const lancius_node* beta) {
     if (!in || !gamma || !beta) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
     if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
@@ -167,11 +212,28 @@ lancius_node* lancius_broadcast_to_shape(lancius_graph* g, const lancius_node* a
     if (!lancius_node_elements_checked(a, &ae)) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
     if (!lancius_checked_product_shape(shape, ndim, &oe)) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
     if (ae != 1) {
-        /* Non-scalar must already match exactly; partial N-dim reductions are
-         * expressed via SUM_AXIS ops in accum_grad, not here. */
-        if (a->ndim != ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+        /* Despot V7 truth: this builder was STRICTER than the operation it
+         * builds. It demanded exact shape equality for every non-scalar, while
+         * lancius_broadcast_4d (its own 4-D sibling) and the BROADCAST
+         * executor both accept trailing-rank alignment with per-dim
+         * `da == 1 || da == out[i]`. The consequence was concrete: the
+         * SUM_AXIS_ND VJP is documented as `dx = broadcast_to_shape(dy)` but
+         * dy is [.., 1, ..] and x is [.., C, ..], so the documented VJP could
+         * never build and every training graph containing a SUM_AXIS_ND
+         * forward node aborted with INTERNAL. It also made 1-D and 3-D
+         * expanding broadcasts unbuildable while their 2-D and 4-D
+         * equivalents worked, so the v2 loader's `ndim >= 1` branch could only
+         * ever see exact-match shapes.
+         *
+         * Use the same rule everywhere: align trailing ranks (leading missing
+         * dims are 1) and require each aligned source dim to be 1 or equal to
+         * the target. Anything else is not executable and is refused here,
+         * before a node exists, rather than miscomputed later. */
+        if (a->ndim == 0 || a->ndim > ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+        int lead = (int)ndim - (int)a->ndim;   /* missing leading dims are 1 */
         for (uint8_t i = 0; i < ndim; i++) {
-            if (a->shape[i] != shape[i]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+            size_t da = ((int)i < lead) ? 1u : a->shape[i - lead];
+            if (!(da == 1 || da == shape[i])) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
         }
     }
     lancius_node* n = alloc_node(g, LANCIUS_OP_BROADCAST, ndim, 1);
@@ -188,6 +250,7 @@ void lancius_graph_destroy(lancius_graph* g) {
     free(g->nodes);
     free(g->rt_states); /* A1 */
     lancius_arena_destroy(g->arena);
+    if (g->shape_spec) lancius_shape_spec_destroy(g->shape_spec);
     free(g);
 }
 
@@ -343,9 +406,9 @@ lancius_node* lancius_relu(lancius_graph* g, const lancius_node* a) {
 }
 lancius_node* lancius_softmax(lancius_graph* g, const lancius_node* a) {
     if (!a) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
-    if (a->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
-    lancius_node* n = alloc_node(g, LANCIUS_OP_SOFTMAX, 2, 1);
-    if (n) { memcpy(n->shape, a->shape, sizeof(size_t)*2); n->inputs[0] = a; } return n;
+    if (a->ndim < 1 || a->ndim > 4) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_SOFTMAX, a->ndim, 1);
+    if (n) { memcpy(n->shape, a->shape, sizeof(size_t)*a->ndim); n->inputs[0] = a; } return n;
 }
 lancius_node* lancius_sum(lancius_graph* g, const lancius_node* a) {
     if (!a) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
@@ -446,6 +509,100 @@ lancius_node* lancius_sum_axis_nd(lancius_graph* g, const lancius_node* a, uint3
     }
     return n;
 }
+/* R3-2 builders. Validation mirrors the forward ops so corrupt graphs fail
+ * at build, never silently at execution. */
+lancius_node* lancius_transpose_batched(lancius_graph* g, const lancius_node* a) {
+    if (!g || !a) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (a->ndim != 3) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (lancius_validate_shape(a->shape, a->ndim) != LANCIUS_ERROR_OK) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_TRANSPOSE_BATCHED, 3, 1);
+    if (n) {
+        n->shape[0] = a->shape[0]; n->shape[1] = a->shape[2]; n->shape[2] = a->shape[1];
+        n->inputs[0] = a;
+    }
+    return n;
+}
+static int norm_bwd_shapes_ok(const lancius_node* grad, const lancius_node* x, const lancius_node* gamma, const lancius_node* beta_or_null) {
+    if (!grad || !x || !gamma) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return 0; }
+    if (grad->ndim != x->ndim || grad->ndim < 1 || grad->ndim > 4) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return 0; }
+    for (uint8_t i = 0; i < grad->ndim; i++) {
+        if (grad->shape[i] != x->shape[i]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return 0; }
+    }
+    size_t total = 0, ge = 0;
+    if (!lancius_node_elements_checked(x, &total) || total == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return 0; }
+    if (!lancius_node_elements_checked(gamma, &ge) || ge == 0) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return 0; }
+    if (total % ge != 0) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return 0; }
+    if (beta_or_null) {
+        size_t be = 0;
+        if (!lancius_node_elements_checked(beta_or_null, &be) || be != ge) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return 0; }
+    }
+    return 1;
+}
+lancius_node* lancius_layernorm_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* x, const lancius_node* gamma, const lancius_node* beta) {
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!norm_bwd_shapes_ok(grad, x, gamma, beta)) return NULL;
+    lancius_node* n = alloc_node(g, LANCIUS_OP_LAYERNORM_BWD, x->ndim, 4);
+    if (n) {
+        memcpy(n->shape, x->shape, sizeof(size_t) * x->ndim);
+        n->inputs[0] = grad; n->inputs[1] = x; n->inputs[2] = gamma; n->inputs[3] = beta;
+    }
+    return n;
+}
+lancius_node* lancius_layernorm_bwd_gamma(lancius_graph* g, const lancius_node* grad, const lancius_node* x, const lancius_node* gamma) {
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!norm_bwd_shapes_ok(grad, x, gamma, NULL)) return NULL;
+    lancius_node* n = alloc_node(g, LANCIUS_OP_LAYERNORM_BWD_GAMMA, gamma->ndim, 3);
+    if (n) {
+        memcpy(n->shape, gamma->shape, sizeof(size_t) * gamma->ndim);
+        n->inputs[0] = grad; n->inputs[1] = x; n->inputs[2] = gamma;
+    }
+    return n;
+}
+lancius_node* lancius_layernorm_bwd_beta(lancius_graph* g, const lancius_node* grad, const lancius_node* beta) {
+    if (!g || !grad || !beta) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    size_t be = 0, ge = 0;
+    if (!lancius_node_elements_checked(beta, &be) || be == 0) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    if (!lancius_node_elements_checked(grad, &ge) || ge == 0 || ge % be != 0) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_LAYERNORM_BWD_BETA, beta->ndim, 2);
+    if (n) {
+        memcpy(n->shape, beta->shape, sizeof(size_t) * beta->ndim);
+        n->inputs[0] = grad; n->inputs[1] = beta;
+    }
+    return n;
+}
+lancius_node* lancius_rmsnorm_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* x, const lancius_node* gamma) {
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!norm_bwd_shapes_ok(grad, x, gamma, NULL)) return NULL;
+    lancius_node* n = alloc_node(g, LANCIUS_OP_RMSNORM_BWD, x->ndim, 3);
+    if (n) {
+        memcpy(n->shape, x->shape, sizeof(size_t) * x->ndim);
+        n->inputs[0] = grad; n->inputs[1] = x; n->inputs[2] = gamma;
+    }
+    return n;
+}
+lancius_node* lancius_rmsnorm_bwd_gamma(lancius_graph* g, const lancius_node* grad, const lancius_node* x, const lancius_node* gamma) {
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!norm_bwd_shapes_ok(grad, x, gamma, NULL)) return NULL;
+    lancius_node* n = alloc_node(g, LANCIUS_OP_RMSNORM_BWD_GAMMA, gamma->ndim, 3);
+    if (n) {
+        memcpy(n->shape, gamma->shape, sizeof(size_t) * gamma->ndim);
+        n->inputs[0] = grad; n->inputs[1] = x; n->inputs[2] = gamma;
+    }
+    return n;
+}
+lancius_node* lancius_gelu_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* x) {
+    if (!g || !grad || !x) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (grad->ndim != x->ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    for (uint8_t i = 0; i < grad->ndim; i++) {
+        if (grad->shape[i] != x->shape[i]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_GELU_BWD, x->ndim, 2);
+    if (n) {
+        memcpy(n->shape, x->shape, sizeof(size_t) * x->ndim);
+        n->inputs[0] = grad; n->inputs[1] = x;
+    }
+    return n;
+}
 
 lancius_node* lancius_conv2d(lancius_graph* g, const lancius_node* in, const lancius_node* w, uint32_t stride, uint32_t pad) {
     if (!in || !w) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
@@ -511,10 +668,48 @@ lancius_node* lancius_reshape(lancius_graph* g, const lancius_node* in, uint8_t 
     lancius_node* n = alloc_node(g, LANCIUS_OP_RESHAPE, ndim, 1);
     if (n) {
         n->shape[0] = s0; if(ndim>1) n->shape[1] = s1; if(ndim>2) n->shape[2] = s2; if(ndim>3) n->shape[3] = s3;
+        /* Keep the literal spec so dynamic-shape propagation can re-derive
+         * the output from a respecialized input. */
+        for (uint8_t i = 0; i < ndim; i++) n->axes[i] = resh_out_shape[i];
         n->inputs[0] = in;
     }
     return n;
 }
+lancius_node* lancius_reshape_infer(lancius_graph* g, const lancius_node* in, uint8_t ndim, size_t s0, size_t s1, size_t s2, size_t s3) {
+    if (!in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (ndim == 0 || ndim > 4) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    size_t spec[4] = {s0, s1, s2, s3};
+    int zeros = 0, zero_at = -1;
+    size_t known = 1;
+    for (uint8_t i = 0; i < ndim; i++) {
+        if (spec[i] == 0) { zeros++; zero_at = i; continue; }
+        if (known > SIZE_MAX / spec[i]) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return NULL; }
+        known *= spec[i];
+    }
+    if (zeros > 1 || known == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    size_t in_elems = 0;
+    if (!lancius_node_elements_checked(in, &in_elems) || in_elems == 0) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    size_t concrete[4] = {s0, s1, s2, s3};
+    if (zeros == 1) {
+        if (in_elems % known != 0) { lancius_set_error(LANCIUS_ERROR_RESHAPE_MISMATCH); return NULL; }
+        concrete[zero_at] = in_elems / known;
+        if (concrete[zero_at] == 0) { lancius_set_error(LANCIUS_ERROR_RESHAPE_MISMATCH); return NULL; }
+    }
+    if (lancius_validate_reshape(in_elems, concrete, ndim) != LANCIUS_ERROR_OK) {
+        lancius_set_error(LANCIUS_ERROR_RESHAPE_MISMATCH);
+        return NULL;
+    }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_RESHAPE, ndim, 1);
+    if (n) {
+        for (uint8_t i = 0; i < ndim; i++) {
+            n->shape[i] = concrete[i];
+            n->axes[i] = spec[i]; /* 0 stays a sentinel for re-derivation */
+        }
+        n->inputs[0] = in;
+    }
+    return n;
+}
+
 lancius_node* lancius_conv2d_bwd_w(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_in, uint32_t k_h, uint32_t k_w, uint32_t stride, uint32_t pad) {
     if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
     if (!grad || !fwd_in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
@@ -589,6 +784,148 @@ lancius_node* lancius_cross_entropy_bwd(lancius_graph* g, const lancius_node* lo
     if (!lancius_node_elements_checked(grad_out, &ge) || ge != 1) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
     lancius_node* n = alloc_node(g, LANCIUS_OP_CROSS_ENTROPY_BWD, logits->ndim, 3);
     if (n) { memcpy(n->shape, logits->shape, sizeof(size_t)*logits->ndim); n->inputs[0] = logits; n->inputs[1] = targets; n->inputs[2] = grad_out; }
+    return n;
+}
+
+/* Sparse token cross-entropy. ids carries integer-valued doubles in [0,C)
+ * or ignore_index; shape [R] or [R,1]. Output is the scalar mean loss. */
+lancius_node* lancius_cross_entropy_tokens(lancius_graph* g, const lancius_node* logits,
+                                           const lancius_node* ids, double ignore_index) {
+    if (!g || !logits || !ids) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (logits->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (ids->ndim < 1 || ids->ndim > 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (logits->shape[0] == 0 || logits->shape[1] == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    size_t id_elems = 0;
+    if (!lancius_node_elements_checked(ids, &id_elems)) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    if (id_elems != logits->shape[0]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    if (!isfinite(ignore_index)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_CE_TOKENS, 2, 2);
+    if (n) {
+        n->shape[0] = 1; n->shape[1] = 1;
+        n->inputs[0] = logits; n->inputs[1] = ids;
+        n->attr_val = ignore_index;
+    }
+    return n;
+}
+
+lancius_node* lancius_cross_entropy_tokens_bwd(lancius_graph* g, const lancius_node* logits,
+                                               const lancius_node* ids, const lancius_node* grad_out,
+                                               double ignore_index) {
+    if (!g || !logits || !ids || !grad_out) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (logits->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (ids->ndim < 1 || ids->ndim > 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    size_t id_elems = 0;
+    if (!lancius_node_elements_checked(ids, &id_elems) || id_elems != logits->shape[0]) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+    size_t ge = 0;
+    if (!lancius_node_elements_checked(grad_out, &ge) || ge != 1) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+    if (!isfinite(ignore_index)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_CE_TOKENS_BWD, 2, 3);
+    if (n) {
+        memcpy(n->shape, logits->shape, sizeof(size_t) * 2);
+        n->inputs[0] = logits; n->inputs[1] = ids; n->inputs[2] = grad_out;
+        n->attr_val = ignore_index;
+    }
+    return n;
+}
+
+/* Elementwise select with exact-shape operands. */
+lancius_node* lancius_cross_entropy_tokens_rows(lancius_graph* g, const lancius_node* logits,
+                                               const lancius_node* ids, double ignore_index) {
+    if (!g || !logits || !ids) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (logits->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (ids->ndim < 1 || ids->ndim > 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (logits->shape[0] == 0 || logits->shape[1] == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    size_t id_elems = 0;
+    if (!lancius_node_elements_checked(ids, &id_elems)) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    if (id_elems != logits->shape[0]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    if (!isfinite(ignore_index)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_CE_TOKENS_ROWS, 2, 2);
+    if (n) {
+        n->shape[0] = logits->shape[0];
+        n->shape[1] = 1;
+        n->inputs[0] = logits;
+        n->inputs[1] = ids;
+        n->attr_val = ignore_index;
+    }
+    return n;
+}
+
+lancius_node* lancius_cross_entropy_tokens_rows_bwd(lancius_graph* g, const lancius_node* logits,
+                                                   const lancius_node* ids, const lancius_node* grad_rows,
+                                                   double ignore_index) {
+    if (!g || !logits || !ids || !grad_rows) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (logits->ndim != 2 || grad_rows->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (ids->ndim < 1 || ids->ndim > 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    size_t id_elems = 0, grad_elems = 0;
+    if (!lancius_node_elements_checked(ids, &id_elems) || id_elems != logits->shape[0]) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+    if (!lancius_node_elements_checked(grad_rows, &grad_elems) || grad_elems != logits->shape[0]) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+    if (!isfinite(ignore_index)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_CE_TOKENS_ROWS_BWD, 2, 3);
+    if (n) {
+        n->shape[0] = logits->shape[0];
+        n->shape[1] = logits->shape[1];
+        n->inputs[0] = logits;
+        n->inputs[1] = ids;
+        n->inputs[2] = grad_rows;
+        n->attr_val = ignore_index;
+    }
+    return n;
+}
+
+lancius_node* lancius_where(lancius_graph* g, const lancius_node* cond,
+                            const lancius_node* a, const lancius_node* b) {
+    if (!g || !cond || !a || !b) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (cond->ndim < 1 || cond->ndim > 4) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (cond->ndim != a->ndim || cond->ndim != b->ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    for (uint8_t i = 0; i < cond->ndim; i++) {
+        if (cond->shape[i] != a->shape[i] || cond->shape[i] != b->shape[i]) {
+            lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH);
+            return NULL;
+        }
+    }
+    size_t elems = 0;
+    if (!lancius_node_elements_checked(cond, &elems) || elems == 0) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL;
+    }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_WHERE, cond->ndim, 3);
+    if (n) {
+        memcpy(n->shape, cond->shape, sizeof(size_t) * cond->ndim);
+        n->inputs[0] = cond; n->inputs[1] = a; n->inputs[2] = b;
+    }
+    return n;
+}
+
+lancius_node* lancius_embedding(lancius_graph* g, const lancius_node* indices, const lancius_node* weight) {
+    if (!indices || !weight) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (indices->ndim != 2 || weight->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_EMBEDDING, 3, 2);
+    if (n) {
+        n->shape[0] = indices->shape[0];
+        n->shape[1] = indices->shape[1];
+        n->shape[2] = weight->shape[1];
+        n->inputs[0] = indices; n->inputs[1] = weight;
+    }
+    return n;
+}
+lancius_node* lancius_embedding_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* indices, const lancius_node* weight) {
+    if (!grad || !indices || !weight) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (grad->ndim != 3 || indices->ndim != 2 || weight->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (grad->shape[0] != indices->shape[0] || grad->shape[1] != indices->shape[1] ||
+        grad->shape[2] != weight->shape[1]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_EMBEDDING_BWD, 2, 3);
+    if (n) {
+        n->shape[0] = weight->shape[0];
+        n->shape[1] = weight->shape[1];
+        n->inputs[0] = grad; n->inputs[1] = indices; n->inputs[2] = weight;
+    }
     return n;
 }
 
@@ -771,6 +1108,7 @@ void lancius_runtime_sync_from_legacy(lancius_node* n) {
     n->rt->buffer = n->runtime_data;
     n->rt->buffer_int8 = n->runtime_data_int8;
     n->rt->buffer_f32 = n->runtime_data_f32;
+    n->rt->buffer_bf16 = n->runtime_data_bf16;
     n->rt->dtype = n->dtype;
     n->rt->scale = n->scale;
 }
@@ -778,9 +1116,9 @@ void lancius_runtime_sync_from_legacy(lancius_node* n) {
 void lancius_runtime_sync_to_legacy(lancius_node* n) {
     if (!n || !n->rt) return;
 
-    n->runtime_data = (double*)n->rt->buffer;
-    n->runtime_data_int8 = n->rt->buffer_int8;
-    n->runtime_data_f32 = n->rt->buffer_f32;
+    n->runtime_data = (double*)(uintptr_t)n->rt->buffer;
+    n->runtime_data_int8 = (int8_t*)(uintptr_t)n->rt->buffer_int8;
+    n->runtime_data_f32 = (float*)(uintptr_t)n->rt->buffer_f32;
     n->dtype = n->rt->dtype;
     n->scale = n->rt->scale;
 }
@@ -809,23 +1147,32 @@ lancius_memory_owner lancius_node_get_owner(const lancius_node* n) {
     return n->rt->buffer_owner;
 }
 
-void lancius_node_bind_external(lancius_node* n, void* data) {
+void lancius_node_bind_external(lancius_node* n, const void* data) {
     if (!n) return;
 
-    n->runtime_data = (double*)data;
+    /* Rebinding must not orphan a graph-owned allocation. */
+    if (n->rt && n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->runtime_data && n->runtime_data != data) {
+        free((void*)(uintptr_t)n->runtime_data);
+    }
+    n->runtime_data = (double*)(uintptr_t)data;
 
     if (n->rt) {
-        n->rt->buffer = data;
+        n->rt->buffer = (void*)(uintptr_t)data;
         n->rt->buffer_owner = LANCIUS_MEMORY_EXTERNAL;
         n->rt->owner = LANCIUS_MEMORY_EXTERNAL;
         n->rt->dtype = n->dtype; /* A3 external */
     }
 }
 
-void lancius_node_bind_external_int8(lancius_node* n, int8_t* data) {
+void lancius_node_bind_external_int8(lancius_node* n, const int8_t* data) {
     if (!n) return;
 
-    n->runtime_data_int8 = data;
+    if (n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->runtime_data_int8 && n->runtime_data_int8 != data) {
+        free((void*)(uintptr_t)n->runtime_data_int8);
+    }
+    n->runtime_data_int8 = (int8_t*)(uintptr_t)data;
 
     if (n->rt) {
         n->rt->buffer_int8 = data;
@@ -841,7 +1188,11 @@ void lancius_node_bind_owned_heap(lancius_node* n, void* data) {
         return;
     }
 
-    n->runtime_data = (double*)data;
+    if (n->rt && n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->runtime_data && n->runtime_data != data) {
+        free((void*)(uintptr_t)n->runtime_data);
+    }
+    n->runtime_data = (double*)(uintptr_t)data;
 
     if (n->rt) {
         n->rt->buffer = data;
@@ -859,7 +1210,11 @@ void lancius_node_bind_owned_heap_int8(lancius_node* n, int8_t* data) {
         return;
     }
 
-    n->runtime_data_int8 = data;
+    if (n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->runtime_data_int8 && n->runtime_data_int8 != data) {
+        free((void*)(uintptr_t)n->runtime_data_int8);
+    }
+    n->runtime_data_int8 = (int8_t*)(uintptr_t)data;
 
     if (n->rt) {
         n->rt->buffer_int8 = data;
@@ -871,6 +1226,10 @@ void lancius_node_bind_owned_heap_int8(lancius_node* n, int8_t* data) {
 void lancius_node_bind_external_f32(lancius_node* n, float* data) {
     if (!n) return;
 
+    if (n->rt && n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->runtime_data_f32 && n->runtime_data_f32 != data) {
+        free((void*)(uintptr_t)n->runtime_data_f32);
+    }
     n->runtime_data_f32 = data;
 
     if (n->rt) {
@@ -890,6 +1249,10 @@ void lancius_node_bind_owned_heap_f32(lancius_node* n, float* data) {
         return;
     }
 
+    if (n->rt && n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->runtime_data_f32 && n->runtime_data_f32 != data) {
+        free((void*)(uintptr_t)n->runtime_data_f32);
+    }
     n->runtime_data_f32 = data;
 
     if (n->rt) {
@@ -906,14 +1269,14 @@ void lancius_node_release_owned(lancius_node* n) {
 
     if (n->rt) {
         if (n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP && n->runtime_data) {
-            free(n->runtime_data);
+            free((void*)(uintptr_t)n->runtime_data);
             n->runtime_data = NULL;
             n->rt->buffer = NULL;
             n->rt->buffer_owner = LANCIUS_MEMORY_EXTERNAL;
         }
 
         if (n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP && n->runtime_data_int8) {
-            free(n->runtime_data_int8);
+            free((void*)(uintptr_t)n->runtime_data_int8);
             n->runtime_data_int8 = NULL;
             n->rt->buffer_int8 = NULL;
             n->rt->int8_owner = LANCIUS_MEMORY_EXTERNAL;
@@ -922,7 +1285,7 @@ void lancius_node_release_owned(lancius_node* n) {
         /* Despot truth: f32 has its own owner (was aliased to buffer_owner,
          * leaking owned f32 or freeing external fp64). */
         if (n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP && n->runtime_data_f32) {
-            free(n->runtime_data_f32);
+            free((void*)(uintptr_t)n->runtime_data_f32);
             n->runtime_data_f32 = NULL;
             n->rt->buffer_f32 = NULL;
             n->rt->f32_owner = LANCIUS_MEMORY_EXTERNAL;
@@ -960,3 +1323,290 @@ bool lancius_node_buffer_is_external(const lancius_node* n) {
 bool lancius_node_int8_buffer_is_external(const lancius_node* n) {
     return n && n->rt && n->rt->int8_owner == LANCIUS_MEMORY_EXTERNAL;
 }
+
+/* ---- Training-framework ops: elementwise div/exp/log/sigmoid ---- */
+lancius_node* lancius_div(lancius_graph* g, const lancius_node* a, const lancius_node* b) {
+    if (!a || !b) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (lancius_validate_binary_broadcast(a, b) != LANCIUS_ERROR_OK) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    uint8_t ond = broadcast_out_ndim(a, b);
+    lancius_node* n = alloc_node(g, LANCIUS_OP_DIV, ond, 2);
+    if (n) { broadcast_out_shape(a, b, n->shape); n->inputs[0] = a; n->inputs[1] = b; } return n;
+}
+
+static lancius_node* unary_op(lancius_graph* g, const lancius_node* in, lancius_opcode op) {
+    if (!in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (lancius_validate_shape(in->shape, in->ndim) != LANCIUS_ERROR_OK) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    lancius_node* n = alloc_node(g, op, in->ndim, 1);
+    if (n) { memcpy(n->shape, in->shape, sizeof(size_t)*in->ndim); n->inputs[0] = in; }
+    return n;
+}
+
+lancius_node* lancius_exp(lancius_graph* g, const lancius_node* in) { return unary_op(g, in, LANCIUS_OP_EXP); }
+lancius_node* lancius_log(lancius_graph* g, const lancius_node* in) { return unary_op(g, in, LANCIUS_OP_LOG); }
+lancius_node* lancius_sigmoid(lancius_graph* g, const lancius_node* in) { return unary_op(g, in, LANCIUS_OP_SIGMOID); }
+
+static lancius_node* unary_bwd_op(lancius_graph* g, const lancius_node* grad, const lancius_node* x, lancius_opcode op) {
+    if (!grad || !x) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (grad->ndim != x->ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    for (uint8_t i = 0; i < x->ndim; i++)
+        if (grad->shape[i] != x->shape[i]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, op, x->ndim, 2);
+    if (n) { memcpy(n->shape, x->shape, sizeof(size_t)*x->ndim); n->inputs[0] = grad; n->inputs[1] = x; }
+    return n;
+}
+
+lancius_node* lancius_exp_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* y) { return unary_bwd_op(g, grad, y, LANCIUS_OP_EXP_BWD); }
+lancius_node* lancius_log_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* x) { return unary_bwd_op(g, grad, x, LANCIUS_OP_LOG_BWD); }
+lancius_node* lancius_sigmoid_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* y) { return unary_bwd_op(g, grad, y, LANCIUS_OP_SIGMOID_BWD); }
+
+/* ---- CONCAT / SLICE / DROPOUT ---- */
+lancius_node* lancius_concat(lancius_graph* g, const lancius_node* const* ins, uint32_t nins, uint32_t axis) {
+    if (!g || !ins || nins == 0 || nins > 16) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    for (uint32_t i = 0; i < nins; i++) if (!ins[i]) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    uint8_t nd = ins[0]->ndim;
+    if (nd == 0 || nd > 4) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (axis >= nd) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    size_t total = 0;
+    for (uint32_t i = 0; i < nins; i++) {
+        if (ins[i]->ndim != nd) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+        for (uint8_t d = 0; d < nd; d++) {
+            if (d != axis && ins[i]->shape[d] != ins[0]->shape[d]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+        }
+        if (ins[i]->shape[axis] == 0) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+        total += ins[i]->shape[axis];
+    }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_CONCAT, nd, nins);
+    if (n) {
+        memcpy(n->shape, ins[0]->shape, sizeof(size_t)*nd);
+        n->shape[axis] = total;
+        n->axes[0] = axis;
+        for (uint32_t i = 0; i < nins; i++) n->inputs[i] = ins[i];
+    }
+    return n;
+}
+
+lancius_node* lancius_slice(lancius_graph* g, const lancius_node* in, uint32_t axis, uint32_t start, uint32_t len) {
+    if (!in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (in->ndim == 0 || in->ndim > 4 || axis >= in->ndim) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (len == 0 || start > in->shape[axis] || len > in->shape[axis] - start) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_SLICE, in->ndim, 1);
+    if (n) {
+        memcpy(n->shape, in->shape, sizeof(size_t)*in->ndim);
+        n->shape[axis] = len;
+        n->axes[0] = axis; n->axes[1] = start; n->axes[2] = len;
+        n->inputs[0] = in;
+    }
+    return n;
+}
+
+lancius_node* lancius_slice_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* full, uint32_t axis, uint32_t start, uint32_t len) {
+    if (!grad || !full) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (full->ndim == 0 || full->ndim > 4 || axis >= full->ndim) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (len == 0 || start > full->shape[axis] || len > full->shape[axis] - start) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    if (grad->ndim != full->ndim || grad->shape[axis] != len) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    for (uint8_t d = 0; d < full->ndim; d++)
+        if (d != axis && grad->shape[d] != full->shape[d]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_SLICE_BWD, full->ndim, 2);
+    if (n) {
+        memcpy(n->shape, full->shape, sizeof(size_t)*full->ndim);
+        n->axes[0] = axis; n->axes[1] = start; n->axes[2] = len;
+        n->inputs[0] = grad; n->inputs[1] = full;
+    }
+    return n;
+}
+
+static int dropout_attrs(lancius_node* n, double p, uint64_t seed) {
+    if (!(p >= 0.0 && p < 1.0)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return 0; }
+    n->attr_val = p;
+    n->kernel_h = (uint32_t)(seed & 0xffffffffu);
+    n->kernel_w = (uint32_t)(seed >> 32);
+    return 1;
+}
+
+lancius_node* lancius_dropout(lancius_graph* g, const lancius_node* in, double p, uint64_t seed) {
+    if (!in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (lancius_validate_shape(in->shape, in->ndim) != LANCIUS_ERROR_OK) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_DROPOUT, in->ndim, 1);
+    if (n && dropout_attrs(n, p, seed)) { memcpy(n->shape, in->shape, sizeof(size_t)*in->ndim); n->inputs[0] = in; }
+    else if (n) { return NULL; }
+    return n;
+}
+
+lancius_node* lancius_dropout_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* in, double p, uint64_t seed) {
+    if (!grad || !in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (grad->ndim != in->ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    for (uint8_t i = 0; i < in->ndim; i++)
+        if (grad->shape[i] != in->shape[i]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_DROPOUT_BWD, in->ndim, 2);
+    if (n && dropout_attrs(n, p, seed)) { memcpy(n->shape, in->shape, sizeof(size_t)*in->ndim); n->inputs[0] = grad; n->inputs[1] = in; }
+    else if (n) { return NULL; }
+    return n;
+}
+
+/* ---- SWIGLU / ROPE backwards ---- */
+static lancius_node* swiglu_bwd_base(lancius_graph* g, const lancius_node* grad, const lancius_node* gate, const lancius_node* up, lancius_opcode op) {
+    if (!grad || !gate || !up) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (gate->ndim != grad->ndim || up->ndim != grad->ndim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    for (uint8_t i = 0; i < gate->ndim; i++)
+        if (grad->shape[i] != gate->shape[i] || up->shape[i] != gate->shape[i]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, op, gate->ndim, 3);
+    if (n) { memcpy(n->shape, gate->shape, sizeof(size_t)*gate->ndim); n->inputs[0] = grad; n->inputs[1] = gate; n->inputs[2] = up; }
+    return n;
+}
+
+lancius_node* lancius_swiglu_bwd_gate(lancius_graph* g, const lancius_node* grad, const lancius_node* gate, const lancius_node* up) { return swiglu_bwd_base(g, grad, gate, up, LANCIUS_OP_SWIGLU_BWD_GATE); }
+lancius_node* lancius_swiglu_bwd_up(lancius_graph* g, const lancius_node* grad, const lancius_node* gate, const lancius_node* up) { return swiglu_bwd_base(g, grad, gate, up, LANCIUS_OP_SWIGLU_BWD_UP); }
+
+lancius_node* lancius_rope_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* x, size_t seq_len, size_t n_heads, size_t head_dim) {
+    if (!grad || !x) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (x->ndim != 3 || grad->ndim != 3) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (seq_len == 0 || n_heads == 0 || head_dim == 0 || head_dim % 2 != 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    if (x->shape[0] != seq_len || x->shape[1] != n_heads || x->shape[2] != 2 * head_dim ||
+        grad->shape[0] != seq_len || grad->shape[1] != n_heads || grad->shape[2] != 2 * head_dim) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_ROPE_BWD, 3, 2);
+    if (n) {
+        n->shape[0] = seq_len; n->shape[1] = n_heads; n->shape[2] = 2 * head_dim;
+        n->inputs[0] = grad; n->inputs[1] = x;
+    }
+    return n;
+}
+
+/* ---- Attention / GQA backwards (fused-op VJPs) ---- */
+static lancius_node* attn_bwd_base(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, const lancius_node* mask, lancius_opcode op, size_t out_dim) {
+    if (!grad || !q || !k || !v) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (q->ndim != 3 || k->ndim != 3 || v->ndim != 3 || grad->ndim != 3) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (q->shape[0] != grad->shape[0] || q->shape[2] != k->shape[2] || v->shape[0] != k->shape[0] ||
+        grad->shape[2] != v->shape[2]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, op, 3, mask ? 5 : 4);
+    if (n) {
+        n->shape[0] = out_dim == 0 ? q->shape[0] : (op == LANCIUS_OP_ATTENTION_BWD_V || op == LANCIUS_OP_GQA_BWD_V ? k->shape[0] : q->shape[0]);
+        n->shape[1] = (op == LANCIUS_OP_ATTENTION_BWD_K || op == LANCIUS_OP_ATTENTION_BWD_V) ? k->shape[1]
+                        : (op == LANCIUS_OP_GQA_BWD_K || op == LANCIUS_OP_GQA_BWD_V) ? k->shape[1] : q->shape[1];
+        n->shape[2] = (op == LANCIUS_OP_ATTENTION_BWD_K || op == LANCIUS_OP_GQA_BWD_K) ? k->shape[2]
+                        : (op == LANCIUS_OP_ATTENTION_BWD_V || op == LANCIUS_OP_GQA_BWD_V) ? v->shape[2] : q->shape[2];
+        n->inputs[0] = grad; n->inputs[1] = q; n->inputs[2] = k; n->inputs[3] = v;
+        if (mask) n->inputs[4] = mask;
+    }
+    return n;
+}
+
+lancius_node* lancius_attention_bwd_q(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v) { return attn_bwd_base(g, grad, q, k, v, NULL, LANCIUS_OP_ATTENTION_BWD_Q, 0); }
+lancius_node* lancius_attention_bwd_k(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v) { return attn_bwd_base(g, grad, q, k, v, NULL, LANCIUS_OP_ATTENTION_BWD_K, 0); }
+lancius_node* lancius_attention_bwd_v(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v) { return attn_bwd_base(g, grad, q, k, v, NULL, LANCIUS_OP_ATTENTION_BWD_V, 0); }
+lancius_node* lancius_attention_bwd_q_masked(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, const lancius_node* mask) { return attn_bwd_base(g, grad, q, k, v, mask, LANCIUS_OP_ATTENTION_BWD_Q, 0); }
+lancius_node* lancius_attention_bwd_k_masked(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, const lancius_node* mask) { return attn_bwd_base(g, grad, q, k, v, mask, LANCIUS_OP_ATTENTION_BWD_K, 0); }
+lancius_node* lancius_attention_bwd_v_masked(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, const lancius_node* mask) { return attn_bwd_base(g, grad, q, k, v, mask, LANCIUS_OP_ATTENTION_BWD_V, 0); }
+
+static lancius_node* gqa_bwd_base(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, uint32_t hq, uint32_t hkv, lancius_opcode op) {
+    lancius_node* n = attn_bwd_base(g, grad, q, k, v, NULL, op, 0);
+    if (n) {
+        if (q->shape[1] != hq || k->shape[1] != hkv || v->shape[1] != hkv) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+        n->kernel_h = hq; n->kernel_w = hkv;
+    }
+    return n;
+}
+
+lancius_node* lancius_gqa_bwd_q(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, uint32_t hq, uint32_t hkv) { return gqa_bwd_base(g, grad, q, k, v, hq, hkv, LANCIUS_OP_GQA_BWD_Q); }
+lancius_node* lancius_gqa_bwd_k(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, uint32_t hq, uint32_t hkv) { return gqa_bwd_base(g, grad, q, k, v, hq, hkv, LANCIUS_OP_GQA_BWD_K); }
+lancius_node* lancius_gqa_bwd_v(lancius_graph* g, const lancius_node* grad, const lancius_node* q, const lancius_node* k, const lancius_node* v, uint32_t hq, uint32_t hkv) { return gqa_bwd_base(g, grad, q, k, v, hq, hkv, LANCIUS_OP_GQA_BWD_V); }
+
+/* Decomposed SDPA: out = softmax(QK^T/sqrt(d) [+ mask]) V over 3-D
+ * [B, S, D] inputs, built from primitives so existing VJPs train it. */
+lancius_node* lancius_attention_sdpa(lancius_graph* g, const lancius_node* q, const lancius_node* k, const lancius_node* v, const lancius_node* mask) {
+    if (!g || !q || !k || !v) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (q->ndim != 3 || k->ndim != 3 || v->ndim != 3) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (q->shape[0] != k->shape[0] || q->shape[0] != v->shape[0] || q->shape[2] != k->shape[2]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* kt = lancius_transpose_batched(g, k);
+    if (!kt) return NULL;
+    lancius_node* scores = lancius_matmul_batched(g, q, kt);
+    if (!scores) return NULL;
+    double scale = 1.0 / sqrt((double)q->shape[2]);
+    lancius_node* sc = lancius_const_scalar(g, scale, 3);
+    if (!sc) return NULL;
+    scores = lancius_mul(g, scores, sc);
+    if (!scores) return NULL;
+    if (mask) {
+        scores = lancius_add(g, scores, mask);
+        if (!scores) return NULL;
+    }
+    lancius_node* probs = lancius_softmax(g, scores);
+    if (!probs) return NULL;
+    return lancius_matmul_batched(g, probs, v);
+}
+
+lancius_node* lancius_cross_attention_sdpa(lancius_graph* g, const lancius_node* q,
+                                              const lancius_node* k, const lancius_node* v,
+                                              const lancius_node* mask) {
+    if (!g || !q || !k || !v) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (q->ndim != 3 || k->ndim != 3 || v->ndim != 3) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (q->shape[1] != k->shape[1] || q->shape[1] != v->shape[1] ||
+        q->shape[2] != k->shape[2] || q->shape[2] != v->shape[2]) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+    if (k->shape[0] != v->shape[0]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    size_t tq = q->shape[0], sk = k->shape[0], heads = q->shape[1], dim = q->shape[2];
+    if (tq == 0 || sk == 0 || heads == 0 || dim == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return NULL; }
+    if (heads > 256) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
+    if (mask && (mask->ndim != 2 || mask->shape[0] != tq || mask->shape[1] != sk)) {
+        lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL;
+    }
+
+    /* Per head (unrolled at build time): q [Tq,H,D], k/v [Sk,H,D] ->
+     * scores [Tq,Sk] -> softmax -> out [Tq,D]; heads concatenated back.
+     * Only differentiable primitives are used, so this trains through the
+     * ordinary VJPs. */
+    const lancius_node* pieces[256];
+    for (size_t h = 0; h < heads; h++) {
+        lancius_node* qh = lancius_slice(g, q, 1, (uint32_t)h, 1);       /* [Tq,1,D] */
+        lancius_node* q2 = qh ? lancius_reshape_infer(g, qh, 2, 0, dim, 1, 1) : NULL;
+        lancius_node* kh = lancius_slice(g, k, 1, (uint32_t)h, 1);
+        lancius_node* k2 = kh ? lancius_reshape_infer(g, kh, 2, 0, dim, 1, 1) : NULL;
+        lancius_node* vh = lancius_slice(g, v, 1, (uint32_t)h, 1);
+        lancius_node* v2 = vh ? lancius_reshape_infer(g, vh, 2, 0, dim, 1, 1) : NULL;
+        lancius_node* kt = k2 ? lancius_transpose(g, k2) : NULL;         /* [D,Sk] */
+        lancius_node* sc = (q2 && kt) ? lancius_matmul(g, q2, kt) : NULL;
+        lancius_node* scs = sc ? lancius_mul(g, sc, lancius_const_scalar(g, 1.0 / sqrt((double)dim), 2)) : NULL;
+        if (scs && mask) scs = lancius_add(g, scs, mask);
+        lancius_node* pr = scs ? lancius_softmax(g, scs) : NULL;
+        lancius_node* o = (pr && v2) ? lancius_matmul(g, pr, v2) : NULL;  /* [Tq,D] */
+        pieces[h] = o ? lancius_reshape_infer(g, o, 3, 0, 1, dim, 1) : NULL;
+        if (!pieces[h]) return NULL;
+    }
+    return lancius_concat(g, pieces, (uint32_t)heads, 1);                /* [Tq,H,D] */
+}
+
+int lancius_op_is_backward(lancius_opcode op) {
+    const lancius_op_info* info = lancius_op_info_get(op);
+    return info && (info->flags & LANCIUS_OPF_BACKWARD);
+}
+
+int lancius_op_is_persistable(lancius_opcode op) {
+    const lancius_op_info* info = lancius_op_info_get(op);
+    return info && (info->flags & LANCIUS_OPF_PERSISTABLE);
+}
+
+/* ---- Fused linear+bias+activation ---- */
+static lancius_node* linear_act_base(lancius_graph* g, const lancius_node* a, const lancius_node* w, const lancius_node* bias, lancius_opcode op) {
+    if (!a || !w || !bias) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (a->ndim != 2 || w->ndim != 2 || bias->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    if (a->shape[1] != w->shape[0] || bias->shape[0] != 1 || bias->shape[1] != w->shape[1]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, op, 2, 3);
+    if (n) {
+        n->shape[0] = a->shape[0]; n->shape[1] = w->shape[1];
+        n->inputs[0] = a; n->inputs[1] = w; n->inputs[2] = bias;
+    }
+    return n;
+}
+
+lancius_node* lancius_linear_tanh(lancius_graph* g, const lancius_node* a, const lancius_node* w, const lancius_node* bias) { return linear_act_base(g, a, w, bias, LANCIUS_OP_LINEAR_TANH); }
+lancius_node* lancius_linear_gelu(lancius_graph* g, const lancius_node* a, const lancius_node* w, const lancius_node* bias) { return linear_act_base(g, a, w, bias, LANCIUS_OP_LINEAR_GELU); }

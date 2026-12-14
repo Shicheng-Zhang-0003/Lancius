@@ -19,6 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+
+static void prefetch_stop(lancius_data_iter_t* it);
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -438,9 +441,107 @@ void lancius_optimizer_destroy(lancius_optimizer_t* opt) {
     if (!opt) return;
     for (size_t i = 0; i < opt->ngroups; i++) {
         free(opt->groups[i].params); free(opt->groups[i].m); free(opt->groups[i].v);
+        free(opt->groups[i].shard_all); free(opt->groups[i].shard_owner);
     }
     free(opt->groups);
     free(opt);
+}
+
+int lancius_optimizer_shard_group(lancius_optimizer_t* opt, size_t group, lancius_dist* dist) {
+    if (!opt || !dist || group >= opt->ngroups) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
+    lancius_param_group_t* g = &opt->groups[group];
+    if (g->sharded) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
+    size_t world = (size_t)lancius_dist_world_size(dist);
+    size_t rank = (size_t)lancius_dist_rank(dist);
+    if (world == 0 || rank >= world) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
+
+    /* The full list is kept for the gather; only state (and the stepped
+     * subset) is sharded. */
+    g->shard_all = (lancius_param_t**)malloc(g->nparams * sizeof(*g->shard_all));
+    g->shard_owner = (size_t*)malloc(g->nparams * sizeof(*g->shard_owner));
+    if (!g->shard_all || !g->shard_owner) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+    g->shard_all_n = g->nparams;
+    g->shard_world = world;
+    for (size_t i = 0; i < g->nparams; i++) {
+        g->shard_all[i] = g->params[i];
+        g->shard_owner[i] = i % world;
+    }
+
+    size_t kept = 0, total = 0;
+    for (size_t i = 0; i < g->nparams; i++)
+        if (g->shard_owner[i] == rank) { kept++; total += g->params[i]->n; }
+
+    lancius_param_t** np = kept ? (lancius_param_t**)malloc(kept * sizeof(*np)) : NULL;
+    double* nm = (g->m && kept) ? (double*)malloc(total * sizeof(double)) : NULL;
+    double* nv = (g->v && kept) ? (double*)malloc(total * sizeof(double)) : NULL;
+    if (kept && (!np || (g->m && !nm) || (g->v && !nv))) { free(np); free(nm); free(nv); lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+
+    /* Copy this rank's state slice (offsets are cumulative over the group). */
+    size_t src_off = 0, at = 0, dst = 0;
+    for (size_t i = 0; i < g->nparams; i++) {
+        size_t n = g->params[i]->n;
+        if (g->shard_owner[i] == rank) {
+            np[at++] = g->params[i];
+            if (nm) memcpy(nm + dst, g->m + src_off, n * sizeof(double));
+            if (nv) memcpy(nv + dst, g->v + src_off, n * sizeof(double));
+            dst += n;
+        }
+        src_off += n;
+    }
+    free(g->params);
+    free(g->m);
+    free(g->v);
+    g->params = np;
+    g->m = nm;
+    g->v = nv;
+    g->nparams = kept;
+    g->total_n = total;
+    g->sharded = 1;
+    return 0;
+}
+
+int lancius_optimizer_gather_params(lancius_optimizer_t* opt, lancius_dist* dist) {
+    if (!opt || !dist) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (lancius_dist_world_size(dist) == 1) return 0;
+    size_t world = (size_t)lancius_dist_world_size(dist);
+    for (size_t gi = 0; gi < opt->ngroups; gi++) {
+        lancius_param_group_t* g = &opt->groups[gi];
+        if (!g->sharded) continue;
+        if (g->shard_world != world) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
+        for (size_t r = 0; r < world; r++) {
+            size_t count = 0;
+            for (size_t i = 0; i < g->shard_all_n; i++)
+                if (g->shard_owner[i] == r) count += g->shard_all[i]->n;
+            if (count == 0) continue;
+            double* flat = (double*)malloc(count * sizeof(double));
+            if (!flat) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+            if ((size_t)lancius_dist_rank(dist) == r) {
+                size_t at = 0;
+                for (size_t i = 0; i < g->shard_all_n; i++)
+                    if (g->shard_owner[i] == r) {
+                        memcpy(flat + at, g->shard_all[i]->data, g->shard_all[i]->n * sizeof(double));
+                        at += g->shard_all[i]->n;
+                    }
+            }
+            if (lancius_dist_broadcast(dist, flat, count, (int)r) != 0) { free(flat); return -1; }
+            if ((size_t)lancius_dist_rank(dist) != r) {
+                size_t at = 0;
+                for (size_t i = 0; i < g->shard_all_n; i++)
+                    if (g->shard_owner[i] == r) {
+                        memcpy(g->shard_all[i]->data, flat + at, g->shard_all[i]->n * sizeof(double));
+                        at += g->shard_all[i]->n;
+                    }
+            }
+            free(flat);
+        }
+    }
+    return 0;
+}
+
+int lancius_optimizer_set_distributed(lancius_optimizer_t* opt, lancius_dist* dist) {
+    if (!opt) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    opt->dist = dist;
+    return 0;
 }
 
 int lancius_optimizer_add_group(lancius_optimizer_t* opt, lancius_param_t* const* params,
@@ -757,11 +858,17 @@ lancius_data_iter_t* lancius_data_iter_create(const lancius_dataset_t* ds, size_
 
 void lancius_data_iter_destroy(lancius_data_iter_t* it) {
     if (!it) return;
+    prefetch_stop(it);
+    if (it->mu) { pthread_mutex_destroy((pthread_mutex_t*)it->mu); free(it->mu); }
+    if (it->cond) { pthread_cond_destroy((pthread_cond_t*)it->cond); free(it->cond); }
+    free(it->worker);
+    free(it->buffer_alt);
     free(it->order); free(it->buffer); free(it);
 }
 
 void lancius_data_iter_reset_epoch(lancius_data_iter_t* it) {
     if (!it) return;
+    prefetch_stop(it);
     it->epoch++;
     it->pos = 0;
     it->batch_n = 0;
@@ -778,8 +885,9 @@ void lancius_data_iter_reset_epoch(lancius_data_iter_t* it) {
     }
 }
 
-int lancius_data_iter_next(lancius_data_iter_t* it) {
-    if (!it || !it->ds || !it->ds->base) return 0;
+/* Gather the next batch into dst (advancing pos). Returns the row count or
+ * -1 on a transform failure. */
+static int gather_batch(lancius_data_iter_t* it, void* dst) {
     size_t n = it->ds->nrows;
     if (it->pos >= n) return 0;
     size_t take = it->batch;
@@ -791,12 +899,128 @@ int lancius_data_iter_next(lancius_data_iter_t* it) {
     size_t rb = it->ds->row_bytes;
     for (size_t i = 0; i < take; i++) {
         size_t row = it->shuffle && it->order ? it->order[it->pos + i] : it->pos + i;
-        memcpy((unsigned char*)it->buffer + i * rb, base + row * rb, rb);
+        unsigned char* out = (unsigned char*)dst + i * rb;
+        memcpy(out, base + row * rb, rb);
+        if (it->transform && it->transform(it->transform_ctx, out, rb) != 0) {
+            lancius_set_error(LANCIUS_ERROR_INTERNAL);
+            return -1;
+        }
     }
     it->pos += take;
-    it->batch_n = take;
-    it->batch_ptr = it->buffer;
-    return 1;
+    return (int)take;
+}
+
+void lancius_data_iter_set_transform(lancius_data_iter_t* it,
+                                     lancius_row_transform_fn fn, void* ctx) {
+    if (!it) return;
+    it->transform = fn;
+    it->transform_ctx = ctx;
+}
+
+static void* prefetch_worker(void* arg) {
+    lancius_data_iter_t* it = (lancius_data_iter_t*)arg;
+    pthread_mutex_t* mu = (pthread_mutex_t*)it->mu;
+    pthread_cond_t* cv = (pthread_cond_t*)it->cond;
+    pthread_mutex_lock(mu);
+    for (;;) {
+        while (!it->stop && !it->fetch_request) pthread_cond_wait(cv, mu);
+        if (it->stop) break;
+        it->fetch_request = 0;
+        pthread_mutex_unlock(mu);
+        int n = gather_batch(it, it->buffer_alt);
+        pthread_mutex_lock(mu);
+        it->pending_n = n;
+        if (n < 0) it->worker_error = 1;
+        it->epoch_done = (n == 0);
+        it->pending_ready = 1;
+        pthread_cond_broadcast(cv);
+    }
+    pthread_mutex_unlock(mu);
+    return NULL;
+}
+
+int lancius_data_iter_enable_prefetch(lancius_data_iter_t* it) {
+    if (!it || !it->ds || it->buffer_alt) { lancius_set_error(LANCIUS_ERROR_INVALID_MODEL); return -1; }
+    if (it->ds->row_bytes && it->batch > SIZE_MAX / it->ds->row_bytes) { lancius_set_error(LANCIUS_ERROR_OVERFLOW); return -1; }
+    it->buffer_alt = malloc(it->batch * it->ds->row_bytes);
+    if (!it->buffer_alt) { lancius_set_error(LANCIUS_ERROR_OOM); return -1; }
+    pthread_mutex_t* mu = (pthread_mutex_t*)calloc(1, sizeof(*mu));
+    pthread_cond_t* cv = (pthread_cond_t*)calloc(1, sizeof(*cv));
+    void* th = calloc(1, sizeof(pthread_t));
+    if (!mu || !cv || !th || pthread_mutex_init(mu, NULL) != 0 || pthread_cond_init(cv, NULL) != 0) {
+        free(mu); free(cv); free(th);
+        free(it->buffer_alt);
+        it->buffer_alt = NULL;
+        lancius_set_error(LANCIUS_ERROR_OOM);
+        return -1;
+    }
+    it->mu = mu;
+    it->cond = cv;
+    it->worker = th;
+    it->prefetch = 1;
+    return 0;
+}
+
+static void prefetch_stop(lancius_data_iter_t* it) {
+    if (!it->prefetch || !it->worker_started) return;
+    pthread_mutex_t* mu = (pthread_mutex_t*)it->mu;
+    pthread_cond_t* cv = (pthread_cond_t*)it->cond;
+    pthread_mutex_lock(mu);
+    it->stop = 1;
+    pthread_cond_broadcast(cv);
+    pthread_mutex_unlock(mu);
+    pthread_join(*(pthread_t*)it->worker, NULL);
+    it->worker_started = 0;
+    it->stop = 0;
+    it->fetch_request = 0;
+    it->pending_ready = 0;
+    it->epoch_done = 0;
+    it->worker_error = 0;
+}
+
+int lancius_data_iter_next(lancius_data_iter_t* it) {
+    if (!it || !it->ds || !it->ds->base) return 0;
+    if (!it->prefetch) {
+        int n = gather_batch(it, it->buffer);
+        if (n <= 0) return 0;
+        it->batch_n = (size_t)n;
+        it->batch_ptr = it->buffer;
+        return 1;
+    }
+    pthread_mutex_t* mu = (pthread_mutex_t*)it->mu;
+    pthread_cond_t* cv = (pthread_cond_t*)it->cond;
+    pthread_mutex_lock(mu);
+    if (!it->worker_started) {
+        if (pthread_create((pthread_t*)it->worker, NULL, prefetch_worker, it) != 0) {
+            pthread_mutex_unlock(mu);
+            lancius_set_error(LANCIUS_ERROR_INTERNAL);
+            return 0;
+        }
+        it->worker_started = 1;
+    }
+    if (!it->pending_ready) {
+        it->fetch_request = 1;
+        pthread_cond_broadcast(cv);
+        while (!it->pending_ready) pthread_cond_wait(cv, mu);
+    }
+    if (it->worker_error) {
+        it->pending_ready = 0;
+        pthread_mutex_unlock(mu);
+        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+        return 0;
+    }
+    int n = it->pending_n;
+    if (n > 0) {
+        /* Swap: the consumer gets the ready batch; the worker gets the old one. */
+        void* tmp = it->buffer;
+        it->buffer = it->buffer_alt;
+        it->buffer_alt = tmp;
+        it->batch_n = (size_t)n;
+        it->batch_ptr = it->buffer;
+    }
+    it->pending_ready = 0;
+    pthread_mutex_unlock(mu);
+    return n > 0 ? 1 : 0;
 }
 
 /* ---------------- trainer ---------------- */
@@ -876,6 +1100,49 @@ static int trainer_allreduce_grads(lancius_trainer_t* tr) {
     return 0;
 }
 
+int lancius_pack_sequences(const uint32_t* seqs, const size_t* lens, size_t n,
+                           uint32_t pad, size_t row_len,
+                           uint32_t* out_rows, size_t* out_lens,
+                           uint32_t* out_seg, size_t max_rows) {
+    if ((!seqs && n > 0) || (!lens && n > 0) || !out_rows || !out_lens || !out_seg) {
+        lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1;
+    }
+    if (row_len == 0 || max_rows == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+
+    size_t at = 0, rows = 0, src = 0; /* `seqs` is the concatenation of all sequences */
+    uint32_t next_seg = 1;            /* one segment per source sequence */
+    while (at < n) {
+        if (rows == max_rows) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
+        size_t filled = 0;
+        uint32_t* dst = out_rows + rows * row_len;
+        uint32_t* dseg = out_seg + rows * row_len;
+        while (at < n && filled + lens[at] <= row_len) {
+            uint32_t seg = next_seg++;
+            if (lens[at] > 0) {
+                memcpy(dst + filled, seqs + src, lens[at] * sizeof(uint32_t));
+                for (size_t i = 0; i < lens[at]; i++) dseg[filled + i] = seg;
+                filled += lens[at];
+                src += lens[at];
+            }
+            at++;
+        }
+        if (filled == 0) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; } /* never fits */
+        for (size_t i = filled; i < row_len; i++) { dst[i] = pad; dseg[i] = 0; }
+        out_lens[rows] = filled;
+        rows++;
+    }
+    return (int)rows;
+}
+
+int lancius_pack_mask(const uint32_t* seg, size_t row_len, double* mask, double neg_inf) {
+    if (!seg || !mask) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (row_len == 0 || row_len > SIZE_MAX / row_len) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    for (size_t t = 0; t < row_len; t++)
+        for (size_t u = 0; u < row_len; u++)
+            mask[t * row_len + u] = (u <= t && seg[t] != 0 && seg[u] == seg[t]) ? 0.0 : neg_inf;
+    return 0;
+}
+
 int lancius_trainer_step_on_batch(lancius_trainer_t* tr, const void* batch_rows, size_t nrows, double* loss_out) {
     if (!tr || !tr->module || !tr->step_fn || tr->accum_steps < 1) {
         lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1;
@@ -899,7 +1166,16 @@ int lancius_trainer_step_on_batch(lancius_trainer_t* tr, const void* batch_rows,
         free(ptrs); free(ns);
     }
     double lr = tr->sched ? lancius_scheduler_lr(tr->sched) : 0.01;
-    if (tr->opt) lancius_optimizer_step(tr->opt, lr);
+    if (tr->opt) {
+        lancius_optimizer_step(tr->opt, lr);
+        /* ZeRO-1: the stepped slice is broadcast so every rank has the full
+         * updated model before the next forward pass. */
+        if (tr->opt->dist) {
+            lancius_dist* dd = tr->opt->dist;
+            lancius_optimizer_gather_params(tr->opt, dd);
+            if (lancius_get_error() != LANCIUS_ERROR_OK) return -1;
+        }
+    }
     if (tr->sched) lancius_scheduler_step(tr->sched);
     if (tr->ema) lancius_ema_update(tr->ema, tr->module);
     tr->step++;

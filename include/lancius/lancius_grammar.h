@@ -81,6 +81,20 @@ int lancius_char_dfa_set_range(lancius_char_dfa* dfa, uint32_t from, uint8_t beg
 int lancius_char_dfa_set_accept(lancius_char_dfa* dfa, uint32_t state, int accept);
 int lancius_char_dfa_accepts(const lancius_char_dfa* dfa, uint32_t state);
 
+/* Walk `text` through the DFA (no acceptance requirement). Returns 0 and the
+ * final state, or -1 with a thread-local error when the text leaves it. */
+int lancius_char_dfa_match(const lancius_char_dfa* dfa, const char* text, size_t n,
+                           uint32_t* out_state);
+
+/*
+ * JSON value grammar (RFC 8259) as a character DFA with nesting bounded by
+ * max_depth (1..8). Strings support the standard escapes including \uXXXX,
+ * numbers the full JSON form, and insignificant whitespace is allowed where
+ * JSON allows it. This is the front-end the token-DFA compiler consumes:
+ *   lancius_token_dfa_compile(lancius_json_char_dfa(4), tokenizer, cap)
+ */
+lancius_char_dfa* lancius_json_char_dfa(size_t max_depth);
+
 /*
  * Compile a character DFA against a tokenizer's vocabulary into a token DFA.
  *

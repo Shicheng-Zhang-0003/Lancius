@@ -111,6 +111,7 @@ typedef struct lancius_node {
     double scale;
     int8_t* runtime_data_int8;
     float* runtime_data_f32;
+    uint16_t* runtime_data_bf16;
 
     /* A1: separated mutable runtime state. Legacy fields above remain temporary compatibility mirrors. */
     lancius_runtime_state* rt;
@@ -120,6 +121,8 @@ typedef struct lancius_node {
     const struct lancius_node* view_source; // Points to the underlying data owner
 } lancius_node;
 
+struct lancius_shape_spec;
+
 typedef struct lancius_graph {
     lancius_arena* arena;
     lancius_node** nodes;
@@ -128,6 +131,8 @@ typedef struct lancius_graph {
     /* A1: runtime state table indexed by node id. */
     lancius_runtime_state* rt_states;
     size_t rt_cap;
+    /* Owned symbolic shape spec (NULL until a symbol is declared). */
+    struct lancius_shape_spec* shape_spec;
 } lancius_graph;
 
 #ifndef LANCIUS_MAX_TENSOR_ELEMS
@@ -250,6 +255,18 @@ size_t lancius_graph_set_activation_dtype(lancius_graph* g, lancius_dtype dtype)
  */
 int lancius_node_set_input_shape(lancius_node* n, uint8_t ndim, const size_t* shape);
 int lancius_graph_propagate_shapes(lancius_graph* g);
+
+/*
+ * Symbolic dimensions: declare that INPUT `input_index` (graph order) axis
+ * `axis` tracks the named symbol, then rebind all of its axes at once.
+ * Declaring seeds the symbol with `nominal`; set_symbol re-applies every
+ * declared axis and propagates. A value that fails propagation is rolled
+ * back, so the graph stays consistent. Up to 64 symbols and 256 axes.
+ */
+int lancius_graph_declare_symbol(lancius_graph* g, size_t input_index, uint8_t axis,
+                                 const char* name, size_t nominal);
+int lancius_graph_set_symbol(lancius_graph* g, const char* name, size_t value);
+size_t lancius_graph_symbol(const lancius_graph* g, const char* name, int* found);
 
 lancius_node* lancius_input(lancius_graph* g, size_t r, size_t c);
 lancius_node* lancius_input_4d(lancius_graph* g, size_t n, size_t c, size_t h, size_t w);

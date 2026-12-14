@@ -21,6 +21,34 @@
 
 void kernel_matmul(double* out, const double* a, const double* b, size_t M, size_t K, size_t N);
 void kernel_matmul_f32(float* out, const float* a, const float* b, size_t M, size_t K, size_t N);
+/* Native FP32 forward kernels (float storage AND float compute). These are
+ * the ops that can skip the widen-compute-round mixed-precision wrapper. */
+void kernel_add_f32(float* out, const float* a, const float* b, size_t n);
+void kernel_mul_f32(float* out, const float* a, const float* b, size_t n);
+void kernel_gelu_f32(float* out, const float* in, size_t n);
+void kernel_softmax_f32(float* out, const float* in, size_t rows, size_t cols);
+void kernel_rmsnorm_f32(float* out, const float* in, const float* gamma,
+                        size_t num_instances, size_t hidden_size, float eps);
+void kernel_attention_f32(float* out, const float* q, const float* k, const float* v,
+                          size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_matmul_batched_f32(float* out, const float* a, const float* b,
+                               size_t batches, size_t M, size_t K, size_t N);
+void kernel_transpose_batched_f32(float* out, const float* a,
+                                  size_t B, size_t R, size_t C);
+/* Native FP32 backward (VJP) kernels. */
+void kernel_relu_bwd_f32(float* out, const float* grad, const float* fwd, size_t n);
+void kernel_gelu_bwd_f32(float* out, const float* grad, const float* x, size_t n);
+void kernel_softmax_bwd_f32(float* out, const float* dy, const float* y, size_t rows, size_t cols);
+void kernel_tanh_bwd_f32(float* out, const float* grad, const float* y, size_t n);
+void kernel_exp_bwd_f32(float* out, const float* grad, const float* y, size_t n);
+void kernel_log_bwd_f32(float* out, const float* grad, const float* x, size_t n);
+void kernel_sigmoid_bwd_f32(float* out, const float* grad, const float* y, size_t n);
+void kernel_attention_bwd_q_f32(float* out, const float* grad, const float* q, const float* k,
+                                const float* v, size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_attention_bwd_k_f32(float* out, const float* grad, const float* q, const float* k,
+                                const float* v, size_t seq_len, size_t n_heads, size_t head_dim);
+void kernel_attention_bwd_v_f32(float* out, const float* grad, const float* q, const float* k,
+                                const float* v, size_t seq_len, size_t n_heads, size_t head_dim);
 
 /* INT8 matmul: out = scale_a * scale_b * (a @ b) with int64 accumulation.
  * Dot product of two contiguous int8 vectors (also used for the strided

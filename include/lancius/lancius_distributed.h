@@ -66,6 +66,16 @@ int lancius_allreduce(lancius_dist* d, double* buffer, size_t count, lancius_dis
 int lancius_dist_broadcast(lancius_dist* d, double* buffer, size_t count, int root);
 int lancius_barrier(lancius_dist* d);
 
+/*
+ * Column-parallel linear: out [M,N] = a [M,K] @ w [K,N], with the N columns
+ * split across the ring. Each rank computes its contiguous slice, then every
+ * slice is broadcast so all ranks hold the full result. This is the tensor-
+ * parallel building block for a linear layer (the weight is replicated; only
+ * the output columns are partitioned).
+ */
+int lancius_parallel_matmul(lancius_dist* d, double* out, const double* a,
+                            const double* w, size_t M, size_t K, size_t N);
+
 #ifdef __cplusplus
 }
 #endif
