@@ -1,5 +1,5 @@
 <!-- SECTION:HEADER -->
-# Lancius V1.2-Stable
+# Lancius V1.3-RC1
 
 ## Vibe Coded Industries Production 3
 
@@ -8,13 +8,23 @@
 > proved correct — pipeline stage by stage, the operation set and its
 > conventions, and the verification discipline. The full documentation map is
 > [`docs/INDEX.md`](docs/INDEX.md).
-> **Public release:** `V1.2-Stable` (GitHub tag `V1.2-Stable`)
-> **Internal line:** `v12R2` (V1.2 cycle; `LANCIUS_VERSION_STRING` is `v1.2.0`)
-> **Status:** Stable release — v2 model format and stable C ABI unchanged since V1.1-Stable
+> **Public release:** `V1.3-RC1` (GitHub tag `V1.3-RC1`)
+> **Internal line:** `v13R1` (`LANCIUS_VERSION_STRING` is `v1.3.0-rc1`)
+> **Status:** Release candidate for the training framework line. The v2 model format and the stable C ABI are unchanged from V1.2-Stable; every addition is additive.
 
 Lancius is a lightweight C machine-learning compiler and runtime focused on
 bare-metal inference, static graph execution, memory planning, and low-level
-runtime control.
+runtime control - now with a complete small-model training framework.
+
+**V1.3-RC1 (training framework).** Additive over V1.2-Stable: sparse-target LM
+training and generation (`CE_TOKENS`, `WHERE`, per-row NLL), the decode/sampling
+stack (KV cache with batched and paged modes, decode sessions, text and
+grammar-constrained generation), policy optimization (GRPO/PPO/DPO objectives,
+GAE, reward losses, beam/ranked/MCTS search, GRPO/PPO/DPO trainers), dynamic
+shapes, distributed execution (TCP ring, data parallel, ZeRO-1, tensor-parallel
+matmul), HTTP serving, safetensors interop, BF16/FP32/INT8 execution subsets,
+mixed-precision storage, gradient checkpointing and higher-order autodiff. See
+`docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`.
 
 `v11S` was the first stable release of the Lancius 1.1 cycle. `V1.2-Stable`
 is the stable release of the 1.2 cycle: it consolidates the `v12R2` work
@@ -619,19 +629,22 @@ The following table describes the current status of major subsystems.
 | Area | Status | Notes |
 |---|---|---|
 | Stress testing | Available | `tools/run_stress.sh` sweeps `fuzz_lancius` seeds, repeats the deterministic suites to catch cross-invocation state leaks, enforces a per-case timeout, and treats "prints FAIL but exits 0" as a failure. Results under `stress-logs/` |
+| Data loading | Development | Row-corpus datasets with deterministic shuffling, a per-row transform hook, and one-batch worker prefetch |
+| Sequence packing | Development | `lancius_pack_sequences` + `lancius_pack_mask`: variable-length sequences packed into fixed rows with per-source segments and a block-diagonal causal mask |
 | Dataset acquisition | Development | `tools/data/manage_datasets.py` downloads datasets with capped Python URL reads and contained archive extraction |
 | Core tensor ops | Development | Add/Sub/Mul (N-dim broadcast-correct), MatMul, ReLU, Softmax (zero-sum guarded), Sum, Broadcast, Transpose |
 | Vision ops | Development | Conv2D, MaxPool2D, Flatten, fused Conv2D+ReLU; `FLATTEN`/`RESHAPE` verify element equality |
 | Layer library | Experimental | Composable builders and parameter-owning layers (`lancius_layers.h`): causal MHA, GQA, cross-MHA (separate K/V), MLP, pre-norm transformer and decoder blocks; `lancius_layer_t` owns its module subtree and weights; inferred reshapes keep them dynamic-shape friendly |
-| Policy trainers | Development | SFT, GRPO (`train_grpo`, verifiable rewards, advantage CE + KL) and DPO (`train_dpo`, preference pairs, sliced pair batch) reference loops over the framework trainer |
-| Training ops | Development | N-dim broadcast reduction (`SUM_AXIS_ND`) with an exact VJP proven against central differences, batched-matmul/GELU/LayerNorm/RMSNorm backward incl. gamma/beta (finite-diff ~1e-9..1e-11), sparse token cross-entropy (`CE_TOKENS`, integer targets, ignore-index, exact VJP) and per-row NLL with advantage-weighted CE, KL-to-reference rows and GRPO/PPO/DPO objective builders plus GAE and clipped value loss, rejection sampling, weight tying, cross-attention from primitives, gradient checkpointing (bit-exact grads, 0.52x planned peak with ordered scheduling), global-norm clip, XOR convergence + checkpoint-resume gates; attention/GQA/SwiGLU/RoPE backward staged (fail loud) |
+| Policy trainers | Development | SFT, GRPO (`train_grpo`, verifiable rewards, advantage CE + KL), DPO (`train_dpo`, preference pairs, sliced pair batch) and PPO (`train_ppo`, value head + GAE + clipped surrogate/value losses) reference loops over the framework trainer |
+| Training ops | Development | N-dim broadcast reduction (`SUM_AXIS_ND`) with an exact VJP proven against central differences, batched-matmul/GELU/LayerNorm/RMSNorm backward incl. gamma/beta (finite-diff ~1e-9..1e-11), sparse token cross-entropy (`CE_TOKENS`, integer targets, ignore-index, exact VJP) and per-row NLL with advantage-weighted CE, KL-to-reference rows and GRPO/PPO/DPO objective builders plus GAE and clipped value loss, rejection sampling, weight tying, cross-attention from primitives, gradient checkpointing (bit-exact grads, 0.52x planned peak with ordered scheduling), higher-order gradients through the backward graph, per-sample gradients via seeded backward, gradient hooks, global-norm clip, XOR convergence + checkpoint-resume gates; attention/GQA/SwiGLU/RoPE backward staged (fail loud) |
 | Transformer kernels | Experimental | LayerNorm, RMSNorm, GELU, RoPE, Attention (fused causal with an optional additive padding mask), composed cross-attention, KV-cache attention, SwiGLU, GQA (validated shapes; audited KV-cache prefill/decode) |
 | KV-cache runtime | Experimental | Stateful cache object, FP64 or FP32 storage (contiguous; paged is FP64-only); single-sequence, batched (`[batch,max_seq,H,D]` with per-sequence lengths) and paged (on-demand block pool + block tables); one cache per attention layer; prefill/decode parity audited (attention, GQA, RoPE positions); cached-attention backward is not defined |
-| Language generation | Experimental | Host-side greedy/temperature/top-k/top-p/min-p sampling with repetition/presence/frequency penalties, streaming, grammar-filtered (constrained) and judge-and-select (best-of-N), beam-search and self-consistency (majority-vote) generation loops, a decode session that introspects a saved 1-token graph and binds per-layer KV caches (attention, GQA, RoPE positions), byte-level and vocab-file tokenizers, and the `lancius generate` CLI verb (ids or text); `train_generate` and `train_text_lm` train with sparse CE and generate through it. No serving or batched decode |
+| Language generation | Experimental | Host-side greedy/temperature/top-k/top-p/min-p sampling with repetition/presence/frequency penalties, streaming, grammar-filtered (constrained) and judge-and-select (best-of-N), beam-search and self-consistency (majority-vote) generation loops, a decode session that introspects a saved 1-token graph and binds per-layer KV caches (attention, GQA, RoPE positions), byte-level, vocab-file and trained-BPE tokenizers, and the `lancius generate` CLI verb (ids or text); `train_generate` and `train_text_lm` train with sparse CE and generate through it. No serving or batched decode |
 | Weight interop | Experimental | safetensors read/write (`lancius_safetensors.h`): F64/F32/F16/BF16 and integer/bool tensors convert to FP64, named tensors bind into graph INPUT nodes, hostile headers fail loud; cross-checked against NumPy in `make check` |
-| Distributed execution | Experimental | Hand-written TCP ring (`lancius_distributed.h`): all-reduce (sum/max/min), broadcast, barrier; trainer gradient averaging for data-parallel steps; loopback-audited with real forked ranks. Data parallel only (no pipeline/tensor parallel), no fault tolerance |
+| Distributed execution | Experimental | Hand-written TCP ring (`lancius_distributed.h`): all-reduce (sum/max/min), broadcast, barrier; trainer gradient averaging and ZeRO-1 optimizer-state sharding with a parameter gather; loopback-audited with real forked ranks. Data parallel only (no pipeline/tensor parallel), no fault tolerance |
+| Observability | Development | Per-op profiler (`lancius_profiler.h`, bit-identical timed execution) and a metrics recorder with JSONL and homemade TensorBoard event output (protobuf + TFRecord + CRC32C) |
 | HTTP serving | Experimental | `serve_lancius`: POSIX-socket JSON server over a saved decode graph (`GET /health`, `POST /generate`, `POST /score`); hand-written HTTP/JSON; mutex-serialized session reset per request, or `--batch B [--paged BLOCK]` continuous-batching engine with per-request samplers; no auth/TLS/multi-model |
-| FP32 execution | Experimental | FP32 matmul kernel (FP64 accumulation), scheduler dispatch, serialization; plus mixed-precision storage: FP32-stored activations still compute in FP64 (`lancius_graph_set_activation_dtype`, `lancius_ir_autodiff_mixed`), with weights/gradients/loss in FP64 |
+| FP32 execution | Experimental | Native FP32 forward kernels (matmul with FP64 accumulation, exact-shape add/mul, GELU, softmax, RMSNorm, fused attention) with scheduler dispatch, plus mixed-precision storage: FP32-stored activations without a native kernel still compute in FP64 (`lancius_graph_set_activation_dtype`, `lancius_ir_autodiff_mixed`), with weights/gradients/loss in FP64; backward is FP64 |
 | INT8 matmul | Experimental | Homemade AVX2 int8 GEMM with int64 accumulation for quantized-weight matmul; 2D weight quantization + dynamic activation quantization; oracle-checked against int64 NumPy and bounded against FP64 |
 | Stable C API | Partial | Opaque handles, widened error codes (`GRAPH_CYCLE`/`OVERFLOW`/`NUMERICAL`/`INVALID_HANDLE`); builders still cover core inference only; `read_output` FP64-only |
 | Model format v2 | Development | CRC required by default (`LANCIUS_ALLOW_LEGACY_UNVERIFIED=1` opts into legacy); sparse-ID bounds |
@@ -639,7 +652,7 @@ The following table describes the current status of major subsystems.
 | Memory planner | Development | Linear-scan liveness planning and static flat-buffer execution |
 | Threadpool execution | Development | Wave-parallel execution with parity validation; `lancius_pool_wait` timeout support |
 | GPU acceleration | Not supported | CPU-only runtime |
-| Dynamic shapes | Experimental | Shape propagation after respecializing INPUT nodes (`lancius_node_set_input_shape` + `lancius_graph_propagate_shapes`); literal-attribute ops validated, unsupported ops fail loud; rebuild schedule/plan per shape |
+| Dynamic shapes | Experimental | Shape propagation after respecializing INPUT nodes (`lancius_node_set_input_shape` + `lancius_graph_propagate_shapes`), named symbolic dims with rollback, inferred reshape, conv/pool rules, and a per-shape memory-plan cache (`lancius_shape_cache`); literal-attribute ops validated, unsupported ops fail loud |
 | Micromodels | Development | Mute-mathematician target <100M params: `train_micromodel` + `eval_verifier` + train-lib + sandbox gates |
 
 The historical RC3.3 I6 verifier used 65 → 4096 → 2560 → 5. RC3.4 publishes

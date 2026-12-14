@@ -1,6 +1,7 @@
-# Lancius V1.2-Stable Known Limitations
+# Lancius V1.3-RC1 Known Limitations
 
-This document defines the explicit boundaries of the V1.2-Stable release.
+This document defines the explicit boundaries of the V1.3-RC1 release candidate
+(the V1.2-Stable boundaries remain in force unless a later entry narrows them).
 
 A stable release is not defined by having every feature. It is defined by
 having a clear and reliable contract — what is supported, what is
@@ -367,8 +368,9 @@ from it through audited KV-cache decode. The exact boundary:
     table with a 64M-entry cap. `lancius_token_dfa_compile` builds it eagerly
     from a character DFA, so an ambiguous grammar can exceed the state cap
     (a loud LIMIT, not a partial grammar). There is no JSON-schema or CFG
-    front-end yet -- you express the language as a character DFA -- and token
-    strings are capped at 1024 bytes. Dead-end states are errors, not stops.
+    schema front-end beyond the plain JSON value grammar
+    (`lancius_json_char_dfa`, nesting bounded by the requested depth) and
+    token strings are capped at 1024 bytes. Dead-end states are errors, not stops.
 -   The layer library (`lancius_layers.h`) has both pure builders and
     parameter-owning `lancius_layer_t` objects (which own a module subtree).
     It has no dropout, activation checkpointing, BatchNorm, recurrent or MoE
@@ -378,11 +380,12 @@ from it through audited KV-cache decode. The exact boundary:
     single-threaded, caps at 1024 samples, and relies on the caller's answer
     extractor (the runtime has no notion of a task's answer format).
 -   The RL objectives (`lancius_grpo_loss`, `lancius_ppo_loss`,
-    `lancius_dpo_loss`) are single-batch loss builders. `train_grpo` and
-    `train_dpo` are reference loops around them; there is still no PPO driver
-    with old-policy bookkeeping, minibatch epochs, a value loss or a KL
-    controller, and no preference dataset format (DPO pairs are generated in
-    the example). Weight tying is manual: create the alias, bind both graph
+    `lancius_dpo_loss`) are single-batch loss builders. `train_grpo`,
+    `train_dpo` and `train_ppo` are reference loops around them. The PPO
+    driver is PPO-clip only: no KL controller, no advantage recomputation per
+    minibatch (old log-probs are fixed per rollout), no reward-model training
+    format beyond the judge example, and no preference dataset format (DPO
+    pairs are generated in the example). Weight tying is manual: create the alias, bind both graph
     inputs to the shared buffer, and accumulate (not overwrite) gradients for
     the alias.
 -   `lancius_kl_rows` computes KL(softmax(p) || softmax(q)) as
@@ -421,10 +424,17 @@ from it through audited KV-cache decode. The exact boundary:
     streaming API, or batched decode. `lancius generate` is a single-sequence
     CLI over the decode session; it prints token ids unless `--vocab` or
     `--bytes` is given. The tokenizer only encodes/decodes (byte level or a
-    static vocabulary file): there is no BPE/SentencePiece training.
--   Mixed precision is storage-only (`lancius_ir_autodiff_mixed`): FP32
-    activations are widened and computed in FP64, so memory drops but speed
-    does not improve. There is no BF16/FP16 compute path, no tensor-core
+    static vocabulary file, or a trained byte-level BPE with rank-ordered
+    merges): there is no SentencePiece/WordPiece support, and BPE training is a
+    naive O(corpus * merges) loop meant for small corpora.
+-   FP32 compute exists for a subset only (forward: exact-shape add/sub/mul,
+    GELU, softmax, RMSNorm, tanh/exp/sigmoid, batched matmul/transpose, fused
+    attention, matmul; backward: relu/gelu/tanh/exp/log/sigmoid/softmax VJPs,
+    attention dQ/dK/dV and matmul). Broadcast elementwise, attention with a
+    mask or cache, GQA, the norms' backward and the rest still compute in
+    FP64. Mixed precision beyond that subset is storage-only
+    (`lancius_ir_autodiff_mixed`): FP32 activations are widened and computed
+    in FP64, so memory drops but speed does not improve. There is no BF16/FP16 compute path, no tensor-core
     path, and no loss scaling (none is needed while compute is FP64). The
     FP32 KV cache is still unsupported.
 -   Gradient checkpointing (`lancius_ir_autodiff_checkpointed`) recomputes
@@ -432,6 +442,9 @@ from it through audited KV-cache decode. The exact boundary:
     memory; with the default scheduler the recompute is hoisted and saves
     nothing. It trades forward compute for memory, and the segment size is
     caller-chosen (no automatic policy).
+-   Sequence packing is a data utility: it builds packed rows and the
+    isolating mask, but the loader stays single-threaded (no worker
+    prefetch) and the mask is dense O(row^2).
 -   Dynamic shapes are a first slice: shapes are re-derived after INPUT
     respecialization (`lancius_graph_propagate_shapes`), but the schedule and
     any static memory plan must be rebuilt for the new shape, there is no
@@ -440,8 +453,14 @@ from it through audited KV-cache decode. The exact boundary:
     they no longer fit (use `lancius_reshape_infer` for a flatten whose leading
     dim follows the input). Backward graphs are not propagated: rebuild
     autodiff per shape, and bind INPUT data before differentiating (autodiff
-    snapshots the pointers).
--   Distributed execution is data-parallel only, over a blocking TCP ring
+    snapshots the pointers). `lancius_shape_cache` is FIFO (not a perfect LRU)
+    and returns borrowed plans valid until eviction.
+-   Higher-order gradients work only when the first-order VJP is composed of
+    forward ops; a VJP that uses a backward artifact (tanh, gelu, relu,
+    softmax, norms, attention) is refused with INVALID_MODEL. Third order is
+    not audited.
+-   Distributed execution is data-parallel only (with ZeRO-1 optimizer-state
+    sharding), over a blocking TCP ring
     (`lancius_distributed.h`): all-reduce is a ring reduction plus broadcast
     (O(world) hops, not tree-optimal), there is no fault tolerance,
     elasticity, checkpoint sharding, or pipeline/tensor parallelism, and the

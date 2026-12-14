@@ -27,6 +27,9 @@
 #include "lancius/lancius_distributed.h"
 #include "lancius/lancius_grammar.h"
 #include "lancius/lancius_layers.h"
+#include "lancius/lancius_shape_cache.h"
+#include "lancius/lancius_profiler.h"
+#include "lancius/lancius_metrics.h"
 #include "lancius/lancius_train.h"
 #include "lancius/lancius_sandbox.h"
 

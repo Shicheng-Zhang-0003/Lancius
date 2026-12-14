@@ -54,6 +54,28 @@ int lancius_tokenizer_token(const lancius_tokenizer* t, uint32_t id,
                             char* buf, size_t cap, size_t* out_len);
 
 /*
+ * Byte-level BPE: the vocabulary file holds the token bytes (id 0..255 are the
+ * raw bytes, 256+ are merges in learning order) and the merges file holds
+ * "left right" id pairs, one per line, earliest = highest priority.
+ *
+ * lancius_tokenizer_load_bpe loads both; encoding starts from the raw bytes
+ * and repeatedly applies the lowest-rank adjacent pair (the standard BPE
+ * algorithm). Decoding is unchanged (ids -> concatenated token bytes).
+ */
+lancius_tokenizer* lancius_tokenizer_load_bpe(const char* vocab_path, const char* merges_path);
+size_t lancius_tokenizer_merge_count(const lancius_tokenizer* t);
+
+/*
+ * Train byte-level BPE over `text`: learn merges until the vocabulary reaches
+ * `vocab_size` (256 < vocab_size <= 65536), writing the escaped vocabulary
+ * file and the merges file. The learned vocabulary is exactly what
+ * lancius_tokenizer_load_bpe expects. Returns 0 or -1 with a thread-local
+ * error.
+ */
+int lancius_bpe_train(const char* text, size_t len, size_t vocab_size,
+                      const char* out_vocab_path, const char* out_merges_path);
+
+/*
  * Encode `len` bytes of `text` into `out_ids` (capacity `out_cap`).
  * Returns 0 and writes `*out_n` ids on success; -1 with a thread-local
  * error if the buffer is too small or a byte has no matching token.

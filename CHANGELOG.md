@@ -1,5 +1,1204 @@
 # Lancius Changelog
 
+## V1.3-RC1 - Training Framework (2026-12-14)
+
+Release candidate for the training framework line: sparse-target LM training and
+generation, the decode/sampling stack, policy optimization, dynamic shapes,
+distributed execution, serving, and the interop/precision/observability
+subsystems. The detailed entries below are this release's history; the
+highlights are in `docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`.
+
+## Unreleased
+
+**Creation line I: sparse token CE, WHERE, sampling, and KV-cache decode.**
+The training system can now train a token language model and generate from it
+without one-hot targets:
+
+- `LANCIUS_OP_CE_TOKENS` / `CE_TOKENS_BWD` (ids 74/75): integer-target
+  cross-entropy. Forward is the mean NLL over valid rows; `ignore_index`
+  is carried in the node attribute. Corrupt ids (non-integer, out of
+  vocabulary), non-finite logits, and an all-ignored batch fail loud as
+  `NUMERICAL`; they are never silently skipped. The VJP is
+  `(softmax - onehot) * grad_out / valid_rows`, gradient-checked against
+  central differences at <2e-5 in `audit_creation_ops`. At V=32768 a
+  160-row batch needs 1.2 KiB of ids instead of 40 MiB of one-hot rows.
+- `LANCIUS_OP_WHERE` (id 76): exact-shape elementwise select, VJP masks the
+  gradient to the selected operand. Serialized and round-trip audited.
+- Op registry (`lancius_op_registry.h`, `lancius_op_table.def`): one
+  X-macro row per opcode with name/arity/rank/flags. `lancius_op_is_backward`
+  and `lancius_op_is_persistable` are now table lookups instead of a
+  hand-maintained switch, and a compile-time assert pins the IR and
+  model-format ids. `audit_creation_ops` walks every id and checks flag
+  agreement, uniqueness of names, and model-format coverage.
+- Host-side sampling (`lancius_sampling.h`): deterministic xorshift64*
+  sampler with greedy, temperature, top-k, top-p (renormalized nucleus), and
+  min-p decoding, plus HF-style repetition/presence/frequency penalties
+  applied against the token history before truncation. `-INFINITY` logits are
+  treated as masked entries (grammar filters rely on it); NaN and +inf are
+  still rejected, and an all-masked row fails loud. The generation loop
+  (`lancius_generate`) now has streaming (`lancius_generate_stream`),
+  constrained (`lancius_generate_constrained` with a logits filter for
+  grammar/allow-list decoding), and judge-and-select
+  (`lancius_generate_best_of`) variants. Sampling is a session policy, not a
+  graph op, so changing it never re-exports a model.
+- Judge losses (`lancius_losses.h`): `lancius_bce_with_logits` (stable
+  max/abs form) and `lancius_margin_ranking` composed from differentiable
+  primitives, so a recognition model trains through the ordinary autodiff
+  path. Both are forward-checked against closed forms and gradient-checked
+  against central differences in `audit_creation_ops`.
+- Likelihood scoring (`lancius_decode_score_sequence`): sums next-token
+  log-probabilities of a sequence under a decode session; usable as the
+  score callback for best-of-N reranking.
+- Batched decode: `lancius_kv_cache_create_batched` stores
+  `[batch, max_seq, heads, dim]` with independent per-sequence lengths
+  (`append_at`, `append_batched`, `seq_len_at`, `buffer_at`);
+  `kernel_attention_kv_cache_batched` / `kernel_gqa_kv_cache_batched` run one
+  query per sequence; the scheduler routes `[batch,H,D]` attention/GQA and
+  per-sequence RoPE positions; the decode session gains
+  `lancius_decode_session_create_batched` / `step_batched`; and
+  `lancius_generate_batched` drives it with per-row EOS. Audited
+  bit-identical to per-sequence sessions and generation.
+- `train_create_judge`: one shared transformer body with a creation head
+  (sparse CE) and a judgement head (BCE-with-logits), trained jointly on a
+  valid/corrupted equation corpus; then the decode session is used for
+  judge-guided best-of-N. The gate requires held-out judge accuracy >= 0.95,
+  best-of accuracy >= 0.9, and best-of >= raw sampling.
+- Mixed-precision storage (`lancius_graph_set_activation_dtype`,
+  `lancius_ir_autodiff_mixed`): intermediate activations can be stored as
+  FP32 (halving their memory) while every op still computes in FP64 on
+  widened operands. Weights, the loss, and harvested gradients stay FP64, so
+  there is no loss scaling and each op is exact. FP64 consumers of FP32
+  activations are widened transparently, and the wrapper only rewrites the
+  executing node's own operands, so parallel wave execution is safe.
+  `audit_mixed_precision` proves forward equivalence, bit-exact FP32
+  rounding, gradient agreement with the FP64 graph, matching SGD
+  trajectories, and bit-identical serial/parallel execution.
+- Loader transform + prefetch (`lancius_data_iter_set_transform`,
+  `lancius_data_iter_enable_prefetch`): a per-row transform hook, and a
+  one-batch lookahead on a worker thread so gathering and transforming
+  overlap with training. Audited: prefetched batches are identical to the
+  plain iterator's in the same order, the transform runs once per row on
+  both paths, an epoch restarts with the worker running, and a failing
+  transform stops the epoch with an error.
+- Sequence packing (`lancius_pack_sequences`, `lancius_pack_mask`): variable-
+  length sequences are concatenated into fixed rows with per-source segment
+  ids (padding is segment 0), and a block-diagonal causal mask keeps packed
+  sequences from attending to each other. Audited in audit_train_framework
+  (85/85): concatenation, lengths, segment ids, cross-segment masking, causal
+  order, fully masked padding, and the over-long / too-few-rows contracts.
+- BPE tokenizer training (`lancius_bpe_train`,
+  `lancius_tokenizer_load_bpe`): learns byte-level merges (most frequent
+  adjacent pair, repeated), writes the escaped vocabulary and merge files,
+  and encoding applies merges by rank (the standard algorithm) instead of
+  greedy longest match. Round-trip, shrink and first-merge checks are in
+  audit_creation_ops.
+- Profiler (`lancius_profiler.h`): per-op wall time and call counts from a
+  thread-local hook in the serial executor (one TLS read per node when
+  off), with a sorted report. Audited: profiled execution is bit-identical
+  to the unprofiled run, counts equal the scheduled node counts, and the
+  totals agree.
+- Metrics (`lancius_metrics.h`): a tag recorder with a JSONL writer and a
+  TensorBoard-compatible event writer implemented from scratch (protobuf
+  Event encoding, TFRecord framing, Castagnoli CRC32C with the standard
+  check value 0xE3069283). Audited by independently parsing the written
+  events back and by corrupting a byte to prove the CRC catches it.
+- Native FP32 compute (forward): float kernels for exact-shape add/sub/mul,
+  GELU, softmax, RMSNorm, tanh/exp/sigmoid, batched matmul, batched
+  transpose and fused causal attention, dispatched by the scheduler when
+  every operand is already FP32. With batched matmul native, the whole
+  composed SDPA training-attention chain runs in FP32. The FP32 backward
+  kernels (relu/gelu/tanh/exp/log/sigmoid/softmax VJPs) are native too, so a
+  mixed-precision training graph computes most of its elementwise backward in
+  FP32; the attention backward kernels (dQ/dK/dV) are native FP32 too. The
+  FP64 accumulation and the optimizer stay exact. Ops without a native kernel
+  keep the exact widen-compute-round path, and FP32 matmul keeps its FP64
+  accumulation. Audited: each kernel matches its FP64 counterpart on
+  widened inputs, and a softmax -> GELU -> RMSNorm chain executes natively in
+  FP32 with the result matching the FP64 twin. Backward still computes in
+  FP64.
+- ZeRO-1 optimizer sharding (`lancius_optimizer_shard_group`,
+  `lancius_optimizer_gather_params`): each rank keeps the m/v state for
+  1/world of a group's parameters, steps its slice, and broadcasts the
+  updated values so every rank ends with the full model. The trainer gathers
+  automatically when the optimizer is distributed. Audited with two forked
+  ranks: each holds half the parameters and state, and the gathered weights
+  equal a serial AdamW step exactly.
+- Gradient hooks (`lancius_training_graph_add_grad_hook`,
+  `lancius_training_graph_apply_grad_hooks`): up to 8 post-backward callbacks
+  over every harvested gradient node (inspect, clip, log). Audited: the hook
+  sees every live gradient, its clipping is visible in the results, an
+  aborting hook fails the pass, and the list is bounded.
+- Anomaly detection (`lancius_schedule_execute_anomaly`): an opt-in debug
+  executor that scans each node's output for NaN/Inf, reports the first
+  offender (node id, opcode, element) and stops with NUMERICAL. Audited: an
+  overflowing exp is caught with its node named, while the same graph runs
+  silently without the mode.
+- Per-sample gradients (`lancius_ir_autodiff_seeded`,
+  `lancius_per_sample_grads`): the backward can start from a caller-supplied
+  seed instead of the constant 1, and looping one-hot seeds yields each
+  sample's gradient (the practical core of vmap for parameters). Audited in
+  audit_train_bwd: each row equals the analytic 2(x.w - y)x and the rows sum
+  to the summed-loss gradient.
+- Higher-order gradients (`lancius_ir_autodiff_grad`, `lancius_second_grad`):
+  the backward graph is itself differentiable, so differentiating a gradient
+  node gives second-order derivatives (Hessian-vector products, penalties).
+  `lancius_training_graph` now keeps the forward->clone map. Exact second
+  derivatives are audited for x^3 (6x) and x^4 (12x^2); a VJP that uses a
+  backward artifact (tanh -> TANH_BWD) is refused loudly with INVALID_MODEL
+  rather than returning a wrong value.
+- Symbolic dimensions (`lancius_graph_declare_symbol`,
+  `lancius_graph_set_symbol`, `lancius_graph_symbol`): named symbols are
+  declared on INPUT axes and rebound through propagation; an inconsistent
+  value is rolled back so the graph stays valid. Audited: rebinding equals a
+  fresh build at the new value, unknown symbols are rejected, and the
+  rollback restores both the symbol and the input shape.
+- Dynamic shapes (first slice): `lancius_node_set_input_shape` plus
+  `lancius_graph_propagate_shapes` re-derive every node's shape from new
+  INPUT shapes in topological order. Ops whose output shape is a function of
+  their inputs follow the new shapes; ops with literal shape attributes
+  (broadcast target, slice length, reshape spec) keep the attribute and are
+  accepted only when it stays compatible; unsupported ops (including every
+  *_BWD artifact -- rebuild autodiff per shape) fail loud. RESHAPE now keeps
+  its literal spec in axes[] so propagation can re-validate it.
+  A per-shape plan cache (`lancius_shape_cache`) keys memory plans by the
+  INPUT shape signature and respecializes on every call, so a serving loop
+  reuses plans across recurring shapes (audited: hits, LRU eviction,
+  counters, and static execution driven by a cached plan is bit-identical
+  to a fresh build).
+  `lancius_reshape_infer` (one dimension given as 0, NumPy -1) keeps its
+  sentinel spec through v2 save/load, so a [B*S,D] flatten respecializes;
+  conv/pool shape rules are included. `audit_dynamic_shapes` (87 checks) uses
+  the builders themselves as the oracle: propagation to shape B must equal a
+  fresh build at B node by node, executed outputs must be bit-identical, and
+  a full training graph is respecialized end to end (propagate, rebuild
+  autodiff, execute) with a bit-identical loss and gradients matching a fresh
+  build (norm-gamma reductions are thread-order dependent, hence a 1e-12
+  bound there). Rebuild the schedule (and static plan) after propagating.
+- Distributed execution (`lancius_distributed.h`): a hand-written TCP ring
+  communicator (no MPI, no network library) with all-reduce (sum/max/min),
+  broadcast and barrier; `lancius_dist_from_env` builds it from
+  `LANCIUS_RANK`/`WORLD`/`HOSTS`/`PORTS` for multi-process launches. The
+  trainer averages gradients across the ring
+  (`lancius_trainer_set_distributed`) before clipping and the optimizer step.
+  `audit_distributed` forks a real 4-rank ring and verifies every collective,
+  proves a 2-rank data-parallel step equals the serial union step exactly,
+  and checks that an unreachable peer fails instead of hanging.
+  `tools/run_distributed.sh` launches ranks locally.
+- HTTP serving (`serve_lancius`): a POSIX-socket inference server over a saved
+  decode graph with `GET /health`, `POST /generate` (sampling options,
+  best-of), and `POST /score` (sequence log-probability). Hand-written HTTP
+  and JSON layers, no server or JSON library; the decode session is
+  mutex-guarded and reset per request. `tools/audit/audit_serve.py` gates the
+  contract, including concurrent requests and clean SIGTERM/SIGINT shutdown.
+- INT8 matmul: the scheduler's mixed-precision matmul (dynamically
+  quantized activations against a quantized weight) now runs through a
+  homemade AVX2 kernel (`kernel_matmul_int8`) with int64 accumulation -
+  int32 lane sums are widened every 64 terms, so any K is exact.
+  `lancius_quantize_graph` also quantizes 2D weights, but only when every
+  consumer uses them as the right operand of a MATMUL, so activation inputs
+  stay FP64. The external oracle checks the kernel against an int64 NumPy
+  reference and measures its distance from the FP64 product.
+- Gradient checkpointing: `lancius_ir_autodiff_checkpointed(g, loss, segment)`
+  recomputes each forward segment just before its VJPs, so only segment
+  boundaries stay live. `lancius_ir_schedule_ordered` preserves the
+  construction order that keeps a recompute next to its VJPs (the default
+  ASAP schedule hoists it and saves nothing - the audit keeps that as a
+  negative control). Loss and every gradient are bit-identical to plain
+  autodiff; the planned peak on the 64-layer audit model drops to 0.52x
+  (ASAP control: 1.01x).
+- Per-row NLL and advantage-weighted CE (policy/ranking primitive):
+  `CE_TOKENS_ROWS` (77) returns [R,1] negative log-likelihoods (0 for
+  ignored rows) and `CE_TOKENS_ROWS_BWD` (78) is its VJP
+  `(softmax - onehot) * grad_rows[r]`; both are wired through the registry,
+  scheduler, autodiff, v2 serialization and shape propagation.
+  `lancius_advantage_ce` composes them into `mean_r(A_r * nll_r)`, the
+  GRPO/PPO-style objective (no separate RL engine needed). Audited against
+  closed forms, central differences, ignored rows and OOV ids.
+- JSON grammar front-end (`lancius_grammar.h`): `lancius_json_char_dfa(depth)`
+  is the RFC 8259 value grammar as a character DFA with bounded nesting,
+  full string escapes and number forms; `lancius_char_dfa_match` walks a text
+  through any char DFA. Compiled against a vocabulary it gives JSON-
+  constrained decoding. Audited on 14 valid and 12 invalid documents plus
+  token-mask probes at four structural states.
+- Grammar compilation (`lancius_grammar.h`): a character-level DFA
+  (`lancius_char_dfa`) is compiled against a tokenizer's vocabulary into a
+  token DFA (`lancius_token_dfa_compile`). A token-DFA state is the set of
+  possible character states after its tokens (token boundaries make the
+  match nondeterministic), a token is allowed when a member can consume all
+  of its bytes, and a state accepts when any member does. The tokenizer now
+  exposes a token's bytes (`lancius_tokenizer_token`). Audited on
+  [0-9]+(\+[0-9]+)*: the compiled grammar masks '+' at the start and 'x'
+  always, forces "12 + 12" from a '+'/'12'-preferring model, and rejects a
+  state cap that is too small.
+- Grammar-constrained decoding (`lancius_grammar.h`): a token-level DFA
+  (dense transition table with a hard size bound) exposed as a
+  `lancius_logits_filter_fn`. The filter recomputes the state from the token
+  history each call and masks disallowed tokens with -INFINITY; a history
+  that left the DFA or a dead-end state fails loud. Audited on the language
+  a+ b* c EOS*: the grammar forces a valid sequence even when the model
+  prefers an invalid token, and invalid histories are rejected.
+- Reusable layers (`lancius_layers.h`): causal multi-head self-attention,
+  cross multi-head attention (separate K/V projections), an MLP block, and a
+  pre-norm transformer block with residuals - all composed from IR
+  primitives with inferred reshapes, so they follow respecialized shapes.
+  Audited against naive multi-head references, with a central-difference
+  gradient check on the block.
+- Beam search (`lancius_generate_beam`): batched decode session with
+  2 * beam_width slots (current/next halves), per-slot KV-cache copies
+  (`lancius_kv_cache_copy_at`, `lancius_decode_session_copy_slot`), EOS
+  hypotheses kept aside, and the best raw cumulative log-probability
+  returned. Audited against exhaustive enumeration of the same model.
+- PPO trainer (`train_ppo`): the value-head loop over the PPO primitives.
+  SFT, then per iteration: sample one completion per prompt, run the policy
+  forward for per-token log-probs and values, reward the answer with an
+  exact checker, compute GAE advantages (normalized across the rollout) and
+  returns, and run several minibatch epochs of clipped surrogate + clipped
+  value loss (the clip is the trust region; there is no KL controller).
+  Gate: exact match 0.88 -> 0.92.
+- Pairwise reward loss (`lancius_pairwise_reward_loss`): Bradley-Terry
+  -log sigmoid(chosen - rejected), the objective a reward model trains
+  with; audited against its closed form and central differences.
+- DPO trainer (`train_dpo`): preference pairs (valid vs corrupted equations)
+  trained with `lancius_dpo_loss` against a frozen reference. The policy
+  graph runs both pair members in one batch (chosen rows first) and slices
+  the halves, so a single body serves both. Gate: preference accuracy
+  0.875 -> 0.953 (2 SFT epochs).
+- Fixed the reference snapshot in both RL trainers: the reference tree is
+  copied positionally (`sync_tree`). `train_grpo`'s reference had been left
+  randomly initialized (an earlier patch silently did not apply), and a
+  name-based lookup could not have worked anyway because unqualified
+  parameter names are ambiguous across layers. With the correct anchor,
+  GRPO reaches exact match 1.0 (was 0.96).
+- GRPO trainer (`train_grpo`): the trainer-level loop around the policy
+  objectives. SFT on the equation language, a frozen reference snapshot,
+  then group-relative optimization: sample G completions per prompt from the
+  decode session, reward with an exact checker (RLVR), group-normalize into
+  advantages, and train with advantage CE + beta * KL(reference). Gate:
+  post-GRPO exact match 0.96 vs 0.88 before (default seed). It also forced a
+  real fix in its own builder: a second graph over one module must bind the
+  existing parameters, not create duplicates (the decoder was reading the
+  original weights while a duplicate copy trained).
+- PPO primitives: `lancius_gae` (generalized advantage estimation, the
+  canonical discounted-delta recursion, audited against the closed form
+  A_t = sum_l (gamma lambda)^l delta_{t+l}) and `lancius_ppo_value_loss`
+  (clipped value loss via RELU max/min, closed-form and gradient audited).
+- RL objective builders (`lancius_losses.h`): `lancius_grpo_loss`
+  (advantage CE + beta * mean KL to a reference), `lancius_ppo_loss` (clipped
+  surrogate over exp(old_nll - nll), with the clip and min expressed through
+  RELU so no comparison op is needed) and `lancius_dpo_loss` (pairwise
+  preference over policy/reference log-prob differences). They are graph
+  compositions, so they train through the ordinary VJPs; each is audited
+  against its manual formula and central differences.
+- Weight tying (`lancius_module_add_tied_param`,
+  `lancius_param_accumulate_grad`): a named alias sharing another parameter's
+  data/grad. Aliases are skipped by zeroing, gradient scaling, optimizer
+  groups and state dicts (the owner is the single source of truth), and the
+  audit proves one optimizer update and a single free.
+- Self-consistency decoding (`lancius_generate_majority`): sample N
+  completions, extract a discrete answer from each with a caller callback,
+  and return the first completion carrying the most frequent answer (ties go
+  to the earliest). Audited for the mode, the vote count and the zero-sample
+  contract.
+- Policy-training helpers: `lancius_kl_rows` (per-row KL between policy and
+  reference logits, [R,1], the reference term of a GRPO/PPO objective) and
+  `lancius_rejection_sample` (STaR-style: draw N completions, score them,
+  keep up to M passing a threshold, packed with their lengths). Both are
+  audited: KL against its closed form plus a central-difference gradient
+  check, rejection sampling for acceptance limits, scoring count and
+  first-candidate determinism.
+- Parameter-owning layers (`lancius_layer_t`): a layer owns its module
+  subtree and weights (RMSNorm, MHA, GQA, MLP, transformer block, cross-MHA,
+  decoder block), initializes them from an RNG, and builds its own graph
+  slice by binding them. Forward builds are bit-identical to the
+  function-based layer with the same weights; conditional layers take a
+  memory tensor and mask. This closes the module-system gap in the layer
+  library.
+- Cross-attention from primitives: `lancius_cross_attention_sdpa(q [Tq,H,D],
+  kv [Sk,H,D], mask [Tq,Sk])` unrolls heads over the existing batched matmul
+  and softmax VJPs, giving encoder-decoder conditioning without a new op.
+  Parity-checked against a naive reference.
+- Masked fused attention: `lancius_attention_masked` adds an optional
+  additive [seq,seq] mask operand to the fused causal ATTENTION op, forward
+  and backward. -INFINITY fully masks a position, and a fully masked row now
+  emits zeros instead of NaN (the online softmax skips the all-masked
+  update). Masked backward kernels are wired through autodiff, v2
+  serialization keeps the 4th operand, and a mask bound to a KV cache is
+  rejected (padding would enter the cached history). Audited against the
+  naive O(S^2) reference, gradient-checked, and round-tripped.
+- FP32 KV cache: `lancius_kv_cache_create(..., LANCIUS_DTYPE_FP32)` stores K/V
+  as float (half the bytes) for the contiguous single and batched caches; the
+  scheduler widens per step. The paged cache stays FP64-only.
+- Paged KV cache and continuous batching: `lancius_kv_cache_create_paged`
+  stores [block_size, heads, dim] blocks allocated on demand from a pool
+  shared by the batch, with per-sequence block tables
+  (`append_at`, `reset_at` returns a slot's blocks). `ATTENTION` and `GQA`
+  decode against the pool (`kernel_*_paged[_batched]`), bit-identical to the
+  contiguous cache. `lancius_decode_session_create_batched_paged` exposes it,
+  and `serve_lancius --batch B [--paged BLOCK]` runs a continuous-batching
+  engine: a worker admits queued requests into freed slots, advances up to B
+  sequences per step with per-request samplers (so output is independent of
+  co-batching), and resets finished slots.
+- KV-cache execution: `ATTENTION` with a bound cache now appends prefill K/V
+  when `q_seq == kv_seq` and appends the current token before attending when
+  `q_seq == 1`; RoPE positions come from the cache's active length during
+  decode (0 during prefill). Prefill and single-token decode are bit-identical
+  to full-context attention on the same inputs (`audit_creation_ops`).
+- `GQA` now has the same cache contract: the cache stores KV heads
+  (`kernel_gqa_kv_cache`), prefill appends the prompt and decode appends one
+  token before attending over the grouped history. Verified against
+  full-context GQA and against a NumPy grouped softmax in the external oracle.
+- Decode session (`lancius_decode.h`): introspects a 1-token graph for its
+  token/position inputs and `[1,V]` output, binds one KV cache per
+  ATTENTION/GQA node, and binds the same cache to the RoPE nodes feeding each
+  layer so decode rotations use the absolute position instead of 0. Exposes
+  `step` plus a `lancius_logits_fn` adapter. No model-format change: a decode
+  graph can be saved with the v2 writer, reloaded, and driven generically.
+  `train_generate` now saves and reloads its decode graph on every run before
+  generating.
+- `train_generate`: end-to-end gate that trains the induction/copy task with
+  sparse CE (4 epochs, ~20s), then builds a 1-token decode graph sharing the
+  trained buffers, saves it, reloads it, constructs a decode session, and
+  drives it through `lancius_generate`. It requires held-out induction
+  accuracy >= 0.95, generated-copy accuracy >= 0.95, and 64/64 token parity
+  between cache decode and teacher-forced greedy decode. Wired into
+  `make check`; the new audit also runs in `make check-sanitizers`.
+- Op-coverage audit (`tools/audit/audit_op_registry.py`): source-level check
+  that the IR enum, the metadata table, the autodiff VJP phase, the model-format
+  ids, and the v2 loader cases stay in agreement. Wired into `make check`.
+- `lancius generate <decode.lancius> --prompt IDS [--tokens N] [--temp T]
+  [--top-k K] [--top-p P] [--seed S] [--eos ID] [--max-seq N] [--vocab FILE |
+  --bytes] [--prompt-text S]`: loads a saved 1-token decode graph, creates a
+  decode session, samples, and prints the prompt / full output / generated
+  ids. With `--vocab` or `--bytes` it also prints decoded text and accepts
+  `--prompt-text`. It refuses out-of-vocabulary prompts, position overflow,
+  malformed ids, and non-decode graphs before generating.
+  `tools/audit/audit_cli_generate.sh` gates the verb with deterministic echo
+  fixtures (id and byte level) plus error-contract checks; wired into
+  `make check`.
+- Tokenizer (`lancius_tokenizer.h`): byte-level (id == byte, vocab 256) and
+  vocabulary-file (one token per line with `\\ \n \r \t \xHH` escapes,
+  greedy longest match) encode/decode. Strict: duplicate/empty tokens,
+  unknown ids, unencodable text, and short buffers fail loud.
+- `train_text_lm`: byte-level LM on real text (default
+  `data_text/prm800k_phase1_train.jsonl`, 128 KiB). Trains with sparse CE,
+  measures held-out bits per byte (gate <= 5.0; 2 epochs reach ~1.8 vs 8.0
+  uniform), exports/reloads the decode graph, and samples 56 bytes through
+  a decode session. Wired into `make check` and the sanitizer sweep.
+- Weight interop (`lancius_safetensors.h`): strict safetensors reader/writer.
+  The reader validates the JSON header (duplicate names, overlapping ranges,
+  out-of-bounds offsets, unknown dtypes and size mismatches all fail loud),
+  converts F64/F32/F16/BF16/I64/I32/I16/I8/U8/BOOL to FP64, and can bind a
+  named tensor straight into a graph INPUT node. The writer emits aligned
+  headers atomically (mkstemp + rename). `tools/audit/audit_safetensors.py`
+  proves both directions against a NumPy-built file in `make check`.
+
+Boundary: FP64 only; one cache per layer; cached-attention backward is not
+defined (inference path); no batched/streaming decode, FP32 cache, or
+serving. The tokenizer has no BPE training and the CLI still speaks token
+ids unless `--vocab`/`--bytes` is given. safetensors support is FP64
+conversion only (no zero-copy F32 execution).
+
+**2M5 new mathematics: evidence-theoretic gate + traversal.** The AFDE
+gate moves from fixed thresholds to SPRT (Wald) evidence accumulation
+over clone verdicts with a HARQ-style discounted ledger across FDE
+iterations, value-of-information triggering in the undecided zone, and
+conformal per-family acceptance thresholds (1% false-accept calibrated
+on held-out data). Family choice in the loop is deterministic
+D-optimal-lite scoring (no LLM planner call when signal exists); clone
+verdicts combine by log-opinion pooling when genuinely distinct;
+identical queries are memoized; revision loops stop on cycle/stall
+detection. Graph traversal becomes multigrid (coarse-to-fine strides)
++ deterministic hash-jump expander edges + heat-kernel random-walk
+endpoints. Graph memory x-coordinates gain a spectral (Laplacian
+eigenmap Nyström) axis — measured *below* predicate bits for label
+purity, retained for traversal geometry — and diagnostics
+(`tools/audit/sheaf_coherence_2m5.py`, `persistence_2m5.py`) find the
+sheaf condition vacuous at saturated verdicts but 4–6 disconnected
+solution basins per family.
+
+**Creation-model training (`train_create`).** Every trainer in the tree
+previously trained judgement models only (classifier head + cross-entropy
++ argmax metrics). The new `train_create` trainer trains CREATION models:
+continuous outputs under an MSE objective with a linear head — conditional
+generation (context → artifact) and autoencoding (context → recreated
+context through a bottleneck). It reuses the audited components
+(`lancius_mse` autodiff VJP, `lancius_sgdm_step`, global-norm clip,
+warmup-cosine LR), applies `--seed` correctly, drops partial tail batches
+instead of target-duplicating them, selects checkpoints by validation MSE,
+and exports self-contained raw-in/raw-out `.lancius` graphs (input/output
+normalization folded into the exported weights; round-trip verified at
+~1e-15). Tested end-to-end in `tools/audit/test_train_create.py`
+(conditional test MSE 0.032 vs ~1 predict-mean baseline; autoencode
+reconstruction MSE 0.012 through a 3-wide bottleneck).
+Known boundary: autoregressive TOKEN creation still needs a shifted-
+sequence training loop on top of it (teacher forcing over token batches);
+`LANCIUS_OP_EMBEDDING` itself is now fully implemented — builder,
+forward kernel, scatter-add backward, autodiff wiring, serialization —
+and gradient-checked in `examples/audit_embedding_bwd.c` (maxdiff 3e-17
+vs hand derivation; save/load round-trip exact). Continuous creation is
+trainable today; the sequence trainer is the remaining piece.
+
+**Unified judgement+creation trainer (`train_unified`) and EMBEDDING.**
+`LANCIUS_OP_EMBEDDING` is now implemented end-to-end (builder, forward
+kernel with loud id validation, scatter-add backward, autodiff clone +
+VJP wiring, v1/v2 serialization) and gradient-checked
+(`examples/audit_embedding_bwd.c`, maxdiff 3e-17). `train_unified` trains
+a shared trunk with a judgement head (smeared ordinal CE) and a creation
+head (MSE reconstruction) under one joint loss, plus an on-policy loop:
+created vectors are relabeled by the exact sparse-label oracle in C and
+judge/oracle disagreements become next-epoch hard negatives — the
+generator's own distribution, labeled by ground truth, which no
+learned-judge-only stack can do. Both heads export (judge: normalized
+contract; create: folded raw-in/raw-out) and round-trip verify.
+
+**C replacements for hot Python paths; assembly dot kernel.**
+The live verification feature core (`verifier5.check` +
+`row_features_i6` sparse predicates) is ported to C
+(`generation_2/2M/2M1/feature_accel.c`, exact rational equality via int64
+num/den + `__int128` cross-multiplication), bit-exact against the Python
+path over the contract battery and ~1.7× faster on the live
+`extract_features` path (plus a canonical-steps cache). `examples/avx_dot.h`
+adds an AVX2/FMA assembly dot product (runtime CPU-gated, scalar
+fallback) used by the trainers' manual forwards with transposed
+(contiguous) weights; `examples/audit_avx_dot.c` pins correctness
+across size boundaries. Honest bench note: on L1-resident data the asm
+kernel is at parity with GCC's auto-vectorized loop — the transpose is
+the reliable win, the asm is kept correct and available.
+
+## V1.2-Stable (2026-12-02) — stable release of the 1.2 cycle; cross-compiler and cross-architecture hardening
+
+V1.2-Stable consolidates the `v12R2` milestone and the V1.2-RC3.x point
+releases into the stable 1.2 release. The v2 model format, stable C ABI, and
+numerical definitions are unchanged from V1.1-Stable; retrained weights and
+loss trajectories from the RC3.x line carry forward unchanged.
+
+**Identity:** tag `V1.2-Stable`, `LANCIUS_VERSION_STRING "v1.2.0"`,
+`LANCIUS_VERSION_PHASE "Stable"`, `LANCIUS_VERSION_PUBLIC "V1.2-Stable"`,
+numeric 1.2.0, milestone 12.
+
+**Cross-compiler hardening.** All 67 translation units in `src/` and
+`examples/` compile clean under the extended strict flag set (`-Wall -Wextra
+-Wpedantic -Werror -Wcast-align -Wcast-qual -Wwrite-strings -Wformat=2
+-Wlogical-op -Wmissing-declarations -Wmissing-prototypes -Wnested-externs
+-Wold-style-definition -Wpacked -Wpointer-arith -Wredundant-decls -Wshadow
+-Wstrict-prototypes -Wswitch-default -Wswitch-enum -Wundef -Wunused -Wvarargs
+-std=c11 -fPIC -fopenmp`) at both `-O1` and `-O3 -mavx2 -mfma` on GCC 13,
+GCC 14 and GCC 15, and on Clang 18 against its compatible flag subset. Portability
+defects fixed (behaviour-neutral on 64-bit): `(uintptr_t)` offset casts,
+`_POSIX_C_SOURCE 200809L` where `clock_gettime` is used, an ILP32-safe
+autodiff capacity guard, `PRIu64` handle printing, removed dead locals,
+pinned `v2_header` layout via `_Static_assert`, and a makefile that derives
+`-mavx2 -mfma` from `$(CC) -dumpmachine` instead of assuming an x86-64 host.
+
+**Cross-architecture hardening.** Verified end to end:
+- aarch64 (`gcc-aarch64-linux-gnu` 14.2.0): 67/67 compile-clean, 43 ARM64
+  binaries cross-built, 7 smoke binaries pass under qemu-user;
+- x86 32-bit ILP32 (GCC 14.4.0 `-m32`): 67/67 compile-clean;
+- CMake static + shared builds green under GCC 14 and GCC 15.
+
+**Validation:** `make check`, `make check-long`, `make check-sanitizers`,
+`make check-ubstrict` (29 clean / 0 findings), `make check-physics` (56
+checks / 0 failures), `make check-mutation` (17 caught / 1 neutral / 0 holes /
+2 skipped coverage gaps), external oracle 46/46 kernels, 45/45 graph ops,
+169/169 train-lib, 11/11 conv2d, 13/13 reductions+softmax — all green on GCC
+13, 14 and 15. Full tally in `STATUS.md`.
+
+**Documentation:** consolidated index `docs/INDEX.md`; canonical stable notes
+`docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`; all historical docs
+bannered as superseded; `KNOWN_LIMITATIONS.md`, `MANIFEST.md`, `SECURITY.md`
+and `CONTRIBUTING.md` updated for the stable line; `generation_1/I7/corpus/`
+and `generation_1/I7/models_verified/` gitignored (generated corpora, not
+committed).
+
+Release record: `docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`.
+
+## V1.2-RC3.4 (2026-11-25) — compact I6 flagship, expanded audit, training math corrections
+
+RC3.4 replaces the withdrawn RC3.3 I6 headline with a fresh four-expert model
+set and publishes its complete training and audit bundle. It retains the v2
+model format and stable C ABI. Training/runtime numerical behavior is
+corrected in this point release, so training losses and updates can differ
+from earlier releases.
+
+- **Compact I6 flagship.** Four 65→128→64→5 tanh experts, 17,029 parameters
+  each (68,116 across the family), train from fresh initialization on a
+  sparse seven-predicate schema. The 233,381-row corpus holds out whole
+  algorithms by family; the scaler is fit only on training algorithms, I3
+  warm starts are rejected, and the validation-selected logit scale is
+  folded into each exported model. Outputs are five-level verdicts and
+  continuous expected-level scores. These models judge checker-derived
+  features; they do not parse questions or solve free-form math.
+- **Held-out measurements.** All four families pass overall and local-step
+  continuous MAE and independently computed per-row MSE below `1e-3`. The
+  expanded stress harness samples 1,000 valid builder inputs for each of 150
+  algorithms, then crosses each input with all realizable verdict classes.
+  Each expert exactly matches 741,544 overall and 2,785,441 local-step
+  generated labels; all 68,056 condition slices have 100% exact-class
+  agreement. There were 57,300 unique sampled algorithm/parameter vectors,
+  six explicit edge inputs, zero build/candidate failures, and 8,482
+  unrealizable requests recorded and excluded. The generated-label results
+  are not a human-annotated or end-to-end math-solver benchmark.
+- **Complete I6 assets.** The GitHub release attaches the four exported
+  `.lancius` experts, best/last checkpoints and trainer logs, the exact
+  `corpus_verified/` dataset and train-only normalizer, and the full
+  scenario/step manifests and condition metrics from the expanded sweep.
+  The archive includes a per-file SHA-256 manifest and use notes.
+- **Training math and numerical stability.** Cross-entropy now evaluates
+  fully in shifted-logit space and its VJP handles non-normalized finite
+  nonnegative target rows. MSE uses an independently correct mean of squared
+  row errors with scaled accumulation; gradient clipping uses scaled sum of
+  squares so large finite gradients can still be clipped. Invalid/non-finite
+  intermediates fail with numerical errors. Degenerate warmup schedules use
+  the defined cosine schedule. Replayed fixed-batch tail rows are weighted
+  so their contribution remains the exact mean over real rows; I6 loss
+  reporting follows the same rule.
+- **Trainer/evaluation corrections.** I4 average precision groups tied
+  scores, Cohen's kappa uses true and predicted class marginals, and MNIST
+  and CIFAR-10 evaluate their final partial batches. Tanh examples use
+  Glorot scaling; CIFAR uses the shared global-norm clipper. I1–I3 retain
+  their legacy `mean_rel` feature contract while I6 uses its separate sparse
+  feature builder and matching `[-8,8]` input clamp.
+- **Obsolete external data integration removed.** Its submodule, bridge code,
+  sample trainer, audit, make targets, dependencies, and ignore rules are
+  removed.
+- **Documentation and audit records.** Release status, compatibility notes,
+  limitations, model card, current research plan, and per-condition accuracy
+  tables now distinguish the historical RC3.3 model from the RC3.4 model.
+  The original RC3.3 metric claims remain explicitly withdrawn.
+
+The complete release record is in
+`docs/releases/v12R2/GITHUB_RELEASE_V1.2-RC3.4.md`; detailed I6 measurements
+and the scope limit are in `generation_1/I6/README.md`.
+
+**Verification:** `make check` passes (all 44 build targets present); all
+modified I6 Python modules pass `py_compile`; the expanded stress run passes
+its strict metric, condition-coverage, and perfect-accuracy gates.
+
+## V1.2RC3.3 (2026-11-23) — corpus label-noise floor removed; I6 metric claims corrected
+
+RC3.3 cuts from the unchanged v12R2 core — no format break, no ABI change,
+no numerical behaviour change — and carries the I6 label-noise floor removal
+and all-4-expert training as its headline content:
+
+- **Corpus label-noise floor removed.** `make_candidate` could not realize
+  `+0.5` for a 1-step derivation (it bumped the only step, which is the
+  final one) and its `0.0` omission range was empty for a lone step. The old
+  corpus therefore had 577 train / 145 test overall rows whose labels
+  contradicted their measurements, all at `nsteps == 1`. `verifier5.level_realized`
+  is now the single source of truth used by both the generator and the
+  evaluator, and `emit()` refuses to write an unrealized level. Audit:
+  **0 unrealizable overall labels** across 11,349 train / 3,655 test feature
+  keys; the overall verdict is therefore an exact function of the measured
+  features, and the Bayes floor is zero.
+- **Feature 57 is now `n_wrong` (count of non-exact present steps), not
+  `mean_rel`.** `mean_rel` shrinks as `1/n_steps`, so one wrong step in a
+  12-step chain looked almost like a clean chain after normalization and the
+  `+0.5/+1` boundary landed between `n=11` and `n=12`. The count keeps the
+  same "one step is off" signal at every chain length. The input is still
+  65-wide.
+- **Continuous verdict:** `run_big_i6.py` now reports the expected level
+  under the 5-class softmax, clipped to `(-1+1e-6, 1-1e-6)`. `-2` is
+  reserved for non-logic faults and is returned by
+  `continuous_verdict(..., fault_code=...)` before the logic readout.
+- **I6 metric headline withdrawn after audit.** The published sub-millilevel
+  MAEs were computed from argmax class labels, not the continuous expected
+  level. The published MSE values were estimated as `MAE²`, which is not the
+  mean of squared per-row errors. A direct continuous-output audit found MAEs
+  from 0.0036 to 0.4209 across the saved experts and evaluation paths; none
+  established the `1e-3` target. The trainer now computes continuous MAE and
+  true per-row MSE from expected softmax levels; the saved artifacts still
+  need a fresh evaluation/retraining run before new headline metrics are
+  published. Training settings remain historical provenance, not proof of
+  those targets.
+- **Trainer sampling fixed:** `OVERALL_REPEAT=4`, `POS_REPEAT=1`. Shuffle
+  before hard-negative replacement so the repeated verdict rows are not
+  wiped out.
+- **Sequential orchestration:** `orchestrate_i6.py` defaults to one trainer
+  at a time on a laptop-sensitive thermal profile.
+- **Documentation consolidation:** `README.md`, `STATUS.md`, `MANIFEST.md`,
+  `KNOWN_LIMITATIONS.md`, `generation_1/README.md`,
+  `generation_1/I6/README.md`, and `I6_TRAINING_STATUS.md` are aligned to
+  the RC3.3 state (I6 shape `65->4096->2560->5`, `corpus_clean/`,
+  `models_clean/`, four-family results, continuous verdict). Added
+  `docs/releases/v12R2/GITHUB_RELEASE_V1.2-RC3.2.md` and
+  `GITHUB_RELEASE_V1.2-RC3.3.md`.
+
+## V1.2RC3.2 (2026-11-06) — I6 flagship verifier lands; I5 rules engine enters tree
+
+RC3.2 cuts from the unchanged v12R2 core — no format break, no ABI change,
+no numerical behaviour change — and carries the I5/I6 model-lineage batch as
+its headlining content:
+
+- **I6 flagship verifier** enters the tree as the RC3.2 front page:
+  `examples/train_i6.c` (65->4096->2560->5 CE trainer, warm start from the I3
+  ALU pool via `--init-from`, pinned `--mu-sd` normalizer, hard-negative
+  mining with `--hard-negative-frac`/`--hard-negative-start`, persistent
+  training graph, checkpoint/resume, `--verify-lancius` round-trip),
+  `generation_1/I6/gen_data_i6.py` (expanded 150-algorithm corpus, 8000
+  rows/level, hard-negative mining vs I3 ALU pool, deeper LONG derivations,
+  rebalanced regimes), `generation_1/I6/run_big_i6.py` (head-to-head vs all 12
+  I3 ALUs on identical cells), `generation_1/I6/paths.py` (repo resolution,
+  pinned normalizer, lancius locator), `generation_1/I6/README.md` (full
+  reproduce instructions), `examples/train_i6.c` linked in the makefile.
+  corpus/, models/, results_big/ are gitignored as generated/trained artifacts.
+- **I5 rules engine** enters the tree:
+  `examples/train_i5.c` (generic decision-surface trainer, CE loss, persistent
+  graph, row-agnostic export), `generation_1/I5/run_big_i5.py` (binary eval:
+  accuracy, MAE, MSE, ROC-AUC, threshold sweep), `generation_1/I5/paths.py`,
+  `generation_1/I5/README.md` ("Lancius as rules engine" framing), plus the
+  acquisition tools (`tools/acquire_and_train_i5.py`,
+  `tools/fire_data_acquire.py`, `tools/make_synthetic_corpus.py`) and the
+  checkpoint converter `bin_to_lancius.c`.
+- **Infrastructure:** `.gitignore` gains corpus/model/result ignore rules for
+  both generations plus `MATH_COMPENDIUM.md` and `I6_TRAINING_STATUS.md` as
+  dev-only artifacts; makefile gains `train_i5`/`train_i6` LINK rules and
+  registers both in BINS (43 binaries).
+- **Documentation:** `README.md` and `generation_1/README.md` span I1-I6 with
+  I5 as rules engine and I6 as flagship verifier targeting MAE/MSE < 1e-3;
+  the I4/I5 tracks are documented alongside Idea1.
+
+## V1.2RC3.1 (2026-10-24) — shell fixes + model-release lineage (no format break, no ABI change, no numerical behaviour change)
+
+The RC3.x line exists for an explicitly limited purpose: **model, dataset and
+fabric iterations**, cut from an unchanged `v12R2` codebase — no format
+change, no stable-API change, no numerical change, so no `V1.2RC4` and no
+`v12S` scope moves. RC3.1 is the first of them and carries four
+composition-layer repairs (none in `src/`) plus the first two model-lineage
+assets that postdate RC3 (the I3 verifier and the I4 fire-risk export):
+
+- **The I2 fabric was dead on arrival at any cwd but the repo root.**
+  `paths._find_repo()` walked up on a repo-root `lancius` sentinel that the
+  build reorganization had removed, fell back to `os.getcwd()`, and `bus.py`
+  hardcoded the same removed root layout — so every foreign-cwd verdict died
+  on `FileNotFoundError`. I3's fix (`makefile` sentinel + three-candidate
+  `find_lancius()` naming everywhere it looked) is backported unchanged.
+  Verified: `generation_1/I2/bus/bus.py` runs its dispatch → aggregate round
+  trip from `/tmp/opencode` with no overrides.
+- **`lancius doctor`/`status`/`train` probed stale root-relative paths** and
+  reported `binaries: 0/5 present` against a built tree — the documented
+  §18.6.2 defect class, in the operator's first-contact tool, at three call
+  sites. `lancius_cli.c` gains `bin_path()` (sibling of the running CLI →
+  `./name` → `build/bin/name`; the miss case names where it looked).
+  Verified: doctor `OK ×5` and status `5/5` from the repo root and
+  `/tmp/opencode`; `train verifier --dry` resolves the `build/bin` sibling.
+- **A makefile omission of the same class:** the in-flight `train_i4` edit
+  added the `LINK` rule without `BINS` membership, so plain `make` never built
+  it — and had never built `train_i3` either. Both registered; plain `make`
+  produces 41 binaries now.
+- **Documentation drift in the release-adjacent lineage entry point:**
+  `generation_1/README.md` still described two generations and a
+  "58M-parameter" I1 (the card owns 10,771,461); the I2 `chat.py` docstring
+  carried the same 58M; and `MODEL_CARD_I3.md` said "12 clones" where the I3
+  README has always said 11 champion clones + 1 diverse sibling (`alu_01`,
+  seed 20261021) — confirmed by sha256 across the pool (11 × `0ca8…`,
+  `alu_01` = `9222…`). All three corrected beside the originals.
+- **I4 entered the tree**: `examples/train_i4.c` (921 lines, the unified
+  trainer contract with validation-AP selection and 20× positive
+  oversampling), the frozen task spec, the tool pipeline, evidence JSONs and
+  the card; the 157MB corpus / 172MB raw data / weight dumps / probability
+  dumps are gitignored reproducible outputs, and `i4_mlp.lancius`
+  (sha256 `7d7481a0…e3f0ced6`) ships as a release asset.
+
+Gates after the batch: `make check` RC=0 with the edits in tree; -Werror
+build clean; `docs/releases/v12R2/GITHUB_RELEASE_V1.2-RC3.1.md` carries the
+asset provenance blocks.
+
+## V1.2RC3 (2026-10-19) — training-framework repair: one canonical trainer, the debt of the example driver lineage retired
+
+The framework library (`src/train/lancius_train.c`) grew exact optimizers,
+global-norm clipping and a warmup+cosine schedule, but the drivers that actually
+trained the verifiers (`train_verifier5.c`, `train_gen1.c`, 731/721-line
+copy-forks) predated all of it: each rebuilt its graph from scratch for every
+batch, hand-rolled an MSE-on-logits objective with an `lr_eff = LR*NCLASS/2`
+step scaling (which normalizes the MSE residual step by rows but does not turn
+it into a CE gradient),
+shuffled each epoch with a partner-range permutation that is not Fisher-Yates,
+printed `-` for the loss it never read, never clipped, never scheduled LR,
+selected on overall-exact only, froze `--lancius-rows 256` into every export,
+and stored nothing a crashed run could resume from.
+
+`examples/train_verifier.c` supersedes the lineage as a single parameterized
+trainer (any FEAT/NCLASS/H1/H2 from `corpus.hdr`):
+
+- the framework's own fused softmax cross-entropy (`lancius_cross_entropy`,
+  exact VJP `((sum(y)*softmax)-y)/R`, reducing to `(softmax-y)/R` for
+  normalized labels); loss read every step; gradient-checked against
+  central differences to <1e-7 at both 512x256 and 4096x2560;
+- a persistent training graph — built once, INPUT buffers bound by pointer
+  (the autodiff mirror shares `runtime_data`), so a step is one memcpy-into-
+  buffers plus one fused fwd+bwd schedule execute, no per-batch graph build,
+  no double forward;
+- Fisher-Yates epoch shuffle; per-step `lancius_lr_warmup_cosine` (resume
+  stretches the schedule over the remaining plan instead of restarting);
+- `lancius_clip_global_norm` on every step, fail-loud guards on batch data,
+  grads and weights (NaN dies with the index, not two epochs later);
+- selection on the deployed metric — mean of val overall- and per-step-exact,
+  MAE tiebreak — twice per epoch (`--eval-frac`); checkpoints `best.bin`/
+  `last.bin` carry weights, momentum, mu/sd, rng state and step; `--resume`
+  continues step numbering and the best-score gate;
+- export defaults to `--lancius-rows 1` (row-agnostic deployment; the frozen
+  256-row contract was a parent-tracking artifact of the old bus), with
+  round-trip verification for any saved batch size;
+- loader validates bin file sizes against `corpus.hdr` (emitted by
+  `gen_data_gen1.py` alongside the bins; `data_vec/v5/corpus.hdr` added) and
+  isfinite-scans features at load — poison rows are rejected with row indices
+  before training starts.
+
+`make train_verifier` builds it; `make clean` knows it;
+`KNOWN_LIMITATIONS.md` marks the MSE lineage resolved/superseded (the legacy
+drivers stay in `examples/` as heritage — the gen-1 artifacts they produced
+reference their exact conventions); `tools/prm/sweep_configs.py` now drives
+the unified trainer (H1=H swept, H2=64 pinned) instead of a hand-built copy
+of `train_verifier5.c`, verified by a 9-configuration wire test (H x 3 seeds,
+10 epochs): 9/9 trained, exported and round-trip exact, seed spread
+test-exact 0.9970 ± 0.0012 — at width 64 the new objective is no longer
+fragile, where the old toolchain saw 48% vs 99% between H=64 and H=96
+defaults.
+
+Release: tagged `V1.2-RC3`; notes in
+`docs/releases/v12R2/GITHUB_RELEASE_V1.2-RC3.md`; the trained models ship
+as GitHub release assets (`*.lancius` stays gitignored, so the release page
+is the only place a model binary can be downloaded from).
+
+Smoke results on `data_vec/v5` (20-algo corpus): 512x256 for two epochs
+reaches val-exact 1.0000 / per-step 1.0000, held-out overall 0.9981
+(n=1574 overall rows, 6764 step rows), export round-trip 3.6e-15 at batch
+row-count 1; resume picks up step 111 / best 0.9974 and anneals
+`0.0088 -> 0.000524` across the resumed epoch. Full-scale 4096x2560x5ep:
+555 steps in ~40 min, val-exact 1.0000 from step 220 on, held-out overall
+0.9968 / per-step 0.9999, export round-trip 7.1e-15 at row
+count 1; gradients on an objective that actually reads its loss stop
+needing the `lr_eff` rescue: the same LR that was tuned around a
+double-scaled MSE step anneals monotonically `0.0494 -> 0.0005` with no
+divergence events across the run. The legacy `--lancius-rows 256` contract
+also round-trips (5.3e-15 at H=128).
+
+## Despot audit V10.3 (2026-10-11) — the default model scored the wrong weights, and the banner could not say so
+
+Two models share `temp/gen1-runs/`: `gen1-lr002.lancius`, built 2026-10-11 by the
+corrected `LR=0.002` run, and `gen1-10M.lancius`, built 2026-10-09 by the 2-epoch
+run. Both are `65 -> 4096 -> 2560 -> 5`, so the one line `run_big.py` printed
+about its model — the architecture — was identical for both, and the script's
+default named the older one. Running `python3 generation_1/run_big.py` with no
+model argument therefore measured the 2-epoch weights and wrote **overall 0.4474 /
+per-step 0.6537** into `results_big/big_summary.txt`, against **0.9356 / 0.8979**
+for the corrected model on the identical sweep, master seed 20261007 and the same
+92,015 valid rows. A reader comparing the summary against `BIG_SUITE.md` would
+find two numbers a factor of two apart and no way to tell which weights produced
+either.
+
+- Programming: the banner prints the model's **build date and size** beside its
+  architecture, and the model's full identity is written as the first line of
+  `big_summary.txt`, so a number can no longer be detached from the weights that
+  produced it. Two models of one shape were indistinguishable before, and the
+  date is the only field that separates them.
+- Programming: the script now **refuses a default that is not the newest
+  `.lancius` in its directory**, with the explicit replacement command in the
+  message — the failure mode is a default naming a location rather than a model,
+  so the location must not be able to silently substitute a different one. An
+  explicit path is always honoured (an old model is a legitimate thing to
+  compare against); only the *default* is checked, and only against mtime.
+- This is the same defect as §18.6.2, in a different directory: `run_tests.py`
+  defaulted to a stale `model5.txt` and scored an H=64 network at 48% while the
+  H=96 one scored 99%. Two harnesses, two stale defaults, one root cause — a
+  path is not a reference to a model.
+- Verified: defaults now score 0.9406 at 20 runs/algo and 0.9356 at 1000
+  (identical sweep, identical seed — the regenerated summary reproduces the
+  earlier run digit for digit); the explicit stale path still runs, at 0.4449,
+  and now identifies itself as built 2026-10-09; and the guard was proven by
+  pointing a copy of the script at the old default, which refuses and names the
+  newest candidate.
+
+## Despot audit V10.2 (2026-10-11) — the sweep was scheduled, not sampled, and the default path scored the wrong network
+
+The `run_big.py` harness ignored its own name in three places. The level was
+`LEVELS[k % 5]`, so all 100 algorithms received the same level at the same run
+index; the DETAIL walkthrough passed a literal `1.0`, exercising only the
+defect-free case; and the `big` tier scaled every parameter by exactly `7`, so
+scale invariance was tested at one magnitude and a model that had memorised that
+one magnitude looked sane. All three are draws now, still reproducible from the
+master seed, with the drawn distributions printed and persisted so the balance
+is evidence rather than an assumption.
+
+- Randomization: `--lr` added to `train_gen1.c` (the corrected convention makes
+  the shipped `LR=0.05` 1600x hotter and it diverges, so re-tuning needs a flag
+  rather than three rebuilds), `BIG_MULTIPLIERS = 2..20` drawn per cell inside
+  the retry loop so a retry resamples the scale too, and per-cell levels drawn
+  from the master stream ahead of the seeds so the sweep stays a pure function of
+  the master seed. A randomization that smuggles in bias is worse than the
+  schedule it replaces, so it was checked rather than assumed: across three
+  master seeds, cycling and randomized agree within sampling error with both
+  signs present (deltas +0.0084, -0.0115, +0.0094 against a paired SE of ~0.011),
+  and the set of unbuildable algorithms is identical under both (12/100), with the
+  drawn multiplier skipping *less* often than a fixed 7 (178 vs 221 of 12000 cells)
+  because a smaller multiplier stays in range more often.
+- Math: the defect injector cannot express every level for every derivation, and
+  the cells it could not express were entering the tally mislabeled. `+0.5` needs
+  a working step that is not the final one and `0.0` needs a suffix to omit, so a
+  single canonical step has neither: drawing `+0.5` corrupts the only step — the
+  final answer, indistinguishable from `-0.5` — and drawing `0.0` omits nothing,
+  indistinguishable from `+1.0`. Eight algorithms are single-step for every draw
+  (`cross_2d`, `hadamard_trace`, `diag_trace`, `euler_phi`, `legendre_euler`,
+  `divisor_count`, `fermat_little`, `wilson_check`) and three more sometimes;
+  over 1500 cells that is **3.5% of the sweep carrying a label its own
+  measurements could not support**, capping the accuracy *any* verifier could
+  reach at 0.9647 by harness rather than by model. `level_realized()` re-derives
+  the intended level from the produced values by exact Fraction comparison and
+  drops the mismatches, counting them as `dropped unrealizable levels`. This is
+  the same failure mode as the 2-step OOD hole BIG_SUITE recorded, one step worse
+  in degree: a 2-step derivation is out of distribution but honestly labelled.
+- Math: two fixed pools widened in `tools/prm/verifier5.py` — `_bump`'s four-constant
+  pool for the `x == 0` case, and the fatal branch's fixed `{+3, -3, +7}` on every
+  structure key. A model could learn "structure wrong means the parameters moved
+  by 3, 7 or -3" and a sweep could not distinguish that from "structure wrong
+  means the parameters moved". Both now draw a signed offset within a stated
+  band, floors and ceilings preserved. `verifier5.py` is shared with
+  `run_tests.py`, `report_steps.py` and `bench_gen1.py`, so those numbers move;
+  the injector's contract is re-verified on 1200 cells across all 100 algorithms
+  rather than asserted.
+- Operational: `.gitignore` excluded `generation_1/` wholesale to keep the 266MB
+  weight dump out of history, which also excluded the Python harnesses generating
+  and scoring it — `run_big.py`, `run_tests_gen1.py`, `algos_gen1_ext.py`,
+  `algos_gen1_big.py`, `gen_data_gen1.py`, `MODEL_CARD_GEN1.md` and
+  `bench_gen1.py` were absent from every commit while the dump was the entire
+  reason the rule existed. The audit trail for a harness disappeared along with
+  its scratch space; the rule now names the artefacts and leaves the source.
+- Measurement: `tools/prm/run_tests.py` defaulted to `data_vec/v5/model5.txt`,
+  which held an **H=64** model predating the H=96 architecture the docs describe,
+  so the default scored a different network than the one it documents — 965/2000
+  (48.25%). Pointing at the current model gives 1998/2000 (99.90%); retraining
+  into the canonical path gives the 1980/2000 (99.00%) and 8301/8351 (99.40%) the
+  default now yields. A path can outlive every model ever written into it, and the
+  thing being measured quietly changes.
+- Measurement: retraction. BIG_SUITE recorded "2-step derivations are OOD for the
+  whole stack" — clean-`+1` recall 0.000 (0/60) on `shadow_rates`,
+  `lhopital_poly` and `monotonic_quad`, all 2-step algorithms in a corpus whose
+  minimum is 3, with the fix said to belong in the corpus. The premise was right
+  and the conclusion wrong: under the corrected model all three score **1.0000**
+  on 1000 runs each, as does `taylor_linear`, also 2 steps. 0.000 recall was what
+  undertraining looks like, not what a distribution hole looks like, and the
+  step-size fix — not a corpus change — moved them from 0.020–0.054 to 1.0000.
+- Measurement: the fully randomized suite on the corrected model
+  (`temp/gen1-runs/gen1-lr002.lancius`, exported by the trainer itself) gives
+  **overall exact 0.9356** (86,087/92,015) and **per-step 0.8979**
+  (258,084/287,446) over 92,015 valid rows, against 0.4575 / 0.6750 for the
+  2-epoch v1 model on the same suite. Levels `-1 0.9138 / -0.5 0.8660 / 0 0.9969
+  / +0.5 0.9231 / +1 0.9850`; tiers base 0.9502 / big 0.9218 / neg 0.9342.
+  Drawing the scale multiplier makes the `big` tier trail `base` by 2.8 points,
+  which the pinned `x7` sweep reported as flat — a measurement that was an
+  artifact of the single magnification it tested. What is weak now
+  (`sum_odd 0.6657`, `partial_fractions 0.6680`, `inverse_2x2 0.6970`) is not
+  separated by step count: `inverse_2x2` has 3 steps, well inside the training
+  range, and two of the weak have the same count as three now scoring 1.0000.
+
+Not done: `run_tests.py:284` and `run_tests_gen1.py:108` still select levels by
+`% len(LEVELS)`. Same cycling schedule removed here, deliberately not changed,
+because the request named `run_big.py` and because changing them invalidates
+figures in three documents at once — the numbers move and the new ones have not
+been baselined.
+
+## Despot audit V10.1 (2026-10-11) — why the model accuracies were low
+
+**Math correction (2026-11-23):** the original account below incorrectly
+described a scaled MSE residual step as if its gradient were equivalent to
+cross-entropy. For mean-element MSE the logit gradient is
+`2*(z-T)/(rows*NCLASS)`; for mean-row softmax CE it is
+`((sum(T)*softmax(z))-T)/rows`, reducing to `(softmax(z)-T)/rows` for
+one-hot targets. No constant converts the two. Multiplying the MSE update rate
+by `NCLASS/2` only changes its scale to `1/rows`; it remains an MSE update.
+The PRM framework trainer now optimizes CE directly. The older Gen1/I3
+trainers retain MSE as their stated objective. Historical C-trainer kappa
+values are also withdrawn: their confusion-matrix calculation used predicted
+class counts for both marginals. The source formula is corrected; values need
+recomputation before reuse.
+
+Every `examples/` trainer was run to completion and its reported accuracy
+traced to a cause. Three causes, one of them a genuine defect that the V10
+audit had *documented in prose and then left in the code*.
+
+- Math/Programming: the trainers' step size divided by `pe` twice
+  (`examples/train_prm_verifier.c`, `train_verifier5.c`, `train_gen1.c`; each
+  built a graph of `mean((logits-onehot)^2)` whose VJP is already `(2/pe)*(z-T)`
+  and then stepped with `lr_eff = LR*2/pe`, so the effective step scaled as
+  **1/rows^2**). The in-code comment justified this by asserting softmax CE
+  gives `dCE/dz = (1/rows)*(z-T)` — false; the truth is
+  `(1/rows)*(softmax(z)-T)`, and the two differ by the softmax Jacobian, which
+  is input-dependent, so no constant converts one gradient into the other.
+  Corrected to `lr_eff = LR*NCLASS/2`, the MSE update is scaled to
+  `LR*(1/rows)*sum_r(z_r-T_r)*x_r`; this remains an MSE-residual update. The
+  shipped factor had no closed-form equivalent; at rows=1024 it was 2304x too
+  small. Behavioural proof, 25 epochs, same data, same LR:
+  batch 64/256/1024 = 0.4913/0.4821/**0.3306** before, **0.5055/0.5030/0.5155**
+  after. The 0.3306 is chance and *below* the 0.4418 majority baseline, because
+  the step had shrunk to 2.1e-8 per parameter per step. At batch 64 the fix is
+  worth only ~2 points (0.4957 → 0.5104), since the representation is the
+  binding constraint there — see the ceiling result below. `tools/prm/ref_prm.c`
+  updated in lockstep: its `LR*(2/pe)*(2/NCLASS)` was a *faithful* mirror of the
+  buggy step, which is why its 0.4959 tracking the framework's 0.4957 to four
+  decimals was evidence of a shared defect, not of correctness. Those are
+  historical results; current PRM CE results have not been rerun.
+- Measurement: the PRM 3-class accuracy is a **feature ceiling, not a training
+  failure**. A tuned linear softmax classifier on the same 16 byte-level
+  features reaches **test acc 0.4870, CE 0.9972**; the nonlinear Lancius model
+  reaches 0.5104 (0.4957 before the step fix). Both sit at the ~0.49 the
+  representation permits, against a 0.4418 majority baseline. This is the
+  quantitative form of the minimal-pair proof already in §18.4: 1150 pairs with
+  bit-identical features receive bit-identical predictions, so the capability is
+  absent from the featurizer. Separately, minimising mean-MSE-on-logits caps the
+  achievable CE at `ln(1+(C-1)/e)` ≈ 0.555 for C=3, because the MSE optimum is a
+  hard one-hot logit vector rather than a calibrated distribution — which is
+  why Lancius reports CE 1.0395 against the linear model's 0.9972 despite the
+  higher accuracy.
+- Measurement: Gen1's published **0.5871 was an undertraining artifact**. The
+  model card recorded a 2-epoch, batch-512 run — about 192 optimiser steps for
+  10.77M parameters, i.e. the class prior plus a bias term. Three compounding
+  causes, all now measured and fixed: (a) step count — the same code at 5 epochs
+  reaches **0.8960** (the shipped, buggy step) and then
+- Measurement: with the corrected step, Gen1 reaches **test overall exact
+  0.9903** (2344/2366), per-step **0.9980** (9903/9921), macro-F1 0.9903/0.9948
+  (recomputed), MAE 0.0082/0.0017, κ 0.9878/0.9970, on the same 5 epochs at
+  `LR=0.002` / batch 256 / seed 20261007, epoch 4 selected on validation
+  (val exact 0.9935). Curve `0.9791 / 0.9856 / 0.9914 / 0.9935 / 0.9899`.
+  Every algorithm at or near 1.0 except `factorial_recurrence 0.9224` and
+  `fibonacci_iter 0.9790`. The shipped `LR=0.05` diverges under the corrected
+  convention (it becomes 1600x hotter), so a re-tune was required — the
+  1-epoch batch-1024 sweep brackets it: LR 0.0005 → val 0.8676/0.1320,
+  **0.002 → 0.9489/0.0457**, 0.01 → 0.1014 (collapsed).
+  A naive LR search on the shipped convention could not have found this,
+  because `2/pe` hid the batch size inside the objective.
+- Documentation: per-class breakdown of the Gen1 error replaces the old
+  `-0.5 -> +1` claim, which the confusion matrix does not support at depth.
+  The dominant bucket is **`+0.5 -> +1` at 84/476** — "mostly true, something
+  wrong" certified as "plain true" — with the cross-sign leaks (`-1 -> +0.5` 18,
+  `-0.5 -> +1` 18, `+1 -> -0.5` 33) a small fraction of total error but the only
+  ones that matter for a verifier.
+- Math: **macro-F1 was miscomputed, and only in some trainers.** The
+  `for (int r...; r != c) fp += cm[r][c]; fn += cm[c][r];` single statement
+  guards `fp` with its `if` but not `fn`, so `fn` swallowed the diagonal and
+  recall became `tp/(tp + rowsum)`. On a near-perfect model that is
+  `recall = 0.5000` in every class, and macro-F1 reads ~0.667 where the printed
+  confusion matrix implies ~0.997. Present in `train_verifier5.c`,
+  `train_gen1.c` and `tools/prm/ref_prm.c`; **absent** from
+  `train_prm_verifier.c:85`, which braces the `if` correctly. Caught by
+  recomputing the matrix the same run printed: verifier5's `0.6385` is
+  **0.9971**, Gen1's `0.6172` is **0.8941**. Accuracy and MAE were not
+  affected by that macro-F1 defect; the separate kappa marginal bug is noted
+  above, so those kappa values are withdrawn. The published
+  "verifiers have low macro-F1" reading was an artifact of the metric, not of
+  the models.
+- Operational: `--lr` added to `train_gen1.c` so the corrected convention can be
+  re-tuned without a rebuild. Also recorded: `fwd_logits` is cache-hostile
+  (`W2` is 84 MB streamed with stride `H2` per row), so the held-out pass costs
+  ~1 TB of memory traffic per call and the trainer spends ~15 minutes
+  *evaluating* after the last epoch on an 18-core box — the reason earlier
+  truncated runs looked like they had stalled at the final epoch when they were
+  in fact still computing.
+
+## Despot audit V10 (2026-10-11) — the substrate measured against a source that never executes Lancius
+
+V9 proved the library against NumPy and torch, which is still a comparison
+between two floating-point programs that can share a wrong assumption about
+what the hardware and the C library do. V10 adds `make check-physics`, whose
+second arm cannot be wrong in the same way as the first: a C probe compiled
+with the project's own flags records what this machine actually produces, and
+`physics_oracle.py` re-derives every number from IEEE 754-2019 bit patterns,
+ISO/IEC 60929 decimal arithmetic (`decimal.exp/ln/sqrt` are correctly rounded
+by specification), Machin's π feeding a Taylor erf, `zlib.crc32` / IEEE 802.3
+and the source papers — an engine that never imports or executes Lancius and
+needs no torch. 56 checks, 0 failures, python3 stdlib only. Re-proven by
+`make clean && make -j && make check` plus the full suite (oracle 284/284
+with torch present, physics 56/56).
+
+- Math: `kernel_matmul_f32` rewritten as IKJ over a register-blocked column
+  tile (`src/math/lancius_kernels.c:891`, was `(r,c,k)` walking `b` as
+  `b[k*N+c]` with `c` inner — strided, unvectorised, and a double accumulator
+  round-tripping through memory, which is why FP32 measured **3.6 GFLOP/s
+  against FP64's 12**, slower in a wider type). The FP64 accumulator and the
+  single final rounding to float are the convention the external oracle pins
+  and are unchanged; the ascending k-order is unchanged, so every output bit
+  is identical — proven by dumping 12 shapes before and after (including the
+  non-multiples-of-8 `17x19x23` and `65x67x71` that would catch a tile-boundary
+  bug) and diffing, then re-proven by the unchanged 46/46 kernel oracle.
+  **3.6 → 11.4 GFLOP/s** at 512³.
+- Programming: pool oversubscription fixed
+  (`src/runtime/lancius_threadpool.c:36`, was every pthread worker opening a
+  full OpenMP team — 4 workers × 18 threads = 72 OS threads for one matmul
+  node, with wave parallelism stacked on kernel parallelism instead of
+  replacing it; measured by the probe's sampler at 22–23 OS threads mid-run).
+  Each worker now pins its team to 1, which sets only the calling thread's
+  nthreads-var so the serial path keeps the full team; after: delta = 1. Pool
+  execution is consequently bit-deterministic, because no kernel on a worker
+  can vary its reduction partition with the machine's CPU count. Budget pinned
+  by the gate (`delta ≤ pool + 2`).
+- Operational: `tools/audit/mutation_test.sh` now `trap`s EXIT/INT/TERM/HUP
+  and restores the original (`ACTIVE_MUT_BAK`), because a killed run left the
+  injected defect in the tree — this pass lost time to an INT8 `int64_t sum` →
+  `int32_t sum` still sitting in `lancius_kernels.c`; a gate that can leave the
+  tree *more wrong* than it found it is a hazard. `make clean` gains
+  `audit_v7_hardening` (was missing, so clean left a gate binary behind) and
+  the new artefacts. `generation_1/` (541 MB of PRM scratch incl. a 266 MB
+  weight dump) gitignored before it could reach history.
+- New gates: `make check-physics` (56 checks: DBL_EPSILON/subnormal/ties-to-even
+  anchors; libm exp/tanh/sin/cos/log/sqrt ≤ 0.49 ulp and erf ≤ 0.22 ulp vs the
+  decimal reference; GELU max deviation **4.73236e-04 at |x|=2.6989** recomputed
+  from both published formulas and pinned to the comment's 4.74e-04;
+  `sqrt(2/pi)` literal 0.449 ulp; attention `1/sqrt(d)` and RoPE `θ^(-2i/d)`
+  from Vaswani/Su; FMA contraction **0** under our own flags, so the repo's
+  bit-identity claims do not secretly depend on a compiler switch; matmul
+  bit-identical at 1 vs 8 threads and serial vs pool; v2 CRC byte-identical to
+  `zlib.crc32` with `"123456789"` → `0xCBF43926` confirming the reference);
+  wired into the makefile and CI (six gates per push, not the four the README
+  claimed — that sentence was already stale). Softmax backward hole closed:
+  `graph_oracle_dump.c` dumps dy/y/dx for ordinary and saturated rows and
+  `graph_oracle.py` pins `dx = y*(dy - Σ dy·y)` by torch autograd plus the two
+  structural properties a wrong axis or missing `dot` breaks; graph oracle
+  37 → 45, total 276 → 284, 0 skipped.
+- New measurement: `make bench_kernels` (`examples/bench_kernels.c`), median of
+  7 after a warm-up that absorbs first-touch and libgomp team creation, FLOP
+  formula and thread environment printed beside every rate, deliberately not a
+  gate member because timing must never fail the suite. On the audit box:
+  matmul fp64 13.7/10.5/12.7 GFLOP/s at 256³/512³/1024³, gelu 159 Melem/s,
+  layernorm 890 Melem/s, causal attention 9.2 GFLOP/s at S=256 H=8 D=64, and
+  the honest pair — graph e2e serial 10.8 GFLOP/s vs pool=4 at 3.0, because a
+  single node has no wave parallelism to exploit and the pool is then pure
+  overhead. `KNOWN_LIMITATIONS`' "nothing measures throughput" is retired and
+  replaced by what is still unchecked (model-scale training throughput, any
+  cross-framework comparison).
+
+## Despot audit V9 (2026-10-09) — math, programming, operational truth
+
+Hostile formula-by-formula, line-by-line audit of the entire system plus
+independent re-execution against NumPy 2.5.1 / PyTorch 2.13 CPU / closed form.
+13 confirmed defects, all fixed and re-proven by `make clean && make -j && make check`
+(RC=0) + `tools/audit/oracle_gate.sh` green (46/46 kernels, 37/37 graph,
+169/169 train-lib, 11/11 conv2d-vs-torch, 13/13 reductions+softmax-vs-torch,
+276 total, 0 skipped with torch present) + targeted reproducers in
+`temp/despot-v9/` (CE-NaN, pool-NULL, VM-bounds, VM-HALT).
+
+- Math: `CROSS_ENTROPY` fwd now rejects NaN/Inf/negative targets with
+  `NUMERICAL` (`src/runtime/lancius_scheduler.c`, was `if (yc>0)` skip that
+  silently disagreed with its own BWD which differentiates y raw: fwd finite
+  err 0 + bwd NaN on `[NaN,1]`); INT8 matmul validates `scale_b>0` finite
+  (`was silent NaN out err 0`, now `NUMERICAL` like INT8 conv in
+  `lancius_vision_ops.c:55`). Valid one-hot/soft targets agree with torch
+  to 1e-15; `yc==0` stays skipped (0*log p == 0).
+- Programming: v2 save no longer silently downgrades to v1 on refusal
+  (`src/core/lancius_serialize.c:61`, was per-channel/ bad-dtype -> magic
+  `0x21434E41` v1 with lost scales + stale err + rc 0; now preserves v2 error
+  and returns -1; legacy v1 body kept as explicit
+  `lancius_graph_save_v1_legacy` opt-in); v1 load frees truncated payloads
+  before fail (was leak per short-read, buffers not yet bound OWNED) and sets
+  `LIMIT` on absurd elems (was NULL + err OK); stable handles carry a
+  per-process 64-bit secret cookie + owner graph (`src/core/lancius_stable_api.c`,
+  was magic-constants-only forgery with stack struct passing `destroy/compile/read`
+  + cross-graph reuse unchecked; now `INVALID_HANDLE` without 64-bit guess);
+  `lancius_pool_submit` sets `NULL_PTR` (was silent return vs `pool_wait`
+  loud); VM gains `lancius_vm_execute_checked` with `out_len_elems`
+  (`include/lancius/lancius_bytecode.h`, was unbounded `memcpy` heap overflow
+  on short `out`; `train_mnist.c` migrated; legacy wrapper delegates with
+  `SIZE_MAX`); memory planner tears down and returns NULL on any error
+  (was `set_error+continue` then return partial plan poisoning later aborts);
+  Python TOCTOU closed (`onnx_to_lancius.py`, `export_lancius_onnx.py`: open
+  + `fstat` + capped read, was stat-then-reopen unbounded); `manage_datasets.py`
+  caps inflate at 8GB + tar members at 8GB total (was capped 2GB compressed
+  then unbounded `copyfileobj`/`extractall` disk-fill); CLI `--topk` capped
+  at 100 + display scans at most 100k cols (was 1..1M with `O(topk*C)` hang
+  on `wide.lancius --topk 1000000`).
+- New find while proving the VM fix: trailing `HALT` falsely failed
+  (`src/compiler/lancius_bytecode.c:159`, V6 guard required 3 words before
+  reading op so `code_len=5` ADD program with `HALT` at pc=4 hit `4+3>5`
+  -> `GRAPH_INVALID` on a valid program; `make check` never exercised the VM
+  path since `train_mnist` is manual-only). Guard now requires 1 word for op,
+  then per-op need. Proven: 2x2 ADD `out=[2,3,4,5]` exact, short `out[1]`
+  -> `LIMIT -22`, full `out[4]` -> 0.
+- Operational: `SAN_AUDITS` gains `test_diamond_memory` + `train_verifier_head`
+  (was 26 omitting 2 gate members; `distill` standalone documented);
+  `ubstrict_sweep.sh` gains `fuzz_lancius/test_path_bg/diamond` (was 25 with
+  holes); `.gitignore` + `make clean` gain `trainlib_dump` (was `??`
+  untracked + stale after clean); `oracle_gate.sh` counts `^  SKIP` and fails
+  when torch present but skips >0 (was matching substring `skipped` so
+  `0 skipped` summary falsely failed; now 276/276 0 skipped green); `sanitizer_sweep.sh`
+  header corrected (was claiming 3-binary uninstrumented gate, true pre-V7);
+  docs reconciled: `audit_v7_hardening` 346 checks (was 1226 in 3 files, 3.5x
+  overstatement), mutation 18 caught + 1 neutral = 19 tries (README dropped
+  denominator), kernel 46/46 (was 41/41 stale), requirements gain
+  torch + libcurl/zlib, install/ABI scope clarified, version mapping
+  `1.2.0` == `V1.2RC2` dev stated.
+- Proven: `make check` RC=0 from clean tree; oracle 276/276 0 skipped;
+  reproducers `repro_ce_nan` (`NUMERICAL -21`), `repro_pool` (`NULL_PTR -2`),
+  `repro_vm` (`LIMIT -22` short / exact full) all RC=0 in `temp/despot-v9/`.
+
+## V8 truth batch: every constant and equation checked against its primary source
+
+Finite differences prove the derivative of whatever function was implemented.
+They do not prove the intended function was implemented — a wrong constant is
+perfectly self-consistent and passes every internal test, which is exactly the
+failure mode V7's external-oracle gate cannot see. So every constant, equation
+and dataset fact was checked against the source that defines it. Full table with
+the published equation beside the computed one:
+`docs/DESPOT_TRUTH_V2.md` §17.
+
+**One real error, found and fixed.** The GELU comment in `lancius_kernels.c`
+claimed max deviation from erf-exact GELU of `~2e-3`. Measured over a dense scan
+of `[-12,12]` the true maximum is **4.74e-04** at x = 2.699 (rms 1.42e-04), so
+the claim overstated the error fourfold — and worse, the external oracle had
+inherited that same unverified figure as its own acceptance bound, so the oracle
+was rubber-stamping the comment instead of checking it. The comment is corrected
+and `kernel_oracle.py` now measures the deviation and pins both the maximum and
+the rms, which is the difference between a bound that is checked and a bound
+that is assumed.
+
+**Verified exact against the primary source:**
+
+- **GELU** `0.5x(1+tanh(sqrt(2/pi)(x+0.044715x^3)))` — Hendrycks & Gimpel 2016
+- **LayerNorm** biased `1/n` variance, eps inside the sqrt, default 1e-5 — Ba,
+  Kiros & Hinton 2016; agrees with `torch.nn.functional.layer_norm` to 6.7e-16
+- **RMSNorm** `a_i/RMS(a)*g_i`, mean statistic deliberately removed — Zhang &
+  Sennrich 2019 eq. 4
+- **Attention** `softmax(QK^T/sqrt(d_k))V` — Vaswani et al. 2017 eq. 1
+- **RoPE** `theta_i = 10000^(-2(i-1)/d)` — Su et al. 2021 §3.2.2; the code's
+  element index equals `2*(pair index)` so the schedules are identical, and the
+  defining relative-position property was verified numerically (4.4e-16)
+- **SiLU / SwiGLU** `silu(gate)*up` with three numerically stable branches —
+  Hendrycks & Gimpel, Ramachandran et al. 2017, Shazeer 2020
+- **AdamW** `theta_t = (1-lr*lambda)theta_{t-1} - lr*g~` — Loshchilov & Hutter
+  2019 eq. 2; epsilon outside the sqrt as PyTorch does; 5.6e-16 from
+  `torch.optim.AdamW` over 20 steps
+- **Cosine schedule** — SGDR eq. 6, endpoints exact
+- **Gradient clipping** `if ||g|| >= t: g *= t/||g||` — Pascanu et al. 2013
+  Algorithm 1; `>` vs `>=` differs only at exact equality where the scale is 1.0
+- **GQA** `hk = hq / (n_heads_q/n_heads_kv)` — Ainslie et al. 2023 §2.2
+- **He init** `std = sqrt(2/fan_in)`, conv `fan_in = C_in*K_h*K_w` — He et al.
+  2015 §2.2
+- **INT32 accumulation** the in-comment threshold "132104 terms" verified
+  exactly: int8 spans [-128,127] so max |product| = 16256, and
+  `2147483647/16256 = 132104.06`. The code's `int64_t` is stricter than the
+  ONNX `ConvInteger` spec, which requires int32
+- **CRC-32** byte-identical to `zlib.crc32` on both real model files
+  (0xde62d723, 0x3084e45b)
+- **Online softmax** the `exp(m_old-m_new)` rescaling is exact, not approximate:
+  numerically identical to direct softmax to 2.2e-16, and causal row 0 provably
+  attends only to itself
+- **MNIST / CIFAR-10** verified by content invariants because a `.tar.gz`
+  digest is not comparable across mirrors: IDX magic 2051/2049, 60000/10000
+  records, 28x28, and the published class balances — CIFAR-10's test split is
+  exactly 1000 per class, MNIST's train balance matches to the digit
+
+**One divergence recorded rather than changed.** The INT8 quantizer clamps to
+`[-128,127]`; the TFLite spec and TensorRT both specify `[-127,127]`. The clamp
+is numerically inert because `scale = max_abs/127` makes -128 unreachable — the
+H5 oracle asserts `±127` are both reached and `-128` never is — but the reason
+is recorded in §17.2 so that a future code path which *could* produce -128 knows
+the clamp has to change first.
+
+**And two self-corrections worth recording, because both were my error rather
+than the code's:** comparing the CIFAR *binary* tarball against the published
+MD5 of the CIFAR *python* tarball, which are different files, and testing the
+online-softmax causal mask as `j > last_row` instead of `j > i`. In both cases
+the artefact was wrong and the implementation was right; the oracle gate had
+already caught the real behaviour independently.
+
+
 ## V7 truth batch — the gate audited against itself, and four defects it found
 
 The external-oracle discipline has a standing weakness: the oracle is written
@@ -105,193 +1304,7 @@ source lines exceed, `//` for single-line comments vs the uniformly-actual
 the document describes it accurately.
 
 
-## 3463-LDFD integration — dataset acquisition stops being manual
-
-Lancius can now acquire its own datasets. `manage_datasets.py download`
-routes through the Live Data Feeding Framework (3463-LDFD, submodule) when
-its shared library is present, and falls back to the hardened urllib path
-when it is not, so the command works either way. `make check` gains an
-`ldfd-test` stage that reports an honest SKIP rather than a silent pass.
-
-Nine defects in 3463 were fixed first, because ingesting data through a
-component that silently corrupts it is worse than not ingesting at all:
-
-- `assoc.c`: NULL row callback was a guaranteed SIGSEGV on the first data
-  row (ASan: `SEGV on unknown address 0x0`); both `_new()` constructors now
-  refuse NULL. Headerless feeds emitted **zero** rows — the documented
-  positional fallback was unreachable because rows were only forwarded
-  after a header was seen; preamble lines are now distinguished from data
-  rows by their first byte. A row over `ASSOC_MAX_LINE` (1MB) was silently
-  truncated and emitted, producing a plausible-but-wrong number; it is now
-  rejected whole. Rows over `ASSOC_MAX_COLS` are rejected instead of
-  truncated. RFC4180 `""` now collapses to one quote inside a quoted field
-  (was kept as two). GBIF: a value containing the literal text `"results"`
-  hijacked the key scan and failed the page; a malformed tail returned -1
-  with `kept`/`skipped` still zero even though callbacks had fired.
-  `ASSOC_MAX_COLS` raised 32 -> 64.
-- `fetch.c`: the async loop set `still_running = 0` after the **first**
-  completed transfer, so every sibling source was abandoned mid-flight and
-  its easy handle leaked (`curl_multi_cleanup` refuses to run with handles
-  attached). Now owned by curl, with an exhaustive detach-on-exit sweep.
-  `interval_sec` was parsed, stored, printed by both examples — and read by
-  nothing; there is now a real monotonic-clock scheduler that re-polls.
-- `parser_csv.c`/`parser_json.c`: a re-used parser kept `header_done` set
-  and the JSON buffer non-empty, so every re-poll after the first re-emitted
-  the CSV header row as a data record (a 1s-interval source produced a bogus
-  leading record every poll) and JSON documents concatenated. New optional
-  `snap_parser.reset` clears per-response state while keeping the caller's
-  callback — freeing and re-initing the context instead dropped the
-  callback, which would have made a re-polled source go silent.
-- `context.c`: `curl_global_init`/`cleanup` ran once per context, so two
-  live contexts meant two inits and one cleanup, tearing down libcurl global
-  state under the survivor. Now one `pthread_once` init, never cleaned up.
-  Parser-init failure was ignored, leaving a pipeline with a NULL context.
-- `fetch.c`: `CURLOPT_FOLLOWLOCATION` replayed `CURLOPT_HTTPHEADER`, so an
-  `auth_header` was re-sent to whatever host a redirect named. Added
-  `PROTOCOLS`/`REDIR_PROTOCOLS` (http/https only), `UNRESTRICTED_AUTH=0`,
-  and explicit `SSL_VERIFYPEER`/`VERIFYHOST`.
-- `snapshot.h` included `<curl/curl.h>` unconditionally, so the buffer and
-  the parsers required libcurl headers to compile at all. The multi handle
-  is now `void*`; only `fetch.c` sees curl.
-
-New capability:
-
-- `src/output.c`: the output stage existed only as seven undefined externs.
-  Real sinks now: `snap_file_output` (atomic append, `fflush` failure
-  surfaced), `snap_callback_output`, and a CSV-rows-to-JSONL sink that is
-  the integration seam into `data_text/`. The 4 unimplemented transforms
-  and 3 unimplemented outputs were deleted from the header rather than left
-  to fail at link time.
-- `src/decompress.c`: streaming gzip (zlib) and a tar reader, because the
-  corpus is MNIST `.gz` and CIFAR-10 `.tar.gz`. gzip accepts 1-byte chunks
-  and rejects truncated streams instead of returning a partial dataset; tar
-  verifies header checksums, honours GNU `L` and pax `path=` long names,
-  refuses `..` members, and contains absolute paths under the destination.
-- `snap_fetch_to_buffer`: one-shot raw fetch with a size cap and HTTP >= 400
-  reported as an error, so a saved error page is never mistaken for data.
-- `ldfd_bridge.py` + `audit_ldfd_bridge.py`: ctypes seam. It deliberately
-  exposes only buffer-in/buffer-out entry points, so nothing is called back
-  into Python from C. The audit compiles against the C headers to assert
-  struct layout and enum values, and exits 77 (skip) when the library is
-  absent.
-- `examples/poll_once.c`: fetch once, inflate, optionally extract — the
-  shape the dataset layer uses. `fire_monitor`/`multi_pipeline` now use the
-  scheduler instead of hand-rolled `sleep()` loops.
-
-A second pass, found while hardening the debug/stress path:
-
-- `fetch.c`: `ctx_untrack_task` NULLed the completed task's slot but never
-  shrank `n_tasks`, so the async loop's own exit test (`n_tasks == 0`) could
-  never fire. A context whose sources were all one-shot finished its work and
-  then spun on a 250 ms timer until stopped. Now compacts on untrack.
-  Reproduced with a dedicated probe (`n_tasks` 1 -> 0 after the fix) and
-  pinned by `test_fetch.c::test_oneshot_loop_drains`.
-- `buffer.c`: growth arithmetic could wrap. `buf->len + len` overflowing
-  skipped the grow entirely and then `memcpy`'d past the end, and
-  `new_cap *= 2` wrapping to 0 spun forever. Now computed in the remaining
-  space with an explicit 1 TiB ceiling.
-- `output.c`: `strtod` maps overflow to +/-HUGE_VAL, and `%g` printed that
-  as `inf` / `nan` — not valid JSON, so one bad numeric field would poison
-  every downstream consumer. Non-finite and out-of-range values are now
-  emitted as strings, and finite numbers use the shortest representation that
-  round-trips (so `-113` stays `-113` instead of becoming
-  `-113.00000000000000`, which a bare `%.17g` would have produced).
-- `decompress.c`: tar `((size + 511) / 512) * 512` wrapped for a size near
-  SIZE_MAX, desynchronising every later offset; a member whose declared size
-  runs past the image is now rejected up front. gzip refused a chunk larger
-  than zlib's 32-bit `avail_in` rather than truncating the cast and feeding
-  inflate a prefix.
-- `manage_datasets.py` + `ldfd_bridge.py`: fetch failures can now be
-  reported before anything is written, and the landed file is renamed into
-  place only after a complete payload.
-
-Test evidence: `make -C 3463-LDFD test` — 4 dependency-free suites, 100
-checks, 0 failures (assoc scenarios, assoc regressions, core
-buffer/CSV/output, decompression), ASan/UBSan clean via `make sanitize`.
-The assoc regression suite was verified to FAIL 15/20 against the pre-fix
-`assoc.c`. `make test-fetch` needs libcurl headers and is an honest SKIP
-without them.
-
-**Real-libcurl verification (curl 8.5.0).** With libcurl present the fetch
-layer was exercised for the first time, and it found a bug the curl stub had
-been hiding: the async loop exited as soon as `curl_multi_perform` reported
-nothing in flight, but a periodic context is idle for the whole gap between
-polls. So `interval_sec` fetched exactly once and the loop was gone before the
-first deadline -- the feature the whole integration exists for was inert in
-production, while a stub that always had work made it look fine. The exit test
-now also asks whether any deadline is still ahead (`sched_has_pending`).
-Measured after the fix at 1s interval: 6 polls in 6s; at 3s: 2 polls in 6s.
-`tests/test_fetch.c` now passes 22/22 against real curl, including a new
-one-shot-termination test so the fix cannot be made by simply never exiting,
-and the interval checks were confirmed to FAIL when the fix is reverted.
-
-Also against real curl: `fetch_to_buffer` returns byte-exact payloads, an
-HTTP 404 is reported as an error rather than silently landing the error page
-as if it were data, and the size cap refuses instead of truncating.
-
-Other fixes found by having the headers available:
-
-- `fetch.c` used `CURLOPT_PROTOCOLS` / `CURLOPT_REDIR_PROTOCOLS`, deprecated
-  since curl 7.85. Now uses the `*_STR` variants when the headers provide
-  them, keeping the LONG forms for older curl.
-- `make test-fetch` linked `-lcjson` through the global `LDFLAGS` and so
-  required libcjson-dev even though the suite never calls cJSON; it now links
-  curl only and reports a cJSON requirement precisely if the parser vtables
-  `context.c` resolves cannot be found.
-- `make sanitize` no longer depends on `all`, so it works on a machine that
-  can run the tests but lacks the headers needed for the examples.
-
-**zlib was missing from the link line.** `src/decompress.c` needs zlib for
-gzip, but the makefile never put `-lz` in `LDFLAGS`. The build compiled every
-object cleanly and then failed at the very last link step with
-`undefined reference to 'inflateEnd'` / `DSO missing from command line`. That
-message reads like a broken zlib install; it was actually a missing flag, and
-`libz.so.1` was present the whole time. The makefile now queries zlib through
-pkg-config alongside curl and cJSON, with `-lz` as the fallback, and queries
-each module separately rather than in one `pkg-config --libs a b c` call --
-the single-call form fails wholesale if any one module is unknown, which would
-have silently dropped the multiarch include paths for the others too.
-
-**Two more bugs, found by running the examples rather than the tests.**
-Neither the unit suites nor `make check` build the examples, so both lived
-undetected until the binaries were actually run:
-
-- `snap_tar_extract` returned `SNAP_OK` with `files == 0` for any payload
-  shorter than one 512-byte block. `poll_once --extract-tar` on a plain CSV
-  printed "extracted 0 file(s)" and wrote nothing at all -- the download was
-  discarded with exit code 0. A tar is always a whole number of blocks, so an
-  unaligned payload is now rejected with `SNAP_ERR_PARSE`; a genuine empty
-  archive (two zero blocks) is still accepted. Three new checks cover this,
-  and they were confirmed to fail against the previous behaviour.
-- `poll_once` never created its destination directory. Pointed at a path that
-  did not exist it failed with "cannot write /tmp/x/f.csv", which reads like a
-  permissions problem rather than a missing directory. It now creates parents
-  like the tar path always did, and when `--extract-tar` is given a
-  non-archive it writes the payload instead of throwing it away.
-
-With cJSON installed, `make` now builds all three examples and
-`libsnapshot.so` (60 KB) with no warnings, `test-fetch` runs for real rather
-than reporting SKIP, and `audit_ldfd_bridge.py` reaches its live tier: 13/13.
-
-Final state of every suite on this machine:
-
-| suite | result |
-|---|---|
-| assoc regression | 20/20 |
-| assoc | 50/50 |
-| core | 35/35 |
-| decompress | 35/35 |
-| fetch (real curl) | 22/22 |
-| bridge audit (real .so) | 13/13 |
-| ASan/UBSan | all clean |
-| stress full | 23/23 release, 13/13 debug |
-| parent `make check` | pass |
-
-A note on why the curl stub was not good enough: it completed every handle on
-every pass, so the scheduler always had work to do. Real curl correctly
-reports zero running between transfers, which is precisely the state the exit
-test mishandled. Stub-based verification of concurrency logic is close to
-worthless; only a real library exercises the idle path.
+## Stress runner debug mode
 
 `run_stress.sh` gained a debug mode: it rebuilds the stress binaries into
 `build-debug/` with sanitizers so the release build and `liblancius.a` are
@@ -826,3 +1839,35 @@ Despot truth batch (every remaining lie found and implemented):
 -   Dynamic execution
 -   Expanded training support
 -   Additional deployment targets
+
+## Unreleased -- V9 bottom-up audit, layers 1 and 2, and the mechanics guide
+
+- **Bottom-up audit, layer 1 (train-lib).** Four of seven public train-lib entry
+  points had never been checked against a primary source. `sgd_step`,
+  `sgdm_step`, `clip_grad_norm`, and `lr_warmup_cosine` are now compared against
+  `torch.optim.SGD`, `torch.nn.utils.clip_grad_norm_`, and HuggingFace's
+  `get_cosine_with_min_lr_schedule_with_warmup`: **169/169**. Two divergences
+  are characterised rather than hidden -- torch's `max_norm/(norm+1e-6)` lands
+  strictly below `max_norm` where Lancius's exact ratio lands on it, and
+  Lancius clamps the learning rate to `lr_min` past `total` where HuggingFace's
+  cosine climbs back up.
+- **A hole in the oracle harness.** `oracle_gate.sh` built its probes in an
+  unguarded loop with no failure aggregation, so a probe that failed to compile
+  was skipped and **the gate still exited 0**. Now guarded and verified by
+  deliberately breaking a probe.
+- **Bottom-up audit, layer 2 (conv2d, reductions, softmax).** conv2d was checked
+  against a NumPy reference written by the same author as the kernel; reductions
+  were checked structurally only; softmax was checked only for sum-to-one and
+  shift invariance -- both satisfied by a wrong implementation. Now compared
+  against PyTorch: **11/11** and **13/13**. conv2d is confirmed cross-correlation
+  (kernel NOT flipped) with the flipped convention asserted to differ, and every
+  reduction asserts that the transposed axis would differ.
+- **New: `docs/HOW_IT_WORKS.md`.** The canonical guide to how a model is
+  defined, processed, executed, trained, and proved correct -- the pipeline stage
+  by stage with real API names and files, the 50-op operation set and its
+  conventions, the three execution modes, the training path, the verification
+  discipline with what each gate can and cannot prove, the procedure for adding
+  an operation, and the honest limits.
+- **Standing state: 276 external comparisons, 0 skipped**, mutation gate 18 caught
+  and 0 holes. `KNOWN_LIMITATIONS.md` now records the one newly-found unchecked
+  path (softmax backward has no external oracle).
