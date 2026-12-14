@@ -13,6 +13,7 @@
  */
 #include <lancius.h>
 #include <lancius/lancius_serialize_v2.h>
+#include <lancius/lancius_shape_cache.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -359,6 +360,152 @@ static void audit_scenario(const char* name, scen_fn fn, size_t a0, size_t a1,
     destroy_built(&B);
 }
 
+/* Per-shape plan cache: hits, eviction, and a static execution driven by a
+ * cached plan that must match a fresh build. */
+static void audit_shape_cache(void) {
+    built_t a, b, cc;
+    if (scen_attention(&a, 0, 5) != 0 || scen_attention(&b, 0, 7) != 0 || scen_attention(&cc, 0, 3) != 0) {
+        check(0, "shape-cache scenarios build");
+        destroy_built(&a); destroy_built(&b); destroy_built(&cc);
+        return;
+    }
+    lancius_schedule* sched = lancius_ir_schedule(a.g);
+    check(sched != NULL, "shape-cache schedule builds");
+    lancius_shape_cache* cache = sched ? lancius_shape_cache_create(a.g, sched, 2) : NULL;
+    check(cache != NULL, "shape cache creates");
+    if (cache) {
+        const size_t* sb[8];
+        const size_t* sc[8];
+        uint8_t nb[8], nc[8];
+        for (size_t i = 0; i < b.n_inputs; i++) { nb[i] = b.inputs[i]->ndim; sb[i] = b.inputs[i]->shape; }
+        for (size_t i = 0; i < cc.n_inputs; i++) { nc[i] = cc.inputs[i]->ndim; sc[i] = cc.inputs[i]->shape; }
+
+        lancius_memory_plan* p1 = lancius_shape_cache_get(cache, sb, nb, b.n_inputs);
+        check(p1 != NULL, "plan for the first shape");
+        check(lancius_shape_cache_get(cache, sb, nb, b.n_inputs) == p1, "same shape is a cache hit");
+        lancius_memory_plan* ref = lancius_build_memory_plan(sched, a.g);
+        check(ref && p1 && ref->peak_memory == p1->peak_memory, "cached plan peak matches a fresh plan");
+        if (ref) lancius_memory_plan_destroy(ref);
+
+        lancius_memory_plan* p2 = lancius_shape_cache_get(cache, sc, nc, cc.n_inputs);
+        check(p2 != NULL && p2 != p1, "a different shape gets a different plan");
+        check(lancius_shape_cache_get(cache, sb, nb, b.n_inputs) == p1, "a recent entry survives");
+        check(lancius_shape_cache_hits(cache) == 2 && lancius_shape_cache_misses(cache) == 2,
+              "hit/miss counters");
+
+        /* Static execution at S=7 with the cached plan must equal a fresh
+         * build executed through the arena. */
+        size_t peak = p1->peak_memory;
+        void* pool = peak ? aligned_alloc(32, (peak + 31) & ~(size_t)31) : NULL;
+        check(peak > 0 && pool != NULL, "static pool allocates");
+        if (pool) {
+            if (fill_graph_inputs(&a) == 0) {
+                lancius_schedule_attach_pool(sched, pool, p1);
+                for (uint32_t w = 0; w < sched->wave_count; w++)
+                    for (uint32_t i = 0; i < sched->waves[w].node_count; i++) {
+                        lancius_node* n = sched->waves[w].nodes[i];
+                        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->runtime_data = NULL; n->runtime_data_f32 = NULL; }
+                    }
+                lancius_clear_error();
+                lancius_schedule_execute_static(sched, pool);
+                check(lancius_get_error() == LANCIUS_ERROR_OK, "static execution with the cached plan runs");
+                lancius_schedule_attach_pool(sched, NULL, NULL);
+                if (fill_graph_inputs(&b) == 0) {
+                    lancius_schedule* sb2 = lancius_ir_schedule(b.g);
+                    lancius_arena* ab = lancius_arena_create(32 * 1024 * 1024);
+                    if (sb2 && ab) {
+                        lancius_clear_error();
+                        lancius_schedule_execute(sb2, ab);
+                        size_t ne = 0;
+                        (void)lancius_node_elements_checked(a.out, &ne);
+                        check(lancius_get_error() == LANCIUS_ERROR_OK &&
+                              a.out->runtime_data && b.out->runtime_data &&
+                              memcmp(a.out->runtime_data, b.out->runtime_data, ne * sizeof(double)) == 0,
+                              "static cached-plan output is bit-identical to a fresh build");
+                    }
+                    if (sb2) lancius_schedule_destroy(sb2);
+                    if (ab) lancius_arena_destroy(ab);
+                }
+                free_graph_inputs(&b);
+            }
+            free_graph_inputs(&a);
+            free(pool);
+        }
+
+        /* Eviction: capacity 2 holds {S7, S3}; a third shape drops the oldest. */
+        check(lancius_shape_cache_get(cache, sb, nb, b.n_inputs) == p1, "hit before eviction");
+        built_t d;
+        if (scen_attention(&d, 0, 6) == 0) {
+            const size_t* sd[8];
+            uint8_t nd[8];
+            for (size_t i = 0; i < d.n_inputs; i++) { nd[i] = d.inputs[i]->ndim; sd[i] = d.inputs[i]->shape; }
+            check(lancius_shape_cache_get(cache, sd, nd, d.n_inputs) != NULL, "a third shape plans");
+            size_t before = lancius_shape_cache_misses(cache);
+            check(lancius_shape_cache_get(cache, sc, nc, cc.n_inputs) != NULL &&
+                  lancius_shape_cache_misses(cache) == before + 1,
+                  "the least recently used entry was evicted");
+            destroy_built(&d);
+        }
+        lancius_shape_cache_destroy(cache);
+    }
+    if (sched) lancius_schedule_destroy(sched);
+    destroy_built(&a);
+    destroy_built(&b);
+    destroy_built(&cc);
+}
+
+/* Named symbolic dims rebound through propagation, with rollback. */
+static void audit_symbols(void) {
+    built_t A, C;
+    if (scen_attention(&A, 0, 5) != 0 || scen_attention(&C, 0, 7) != 0) {
+        check(0, "symbol scenarios build");
+        destroy_built(&A); destroy_built(&C);
+        return;
+    }
+    /* scen_attention inputs: q, k, v, mask, gamma */
+    check(lancius_graph_declare_symbol(A.g, 0, 0, "S", 5) == 0, "declare S on q");
+    check(lancius_graph_declare_symbol(A.g, 1, 0, "S", 5) == 0, "declare S on k");
+    check(lancius_graph_declare_symbol(A.g, 2, 0, "S", 5) == 0, "declare S on v");
+    check(lancius_graph_declare_symbol(A.g, 3, 0, "S", 5) == 0, "declare S on mask rows");
+    check(lancius_graph_declare_symbol(A.g, 3, 1, "S", 5) == 0, "declare S on mask cols");
+    int found = 0;
+    check(lancius_graph_symbol(A.g, "S", &found) == 5 && found, "symbol value is readable");
+    check(lancius_graph_set_symbol(A.g, "S", 7) == 0, "symbol rebinds to 7");
+    {
+        int same = (A.g->node_count == C.g->node_count);
+        for (uint32_t i = 0; same && i < A.g->node_count; i++) {
+            lancius_node* na = A.g->nodes[i];
+            lancius_node* nc = C.g->nodes[i];
+            if (na->op != nc->op || na->ndim != nc->ndim) same = 0;
+            else for (uint8_t d = 0; d < 4; d++) if (na->shape[d] != nc->shape[d]) same = 0;
+        }
+        check(same, "rebinding the symbol equals a fresh build at the new value");
+    }
+    lancius_clear_error();
+    check(lancius_graph_set_symbol(A.g, "nope", 3) != 0, "unknown symbol is rejected");
+    destroy_built(&A);
+    destroy_built(&C);
+
+    /* Rollback: R is declared on X only, so R=10 breaks the CE pairing. */
+    built_t E;
+    if (scen_ce(&E, 6, 0) == 0) {
+        check(lancius_graph_declare_symbol(E.g, 0, 0, "R", 6) == 0, "declare R on the CE logits");
+        lancius_clear_error();
+        check(lancius_graph_set_symbol(E.g, "R", 10) != 0, "an inconsistent value is rejected");
+        int f2 = 0;
+        check(lancius_graph_symbol(E.g, "R", &f2) == 6 && f2, "the symbol value rolls back");
+        check(E.g->nodes[0]->shape[0] == 6, "the input shape rolls back");
+        /* Once the target ids track R too, the larger value is consistent. */
+        check(lancius_graph_declare_symbol(E.g, 2, 0, "R", 6) == 0, "declare R on the CE ids");
+        check(lancius_graph_set_symbol(E.g, "R", 8) == 0, "a consistent value applies");
+        check(E.g->nodes[0]->shape[0] == 8 && E.g->nodes[2]->shape[0] == 8,
+              "both declared inputs follow the symbol");
+        destroy_built(&E);
+    } else {
+        check(0, "rollback scenario builds");
+    }
+}
+
 int main(void) {
     printf("================================================================\n");
     printf("  Lancius dynamic-shape audit\n");
@@ -373,6 +520,8 @@ int main(void) {
     audit_scenario("lm head B shrink", scen_lm_head, 4, 5, 1, 5);
     audit_scenario("conv/pool HW grow", scen_conv, 0, 6, 0, 9);
     audit_train_respecialize();
+    audit_shape_cache();
+    audit_symbols();
 
     /* Literal-attribute rejection: a reshape spec pinned to the old size. */
     {
