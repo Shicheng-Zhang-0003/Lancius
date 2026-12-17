@@ -1,6 +1,10 @@
 # 2MC2 — per-family creation models on the full I7 set (PLANNING ONLY)
 
-Status: **planning only (2026-12-08). No training started. No corpus regenerated.**
+Status: **P0 in progress (2026-12-17).** The evaluation contract is frozen
+in [`EVAL_CONTRACT.md`](EVAL_CONTRACT.md); no family has trained yet and no
+corpus has been regenerated. The first runnable family (algebra, calculus,
+linear_algebra or number_theory) is blocked on pinning the family coordinate
+convention of the augmented row before any split is trusted.
 
 This phase follows the user's direction for 2MC2: train the full I7 set as
 **one creation model per branch of math** (one per I7 family). It refines the
