@@ -1,224 +1,284 @@
-# 2MC2 — per-family creation models on the full I7 set (PLANNING ONLY)
+# 2MC2 — specialist creation models under the micromodel budget
 
-Status: **P0 in progress (2026-12-17).** The evaluation contract is frozen
-in [`EVAL_CONTRACT.md`](EVAL_CONTRACT.md); no family has trained yet and no
-corpus has been regenerated. The first runnable family (algebra, calculus,
-linear_algebra or number_theory) is blocked on pinning the family coordinate
-convention of the augmented row before any split is trusted.
+Status (2026-12-17):
 
-This phase follows the user's direction for 2MC2: train the full I7 set as
-**one creation model per branch of math** (one per I7 family). It refines the
-2MC1 result (one pooled content-predicate model) into per-family specialists.
+- **P0 frozen** — per-family report schema is in [`EVAL_CONTRACT.md`](EVAL_CONTRACT.md).
+- **P1 partial** — per-family corpora exist for the five families with
+  held-out test rows (algebra, calculus, linear_algebra, number_theory,
+  geometry), produced by `scripts/prepare_family_pred_corpus_2mc2.py` as a
+  byte-identical slice of the 2MC1 predicate corpus. This is the documented
+  **fallback**, not corpus v2; the thin/absent families still need a
+  regenerated split.
+- **One pilot run, inconclusive** — `models_algebra/` is an old-objective
+  29.66M MSE model stopped at epoch 5/20 (see below). It is not a result for
+  the specialist design and does not pass any gate.
+- **No promoted family model and no evaluable claim yet.**
 
-> Roster note: `../README.md` currently lists 2MC2 as "construction grammar".
-> Direction confirmed (2026-12-08): **2MC2 = per-family full-I7 creation models**
-> (this plan). Construction grammar is deferred to a later 2MC phase.
+Canonical documents: this README is the execution plan and status;
+[`DESIGN.md`](DESIGN.md) is the architecture proposal (decision-aligned head,
+shared trunk, distillation); [`EVAL_CONTRACT.md`](EVAL_CONTRACT.md) is the
+frozen report schema. Where this README and `DESIGN.md` differ, the staged
+order here wins; the "one full 29.66M model per family" sketch is retired.
 
 ## Objective
 
-For each I7 family, train a content-conditioned creation model that recreates
-the three masked derivation predicates:
+For each I7 family that has an evaluable held-out split, train a
+content-conditioned creation model that recreates the three masked
+derivation predicates:
 
 - `53` `final_exact`
 - `57` `any_wrong`
 - `61` `local_exact`
 
-from an augmented content row, using the 2MC1 contract that already passed the
-label-1 gate. The model is a **ranker/advisory signal**; the exact checker/oracle
-decides acceptance.
+from an augmented content row, and map them to the I6 five-class label
+(0 no-claim, 1 intermediate-wrong, 2 undecidable, 3 final-wrong, 4 exact).
+The model is a **ranker/advisory signal**; the exact checker/oracle decides
+acceptance. The aim is to beat the pooled 2MC1 baseline **where it is weak**
+(worst-case per-algorithm recall, false-valid, calibration), not to re-earn
+aggregate accuracy that is already saturated.
 
-Success means, per family (where evaluable): label-1 producible, balanced
-accuracy/high agreement, low false-valid, and content-permutation collapse
-relative to the content-free prior — matching or improving on the pooled 2MC1
-baseline without regressing the gate.
+## Baseline: 2MC1 pooled predicate model
 
-## What 2MC1 proved (carry forward)
+| item | value |
+|---|---|
+| Model | `2MC1/training_create_pred/best.bin`, 65→4096→7168→3, **29,659,139** params |
+| Objective | MSE on the three predicates, masked inputs `53,57,61`, one pooled corpus |
+| Test (n=10,733) | predicate MSE 0.02026, oracle agreement 0.989, bacc **0.993**, false-valid 0.015 |
+| Label-1 producibility | **created 936 times, recall 0.935** (2MC1 content model; the 0/13,287 figure is the *sparse-context* ablation, not this model) |
+| Export | `models/create_2mc1_content.lancius`, verify maxrel 5.9e-15 |
+| Known weak spots | per-algo worst cases, e.g. `algebra/partial_fractions` label-1 recall 0.50 (n=305, 10 label-1 rows); `calculus/inflection_cubic` bacc 0.959 |
+| 1.2M probe | same objective/features, bacc 0.996, label-1 recall **0.977** — the 30M does not dominate the small model |
 
-- Sparse rows cannot produce label 1 (context-only, 72 patterns, conditional-mean
-  collapse). Content rows + predicate-only objective can.
-- Use `--mask-inputs "53,57,61"` (conditional 65→H1→H2→3), not full-row inpaint.
-- Export must physically slice masked input columns (NaN/Inf-safe). Verify export
-  with maxrel gate.
-- Row-local residual/eval coords (`51/52/54/56`) are required; an MLP cannot
-  index the packed step block by `n_steps`.
-- Splits must be algorithm/instance-group disjoint; report permutation/zeroing
-  controls and label-1 recall.
+Consequences for 2MC2:
+
+- The pooled model is already strong in aggregate; parity at aggregate level
+  (bacc ≥0.99) is a weak gate. Gate on per-algo floors, false-valid and
+  label-1 recall.
+- The 2026-12-17 `DESIGN.md` motivation is corrected: a conditional-mean
+  **MSE head does create label 1** once content coords and row-local
+  residuals exist. The decision-aligned head is a hypothesis for calibration
+  and false-valid, not a fix for a failed baseline.
+- 29.66M × 8 families ≈ 237M params contradicts the micromodel genes. Measure
+  smaller tiers first.
+
+## The algebra pilot (2026-12-17, not a result)
+
+`models_algebra/` (29.66M, MSE head, `--mask-inputs 53,57,61`) trained on the
+byte-identical algebra slice and was stopped at epoch 5 of 20:
+
+| epoch | 2MC2 algebra val MSE | 2MC1 pooled val MSE (same arch) |
+|---:|---:|---:|
+| 4 | **0.0712** (best) | 0.0546 |
+| 5 | 0.0728 (worse) | 0.0276 |
+| 20 | — | 0.0186 |
+
+train MSE stayed ~0.30 while val rose after epoch 4: a 29.66M model on 17k
+rows is overfitting and data-starved, and is worse than the pooled baseline
+at matched epochs. The run started before P0/corpus audits and has no
+evaluation (no bacc, agreement, false-valid, label-1 recall, or export
+check). It is evidence for right-sizing, not against specialists.
+
+Its launch log `training_queue.log` records `rc=127` for the three queued
+families: the old `scripts/run_families.sh` changed to `generation_2/`
+instead of the repository root, so `build/bin/train_create` was not found.
+The launcher now resolves the root with `git rev-parse --show-toplevel`,
+checks the binary and corpus directories, and supports `DRY_RUN=1`.
 
 ## Data reality (blocking constraint)
 
-Current `2MC1/corpus_content` / `corpus_create_pred` (80,871 rows, 183 algos,
-algo-held-out, seed 20261207):
+Fallback slices from `2MC1/corpus_create_pred` (80,871 rows, 183 algos,
+algorithm-held-out, seed 20261207; `scripts/prepare_family_pred_corpus_2mc2.py`):
 
-| family | train rows | val rows | test rows | test algos | total algos |
-|---|---:|---:|---:|---:|---:|
-| algebra | 17323 | 3115 | 2501 | 9 | 49 |
-| calculus | 11351 | 1844 | 3382 | 9 | 41 |
-| linear_algebra | 8183 | 1521 | 2031 | 8 | 36 |
-| number_theory | 14863 | 2621 | 2039 | 9 | 45 |
-| probability | 3089 | 578 | 0 | 0 | 4 |
-| combinatorics | 2394 | 441 | 0 | 0 | 3 |
-| geometry | 266 | 21 | 780 | 1 | 3 |
-| logic | 2153 | 375 | 0 | 0 | 2 |
+| family | id | train rows | val rows | test rows | test algos | total algos | status |
+|---|---:|---:|---:|---:|---:|---:|---|
+| algebra | 0 | 17323 | 3115 | 2501 | 9 | 49 | slice written |
+| calculus | 1 | 11351 | 1844 | 3382 | 9 | 41 | slice written |
+| linear_algebra | 2 | 8183 | 1521 | 2031 | 8 | 36 | slice written |
+| number_theory | 3 | 14863 | 2621 | 2039 | 9 | 45 | slice written |
+| probability | 4 | 3089 | 578 | 0 | 0 | 4 | skipped: no test |
+| combinatorics | 5 | 2394 | 441 | 0 | 0 | 3 | skipped: no test |
+| geometry | 6 | 266 | 21 | 780 | 1 | 3 | slice written; thin train/val, 1 test algo |
+| logic | 7 | 2153 | 375 | 0 | 0 | 2 | skipped: no test |
 
-Facts:
-- 5 families have usable held-out test rows (algebra/calculus/linear_algebra/
-  number_theory/geometry, though geometry is thin: 1 test algo, 21 val rows).
-- 3 families have no test rows (probability/combinatorics/logic).
-- 4 families are too small for a 30M model and too algo-poor for algorithm
-  holdout (2–4 algos total).
-- 8-row byte-identical cross-algo duplicate leak exists in current corpus
-  (number_theory, 0.075%, no measured metric impact) — fix in v2 generation.
+Facts that still block claims:
 
-## Plan (no execution yet)
+- 3 families (probability, combinatorics, logic) have **no held-out test
+  rows**; geometry has one test algorithm and 21 val rows. Half the roster
+  cannot support a per-family claim as currently split.
+- 4 families have ≤4 algorithms total, too few for a fixed algorithm holdout.
+- 8 byte-identical cross-algo duplicate rows exist in the current content
+  corpus (number_theory, 0.075%, no measured metric impact) — dedup in v2.
+- The fallback slice does **not** fix any of the above; it only selects rows.
+- The 2MC1 pooled model remains the fallback wherever per-family data is too
+  thin.
 
-### P0 — Freeze evaluation contract (before any training)
+## Plan
 
-- Define per-family report schema identical to 2MC1:
-  pred MSE, pred acc (53/57/61), oracle agreement, balanced acc, false-valid,
-  label-1 recall/created count, per-label recall, hist, content-permuted bacc,
-  content-zeroed bacc, context-permuted bacc, export maxrel.
-- Keep the 2MC track gates as targets, with the already-documented schema note:
-  absolute content-permutation <=0.65 is unreachable on I7; require relative
-  collapse (drop >=0.10 and <= content-free prior) and report both.
-- Add per-algo worst-case table (caught partial_fractions in 2MC1).
-- Record the 2MC1 pooled 29.66M model as the baseline for every family.
+### P0 — Evaluation contract (done, frozen)
 
-### P1 — Corpus v2 (per-family, evaluable splits)
+Schema frozen in [`EVAL_CONTRACT.md`](EVAL_CONTRACT.md). Add per-algo
+worst-case rows to the report (this is where 2MC1 is weak).
 
-Build **one prepared predicate corpus per family** under
-`generation_2/2MC/2MC2/corpus_<family>_pred/` (gitignored), produced from a
-content source that gives every family a real holdout.
+### P1 — Corpus v2 (in progress; fallback written)
 
-Preferred strategy:
-1. Regenerate content rows with `gen_corpus_2mc1_content.py` logic extended to
-   emit **per-family algorithm-holdout splits** (or a deterministic per-family
-   split manifest): for each family, hold out >=1 algorithm for test when
-   possible, else use leave-one-algo-out / grouped k-fold by algo.
+Preferred strategy (still to do):
+
+1. Regenerate content rows with `gen_corpus_2mc1_content.py` logic extended
+   to emit **per-family algorithm-holdout splits** (or a deterministic
+   per-family split manifest): hold out ≥1 algorithm for test when possible,
+   else leave-one-algo-out folds.
 2. For families with <4 algos (logic=2, combinatorics=3, geometry=3,
-   probability=4): use **leave-one-algo-out folds** (or a single LOO test fold)
-   and report per-fold; do not claim a single fixed holdout where none exists.
-3. Deduplicate byte-identical rows across algos before splitting; log duplicates.
-4. Emit standard corpus layout (`train/val/test.{X,Y}.bin`, `corpus.hdr`,
-   `mu_sd.txt`/meta as needed) plus `test.L.bin`/family meta pointer.
-5. Audit per family: residual zero-ness == checker predicates; zero-content rows
-   reproduce sparse labels; no param/row leak across splits; label-1 present in
-   test where family has label-1 rows.
+   probability=4): use **leave-one-algo-out folds** and report per-fold; do
+   not claim a fixed holdout where none exists.
+3. Deduplicate byte-identical rows across algos before splitting; log
+   duplicates.
+4. Emit the standard corpus layout (`{train,val,test}.{X,Y}.bin`,
+   `corpus.hdr`) plus `meta.json` and `test.L.bin`/label mapping.
+5. Audit per family: residual zero-ness == checker predicates; zero-content
+   rows reproduce sparse labels; no param/row/algorithm leak across splits;
+   label-1 present in test where the family has label-1 rows.
 
-Fallback (only if regeneration is blocked): slice the existing
-`corpus_create_pred` by family for the 5 families with test rows and mark
-probability/combinatorics/logic as "train-only / no held-out test" until v2.
+Fallback (done): `scripts/prepare_family_pred_corpus_2mc2.py --all` slices
+the existing corpus, writes `meta.json`, `L/A/S` files, and asserts
+algorithm-disjointness; families without test rows are skipped with a
+warning. The slice is reproducible from the recorded source SHA-256 values.
 
-### P2 — Model sizing policy (per branch)
+### P2 — Right-sized baselines before architecture (next)
 
-Do not force 30M onto tiny families. Use one policy, recorded per model:
+For the four large families with usable test rows (algebra, calculus,
+linear_algebra, number_theory), train the **existing** MSE objective at
+small and large tiers and evaluate with the existing 2MC1 eval/stress code:
 
-| tier | families | default shape (initial) | rationale |
-|---|---|---|---|
-| large | algebra, calculus, linear_algebra, number_theory | 65→4096→7168→3 (~29.7M, 2MC1-proven) | enough data, direct comparison to pooled |
-| medium | probability | 65→1024→1536→3 (~1.6M) or 65→2048→3072→3 (~6.4M) | small (3k train) but has 4 algos; pick by val + bacc |
-| small | combinatorics, geometry, logic | 65→256→256→3 (~0.07M) to 65→512→768→3 (~0.4M) | <2.5k train; avoid memorization; LOO eval |
+| tier | shape (initial) | rationale |
+|---|---|---|
+| small | 65→1024→1536→3 (~1.6M) or 65→2048→3072→3 (~6.4M) | 2MC1 1.2M probe beat the 30M on label-1 recall |
+| large | 65→4096→7168→3 (~29.7M) | parity comparison with the pooled baseline |
+| tiny (geometry only, later) | 65→256→256→3 (~0.07M) to 65→512→768→3 (~0.4M) | <300 train rows, 1 test algo |
 
-Rules:
-- Same objective for all: `--mask-inputs "53,57,61"`, MSE on 3 predicates.
-- Same export contract: normalization folded, mask sliced, verify-lancius.
-- If a small family overfits (val rises while train falls) or collapses, shrink.
-- Large-family models may be compared at 1.2M/6.4M/29.7M only if needed; default
-  is 29.7M for parity with 2MC1.
+Run full 20 epochs for each; do not promote a model from a partial run.
+Thresholds and promotion margin are fixed before training:
+`bacc >= pooled family bacc`, `false-valid <= pooled`, label-1 recall
+`>= pooled + 0.01`, and no per-algo (n>=100) bacc below 0.90. A model that
+does not beat pooled on its family is recorded as a negative result and
+not promoted.
 
-### P3 — Training plan (commands to run later; NOT RUN NOW)
+### P3 — Decision head A/B (after P2 baselines)
 
-For each prepared family corpus:
+- Wire a BCE-with-logits head (`lancius_bce_with_logits` already exists
+  and is audited; `train_create` is MSE-only today) or reuse a five-class
+  classifier path. The 2MC1 five-class corpus `corpus_content_masked` is
+  available for this A/B.
+- Three logits with sigmoid thresholds calibrated on val, or a 5-class
+  softmax head; report reliability/ECE as well as the contract metrics.
+- A/B against the P2 MSE model on the same splits and seeds before changing
+  the pooled or per-family objective.
 
-```bash
-# example (large family) — DO NOT RUN DURING PLANNING
-./build/bin/train_create generation_2/2MC/2MC2/corpus_algebra_pred \
-  4096 7168 20 256 --seed 20261208 --lr 0.02 --cores 18 \
-  --mask-inputs "53,57,61" \
-  --save-dir generation_2/2MC/2MC2/training_create_algebra \
-  --export-lancius generation_2/2MC/2MC2/models/create_2mc2_algebra.lancius \
-  --lancius-rows 128 --verify-lancius
-```
+### P4 — Shared trunk, family heads, distillation (only on P2/P3 evidence)
 
-Training protocol:
-- Deterministic seed recorded per family.
-- `--save-dir` per family (never shared).
-- Keep best by val MSE (existing trainer behavior); log full epoch curve.
-- For tiny families, reduce batch size if it exceeds split size; keep epochs
-  small and rely on val selection.
-- Resume only intentionally; auto-resume is trainer behavior so use fresh
-  save-dir for clean runs.
-- Do not start any command until corpus v2 audits pass.
+As in [`DESIGN.md`](DESIGN.md): one trunk plus small per-family heads keyed
+by the family embedding, initialized/distilled from the pooled 2MC1 model.
+Hard-negative mining uses the exact checker to build easier-to-confuse
+predicate flips from existing rows. **Rejection sampling / self-training
+requires a candidate generator that proposes new claims; the fixed I7
+corpus cannot supply that by itself — specify the generator before
+promising this round.** Seed ensembles (3–5) are compared with their best
+member; report the spread.
 
-### P4 — Evaluation and stress (per family)
+Nothing in P3/P4 is implemented yet; do not describe it as landed.
 
-Add scripts (plan):
-- `scripts/prepare_family_pred_corpus_2mc2.py` — slice/build per-family pred corpus.
-- `scripts/eval_creation_2mc2_pred.py` — per-family eval + pooled summary table.
-- `scripts/stress_creation_2mc2_pred.py` — reuse 2MC1 predicate stress battery,
-  parameterized by family/corpus/checkpoint/export.
+### P5 — Evaluation, stress, promotion
 
-Per-family stress minimum:
-- finite metrics, bacc/false-valid gates, label-1 producible (where label-1
-  exists in test).
-- determinism + reload.
-- content permutation / content zero / context permutation controls.
-- noise 0.01/0.1, zeroing 10/50%.
-- OOD finite outputs.
-- label distribution no collapse.
-- sparse parity (content zeroed + true predicates => exact sparse label).
-- export == checkpoint maxrel <= 1e-9; masked raw coords scrambled => identical;
-  NaN/Inf masked raw coords => finite identical.
+Reuse `2MC1/scripts/eval_creation_2mc1_pred.py` and
+`stress_creation_2mc1_pred.py` parameterized by family/corpus/checkpoint/
+export, or add `scripts/eval_creation_2mc2_*.py` (planned).
 
-### P5 — Reporting / decision
+Per-family stress minimum: finite metrics; bacc/false-valid gates; label-1
+producible where the class exists in test; determinism + reload; content
+permutation / content zero / context permutation controls; noise 0.01/0.1;
+zeroing 10/50%; OOD finite outputs; no label collapse; sparse parity
+(content zeroed + true predicates => exact sparse label); export maxrel
+≤1e-9; scrambling masked raw coords => identical outputs; NaN/Inf masked
+raw coords => finite identical.
 
-Produce `2MC2/README.md` results table with one row per family:
+The report table has one row per family:
 
-| family | tier | params | test n | bacc | agree | false-valid | label-1 recall | content-drop | prior | export maxrel | verdict |
+| family | tier | params | test n | bacc | agree | false-valid | label-1 recall | content drop | prior | per-algo worst | export maxrel | verdict |
 
-Decision rules:
-- Promote a per-family model only if it passes the same gate as 2MC1 and is not
-  worse than pooled on its own family by a material margin (define margin before
-  training: e.g. bacc -0.02 or false-valid +0.01).
-- Keep pooled 2MC1 as fallback where per-family data is too thin.
-- If small-family LOO is unstable, do not claim promotion; record as data-limited.
+Track-gate note (unchanged): absolute content-permutation bacc ≤0.65 is
+unreachable on the I7 schema (unmasked sparse coords alone give 0.849);
+report **relative** collapse (drop ≥0.10 and ≤ content-free prior) and both
+numbers. Creation stays advisory.
+
+## Gates (targets, not lowered)
+
+| Gate | Target |
+|---|---|
+| Content-permutation control | drop ≥0.10 vs clean and land ≤ content-free prior (both reported) |
+| Held-out discrimination | per-family bacc ≥ 2MC1 pooled on that family; per-algo (n≥100) bacc ≥ 0.90 |
+| False-valid rate | ≤ 2MC1 pooled on that family |
+| Label-1 producibility | recall > 2MC1 pooled on that family (where label-1 exists in test) |
+| Masked-input invariance | exact (0.0) under masked-coord scrambling / NaN-Inf |
+| Label distribution | max class share <0.80; all present classes produced |
+| Export | maxrel ≤ 1e-9 vs checkpoint |
+| C↔Python parity | bit-exact rows for every extractor change |
+
+## Execution order (when authorized)
+
+1. Prepare and audit per-family slices (done for 5 families); plan corpus v2
+   for the 4 thin/absent families.
+2. Run the P2 right-sized baselines on the four evaluable large families,
+   one at a time, with logs; evaluate and stress each.
+3. A/B the decision head (P3) on the pooled corpus.
+4. Only then build the shared-trunk/family-head trainer (P4) and re-evaluate.
+5. Update `../README.md` roster and `MATHEMATICS` status with evidence.
 
 ## Layout
 
 ```
 generation_2/2MC/2MC2/
-  README.md                      # this plan (and later results)
+  README.md                            # this plan + status
+  DESIGN.md                            # architecture proposal (not implemented)
+  EVAL_CONTRACT.md                     # frozen P0 report schema
   scripts/
-    prepare_family_pred_corpus_2mc2.py   # planned
-    eval_creation_2mc2_pred.py            # planned
-    stress_creation_2mc2_pred.py          # planned
-  corpus_<family>_pred/          # gitignored, generated later
-  training_create_<family>/      # gitignored, generated later
-  models/                        # gitignored, generated later
-  *.log                          # training logs tracked when runs happen
+    prepare_family_pred_corpus_2mc2.py # family slices + meta/L/A/S (works)
+    run_families.sh                    # fixed queue; DRY_RUN=1 supported
+    eval_creation_2mc2_pred.py         # planned
+    stress_creation_2mc2_pred.py       # planned
+  corpus_family_<id>_<name>/           # gitignored; generated slices
+  training_create_<family>/            # gitignored; generated later
+  models/                              # gitignored; generated later
+  models_algebra/                      # gitignored pilot (5/20 epochs only)
+  training_algebra.log                 # pilot log (untracked)
+  training_queue.log                   # failed old queue log (untracked)
 ```
 
-## Risks / open decisions
+Reproduce the slices:
 
-- **Test coverage gap:** current content corpus gives 0 test rows to
-  probability/combinatorics/logic and only 1 geometry test algo. This must be
-  fixed by per-family splitting/regeneration before claiming per-family results.
-- **Small-family overfit:** 2–4 algos / <3k rows cannot support 30M params.
-- **Roster mismatch (resolved):** 2MC2 is per-family full-I7 models; construction
-  grammar is deferred to a later phase. Update `../README.md` roster when 2MC2 lands.
-- **Duplicate rows:** 8 known cross-algo identical rows in current content
-  corpus; dedup in v2.
-- **Compute:** 5 large 30M runs are feasible sequentially (2MC1 took ~5h for 20
-  epochs on 18 cores) but should be run one at a time with logs/checks.
-- **Acceptance:** creation remains advisory; no solver acceptance path changes in
-  2MC2.
+```bash
+python3 generation_2/2MC/2MC2/scripts/prepare_family_pred_corpus_2mc2.py --all
+```
 
-## Execution order (when authorized)
+Planned training command (one family at a time; not run by the reconciliation):
 
-1. Confirm scope/name (per-family full-I7 = 2MC2).
-2. Implement corpus v2 per-family split + audits.
-3. Prepare the 5 large-family corpora first; run LOO/small-family plan second.
-4. Train/eval/stress large families one by one.
-5. Handle small families with right-sized models.
-6. Update `generation_2/2MC/README.md` roster + MATHEMATICS status with evidence.
+```bash
+DRY_RUN=1 generation_2/2MC/2MC2/scripts/run_families.sh algebra
+generation_2/2MC/2MC2/scripts/run_families.sh algebra
+```
 
-**No training has been started.**
+With no arguments the launcher runs `algebra calculus linear_algebra
+number_theory` (geometry is thin and must be named explicitly), waits for
+any running `train_create` between families, and stops on the first
+non-zero exit. `H1`, `H2`, `EPOCHS`, `BATCH`, `LR`, `SEED`, `DRY_RUN` are
+environment overrides; the current defaults are the P2 large tier
+(4096/7168, 20 epochs, batch 256, lr 0.02, seed 20261217).
+
+## Plan history
+
+- 2026-12-08: 2MC2 scoped as one full creation model per I7 family.
+- 2026-12-17 12:24: P0 contract frozen; per-family full-model plan written.
+- 2026-12-17 13:06: `DESIGN.md` proposed shared trunk + decision head and
+  superseded the per-family full-model sketch.
+- 2026-12-17 13:12–13:30: algebra slice generated; 29.66M MSE pilot ran 5
+  epochs and stopped; queue failed with `rc=127`. No eval.
+- 2026-12-17 (this reconciliation): README rewritten as the single execution
+  plan; baseline and pilot recorded; slice script and launcher committed.

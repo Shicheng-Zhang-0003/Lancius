@@ -10,7 +10,7 @@ constraints — and is trained, evaluated, and gated as a creator.
 Verification does not disappear; its role inverts. Exact contracts
 (checkers, the frozen 2M5 judge ensemble) are the acceptance oracle
 that labels training data and gates outputs. The models being
-trained here are the ones that must produce the goods.
+trained here are the ones that must generate the candidates.
 
 ## Why a new track (the measured bottleneck)
 
@@ -144,10 +144,13 @@ inputs with the set's statistics.
 | Phase | Deliverable | Exit gate |
 |---|---|---|
 | **2MC1** | Bottleneck ablation report; augmented-row format spec + corpus generator v1 (covered algos as controls); per-set mu/sd tooling; **creation-only 30.1M pooled-I7 model trained 2026-12-07** (masked MSE 0.082–0.137/family — see `2MC1/README.md`) | Ablation confirms context-bit dominance; generator reproduces sparse targets bit-exactly when content block zeroed |
-| **2MC2** | Construction grammar: `poly_vector_create` checker (factored+expanded parser, eval/distinctness steps) in Python extractor + `feature_full.c`; grammar corpus families | Bit-exact batteries; live judge/checker accepts valid constructions, rejects `<t-5, 1>`-class defects |
+| **2MC2** | Specialist creation models under the micromodel budget (see `2MC2/README.md`): P0 contract, per-family corpus slices, right-sized MSE baselines, then decision-head and shared-trunk/family-head A/B | P0 frozen; per-family baselines on the evaluable families beat pooled on per-algo / false-valid / label-1 gates; no claim without eval/stress/export |
 | **2MC3** | Creation v2 training (regression + classifier variant) on augmented corpus; stress harness `stress_creation_2mc.py` | All gates above on held-out splits, per family |
 | **2MC4** | FDE integration in a 2M8-lineage solver: creation-ranked generative cycles, checker-accepted constructions; live replay of the 2026-12-06 transcript battery | Transcript cases pass live; raw-creation stress (2M6-style battery) ≥ prior baselines with 0 false accepts |
-| **2MC5+** | Scale-out candidates: more grammars, derivation-step conditioning, larger models, AdamW decision revisited | Per-phase gates; only on 2MC4 evidence |
+| **2MC5+** | Scale-out candidates: more grammars (including the construction grammar deferred from 2MC2), derivation-step conditioning, larger models, AdamW decision revisited | Per-phase gates; only on 2MC4 evidence |
+
+Construction grammar (`poly_vector_create` checker/parser, grammar corpus
+families) is **not** part of 2MC2; it is deferred to a later phase.
 
 ## Layout (as phases land)
 
@@ -155,7 +158,7 @@ inputs with the set's statistics.
 generation_2/2MC/
 ├── README.md          # this plan
 ├── 2MC1/README.md     # phase 1: ablation + format + corpus v1
-├── 2MC2/…             # construction grammar checker + corpus
+├── 2MC2/…             # specialist creation models (per-family + shared trunk)
 ├── 2MC3/…             # creation v2 models + stress
 ├── 2MC4/…             # FDE integration solver + live battery
 └── (models/, corpus*/, training*/ gitignored, as in 2M5)

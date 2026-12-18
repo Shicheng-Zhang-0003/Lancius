@@ -1,7 +1,10 @@
-# 2MC2 - P0: evaluation contract (frozen before any training)
+# 2MC2 - P0: evaluation contract (frozen 2026-12-17)
 
-Status: **P0 in progress**. This file freezes what every family run must report.
-Nothing trains until this contract is agreed, per the 2MC2 plan.
+Status: **P0 frozen (2026-12-17)**. This file fixes what every family run must
+report. `README.md` carries the staged plan and status; `DESIGN.md` is the
+architecture proposal. The contract was frozen before the 2026-12-17 algebra
+pilot; that pilot ran anyway without evaluation and is not a contract result.
+Nothing is promoted without a complete report under this schema.
 
 ## Per-family report schema (identical to 2MC1)
 
@@ -9,43 +12,68 @@ Every family model reports, on algorithm-held-out test rows:
 
 | Metric | Meaning |
 |---|---|
+| tier / params | shape and parameter count of the reported model |
 | pred MSE | continuous error of the three predicate outputs |
 | pred acc (53/57/61) | per-predicate accuracy at 0.5 |
 | oracle agreement | created predicates agree with the exact checker |
 | balanced acc | mean of per-class recall |
 | false-valid | fraction of invalid rows judged valid |
 | label-1 recall / created | producibility of the intermediate-wrong class |
-| per-label recall + hist | the three class recalls and the count histogram |
+| per-label recall + hist | the five class recalls and the count histogram |
 | content-permuted bacc | control: content block permuted |
 | content-zeroed bacc | control: content block zeroed |
 | context-permuted bacc | control: context permuted |
+| per-algo worst case | bacc / label-1 recall / false-valid per algorithm, n >= 100 |
+| calibration (BCE runs) | reliability table + ECE; threshold chosen on val |
 | export maxrel | exported graph vs checkpoint |
+
+The per-algo worst-case table is mandatory (it surfaced
+`algebra/partial_fractions` and `calculus/inflection_cubic` in 2MC1).
 
 ## Gate shape
 
-- Keep the 2MC track gates (`../README.md` § Evaluation gates) as targets.
+- Track gates remain `../README.md` § Evaluation gates as targets.
 - The absolute content-permutation <= 0.65 gate is **unreachable on the I7
   schema** (unmasked coords alone give 0.849); require **relative collapse**
-  instead - drop >= 0.10 and <= the content-free prior - and report both
-  numbers.
-- Per-algo worst-case table is mandatory (it caught partial fractions in 2MC1).
+  instead - drop >= 0.10 vs clean and <= the content-free prior - and report
+  both numbers.
+- Aggregate parity is weak because the 2MC1 pooled baseline is already 0.99
+  bacc on evaluable families; the real promotion gates are the per-algo
+  floors, false-valid and label-1 recall (see README P2).
+
+## Baseline
+
+The 2MC1 pooled predicate model (`2MC1/training_create_pred/best.bin`,
+29,659,139 params, MSE on `[53,57,61]`, masked inputs) is the baseline for
+every family: per-family test bacc 0.988-1.000, false-valid 0.000-0.024,
+label-1 recall 0.887-1.000. Its label-1 producibility is real (936 created,
+0.935 recall); the `0/13,287` figure belongs to the sparse ablation.
 
 ## Data reality (blocking, from the 2MC2 plan)
 
 5 of 8 families have held-out test rows (geometry is thin: 1 test algo).
-probability / combinatorics / logic have **no** test rows; 4 families are too
-small for a 30M model and too algo-poor for algorithm holdout.
+probability / combinatorics / logic have **no** test rows; 4 families have
+<= 4 algos total, too few for a fixed algorithm holdout.
 
-Consequence: the first runnable family is one of
+Consequence: the first runnable families are
 algebra / calculus / linear_algebra / number_theory, each with the 2MC1
-pooled 29.66M model as its baseline.
+pooled model as its baseline.
 
-## Family split (next concrete step)
+## Family split (pinned convention)
 
-The 2MC1 corpora are binary (`corpus.hdr` + `X.bin`/`Y.bin` per split). A
-per-family split needs the family coordinate convention of the augmented row
-(the I7 family coordinate is recorded as coord 58 on the sparse row; the
-augmented content row is 65 features, so the splitter must be verified against
-a known family before it is trusted). Until that is pinned down, no family
-corpus is generated - a wrong split would silently train every "specialist"
-on pooled data.
+The I7 family coordinate is recorded at coord 58 (`I7_FAM_ID` order:
+algebra=0, calculus=1, linear_algebra=2, number_theory=3, probability=4,
+combinatorics=5, geometry=6, logic=7); `gen_data_i7.py` writes it and
+`2MC1/scripts/prepare_corpus_2mc1.py` slices the pooled corpus with the same
+order. The content generator (`gen_corpus_2mc1_content.py`) writes the same
+id at coord 58 for every emitted overall and step row.
+
+Fallback slices are now written by
+`scripts/prepare_family_pred_corpus_2mc2.py --all` (family membership is
+derived from `.A.bin` + `meta.json` `algo_families`, and the script asserts
+the test algorithms do not appear in train/val). Each slice carries
+`meta.json` with source hashes, counts, labels, algorithm lists and the
+disjointness flag. These slices are **not corpus v2**: probability,
+combinatorics and logic are skipped (no test rows), and geometry still has
+one test algorithm. A regenerated per-family split / leave-one-algo-out
+manifest is still P1 work.
