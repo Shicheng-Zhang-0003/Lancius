@@ -39,7 +39,8 @@ I7 creation-only model in the 30M parameter class (below).
    - **Group-wise splits** by parameter tuple: identical params never
      span splits. Deterministic seeds recorded in meta.
    - Size target: ≤200k rows total for v1 controls (plumbing proof,
-     not the full training corpus — that is sized in 2MC3).
+     not the full training corpus — that is sized in 2MC2 / its creation
+     task).
 
 ## Exit criteria
 
@@ -52,8 +53,8 @@ I7 creation-only model in the 30M parameter class (below).
 
 ## Out of scope here
 
-Construction grammar families (2MC2), any model-quality claims
-(2MC3), solver integration (2MC4), extractor live-path changes
+Construction grammar families (2MC2 creation), any model-quality claims
+(2MC2), solver integration (2MC4), extractor live-path changes
 (content block stays in corpus/bridge land until parity is proven).
 
 ## Results (2026-12-06): bottleneck ablation

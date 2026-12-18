@@ -539,7 +539,7 @@ def build_synthetic_rep(
 
 
 def _frac(token: str) -> F:
-    token = token.strip().replace(",", "")
+    token = re.sub(r"\s+", "", token).replace(",", "")
     if "/" in token:
         num, den = token.split("/", 1)
         return F(int(num), int(den))
@@ -621,11 +621,16 @@ def parse_params_from_problem(problem: str, algo_name: Optional[str]) -> Optiona
                 if len(p1) == 2 and len(p2) == 2 and p1[0] != p2[0]:
                     return {"x1": p1[0], "y1": p1[1], "x2": p2[0], "y2": p2[1]}
         elif algo_name == "poly_vector_create":
-            m = re.search(r"t\s*=\s*(-?\d+(?:/\d+)?)", text) or \
-                re.search(r"x\s*=\s*(-?\d+(?:/\d+)?)", text)
+            m = re.search(
+                r"\b[txu]\b\s*=\s*"
+                r"([+-]?\s*\d+(?:\.\d+)?(?:\s*/\s*\d+)?)",
+                text, re.IGNORECASE)
             if m:
                 distinct = 1 if any(w in low for w in (
-                    "not the same", "different", "distinct", "not identical")) else 0
+                    "not the same", "different", "distinct",
+                    "not identical", "not be identical",
+                    "not be the same", "unequal", "separate",
+                    "not equal", "non-identical", "differ")) else 0
                 return {"t0": _frac(m.group(1)), "distinct": distinct}
         elif algo_name == "poly_vector_zero":
             comps = _parse_poly_vector(text)

@@ -114,7 +114,7 @@ inputs with the set's statistics.
   per family (`65→4096→4608→65`, ~19.4M), `train_create --inpaint`,
   masked-coord MSE loss. Known pathology to watch: class-conditional
   MSE inversion — gate on label metrics, not MSE.
-- **Classifier variant (compare in 2MC3):** same trunk, 5-class
+- **Classifier variant (compare in 2MC2 P3 A/B):** same trunk, 5-class
   softmax head predicting the I6 label from the masked row —
   directly optimizes the discrimination metrics. Pick per-family by
   held-out balanced accuracy / false-valid, not by preference.
@@ -125,7 +125,7 @@ inputs with the set's statistics.
   acceptance.
 - Optimizer: SGDM via the audited lib initially; AdamW adoption is
   an open decision inherited from the 2M5 track (lib exists,
-  trainers unwired) — decide in 2MC3 with an A/B on one family.
+  trainers unwired) — decide in 2MC2 with an A/B on one family.
 
 ## Evaluation gates (every phase, reported per family)
 
@@ -144,13 +144,13 @@ inputs with the set's statistics.
 | Phase | Deliverable | Exit gate |
 |---|---|---|
 | **2MC1** | Bottleneck ablation report; augmented-row format spec + corpus generator v1 (covered algos as controls); per-set mu/sd tooling; **creation-only 30.1M pooled-I7 model trained 2026-12-07** (masked MSE 0.082–0.137/family — see `2MC1/README.md`) | Ablation confirms context-bit dominance; generator reproduces sparse targets bit-exactly when content block zeroed |
-| **2MC2** | Specialist creation models under the micromodel budget (see `2MC2/README.md`): P0 contract, per-family corpus slices, right-sized MSE baselines, then decision-head and shared-trunk/family-head A/B | P0 frozen; per-family baselines on the evaluable families beat pooled on per-algo / false-valid / label-1 gates; no claim without eval/stress/export |
-| **2MC3** | Creation v2 training (regression + classifier variant) on augmented corpus; stress harness `stress_creation_2mc.py` | All gates above on held-out splits, per family |
+| **2MC2** | Specialist creation models under the micromodel budget (see `2MC2/README.md`): P0 contract, per-family corpus slices, right-sized MSE baselines, then decision-head and shared-trunk/family-head A/B; plus the folded `poly_vector_create` rational content-creation task under `2MC2/creation/` (former 2MC3 pilot absorbed here) | P0 frozen; per-family baselines on the evaluable families beat pooled on per-algo / false-valid / label-1 gates; no claim without eval/stress/export; creation task reports pure-model vs decoder-enabled exact-checker acceptance separately |
 | **2MC4** | FDE integration in a 2M8-lineage solver: creation-ranked generative cycles, checker-accepted constructions; live replay of the 2026-12-06 transcript battery | Transcript cases pass live; raw-creation stress (2M6-style battery) ≥ prior baselines with 0 false accepts |
-| **2MC5+** | Scale-out candidates: more grammars (including the construction grammar deferred from 2MC2), derivation-step conditioning, larger models, AdamW decision revisited | Per-phase gates; only on 2MC4 evidence |
+| **2MC5+** | Scale-out candidates: more grammars (including the construction grammars started in 2MC2 creation), derivation-step conditioning, larger models, AdamW decision revisited | Per-phase gates; only on 2MC4 evidence |
 
-Construction grammar (`poly_vector_create` checker/parser, grammar corpus
-families) is **not** part of 2MC2; it is deferred to a later phase.
+Construction grammar (`poly_vector_create` checker/parser, rational creation
+corpus and exact-acceptance evaluation) now lives in **2MC2** under
+`2MC2/creation/`; the separate 2MC3 phase is removed.
 
 ## Layout (as phases land)
 
@@ -158,8 +158,7 @@ families) is **not** part of 2MC2; it is deferred to a later phase.
 generation_2/2MC/
 ├── README.md          # this plan
 ├── 2MC1/README.md     # phase 1: ablation + format + corpus v1
-├── 2MC2/…             # specialist creation models (per-family + shared trunk)
-├── 2MC3/…             # creation v2 models + stress
+├── 2MC2/…             # specialist creation models + creation/ rational poly_vector task
 ├── 2MC4/…             # FDE integration solver + live battery
 └── (models/, corpus*/, training*/ gitignored, as in 2M5)
 ```
