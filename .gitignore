@@ -187,6 +187,15 @@ generation_2/2MC/*/models/
 generation_2/2MC/*/corpus*/
 generation_2/2MC/*/training*/
 generation_2/2MC/*/__pycache__/
+# Generation 2 (2MC2 creation) generated corpora, checkpoints, exports,
+# archived 2MC3-pilot artifacts, and run logs (scripts/docs are tracked).
+generation_2/2MC/*/creation/corpus*/
+generation_2/2MC/*/creation/training*/
+generation_2/2MC/*/creation/models/
+generation_2/2MC/*/creation/pilot_2mc3/
+generation_2/2MC/*/training_*.log
+generation_2/2MC/*/creation/__pycache__/
+generation_2/2MC/*/creation/scripts/__pycache__/
 
 # Tool state (Sentry native SDK cache: installation id, runs)
 .sentry-native/

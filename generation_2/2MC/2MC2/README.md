@@ -12,6 +12,17 @@ Status (2026-12-17):
 - **One pilot run, inconclusive** — `models_algebra/` is an old-objective
   29.66M MSE model stopped at epoch 5/20 (see below). It is not a result for
   the specialist design and does not pass any gate.
+- **P2 small-tier baselines run (negative)** — four 1.647M MSE models
+  (`algebra`, `calculus`, `linear_algebra`, `number_theory`) trained for
+  the fixed 20 epochs and evaluated with the new
+  `scripts/eval_creation_2mc2_pred.py`. All four are below the 2MC1 pooled
+  baseline on bacc / false-valid / label-1 recall; no model passes the
+  promotion gates and none is promoted. Details below.
+- **Creation folded from the removed 2MC3 phase** — exact rational
+  `poly_vector_create` task lives under [`creation/`](creation/): raw
+  pure-model head 4/834 test accepted, decoder-enabled factor head
+  834/834 checker accepted (with caveats), parser parity 20/20. No
+  promotion claim.
 - **No promoted family model and no evaluable claim yet.**
 
 Canonical documents: this README is the execution plan and status;
@@ -162,6 +173,44 @@ Thresholds and promotion margin are fixed before training:
 does not beat pooled on its family is recorded as a negative result and
 not promoted.
 
+**Small-tier run (2026-12-17).** Four fresh `65 -> 1024 -> 1536 -> 3`
+models (1,646,595 params each), `--mask-inputs 53,57,61 --seed 20261217
+--lr 0.02`, batch 256, full 20 epochs, evaluated on the fallback slices by
+`scripts/eval_creation_2mc2_pred.py`; pooled reference is the 29.66M 2MC1
+model on the same rows (logs/JSON under each gitignored
+`training_create_2mc2_<family>_small/`):
+
+| family | n | small predMSE / agree | small bacc | small false-valid | small label-1 recall | content drop | pooled bacc / fvalid / l1rec | per-algo worst (n>=100) | export maxrel | verdict |
+|---|---:|---|---:|---:|---:|---:|---|---|---:|---|
+| algebra | 2501 | 0.0240 / 0.9784 | 0.9817 | 0.0366 | 0.8915 | 0.1388 | 0.9932 / 0.0136 / 0.9340 | `partial_fractions` bacc 0.9353, l1rec 0.458, fv 0.129 | 1.446e-15 | **fail** (worse than pooled) |
+| calculus | 3382 | 0.0570 / 0.9320 | 0.9499 | 0.0967 | 0.6489 | 0.0884 | 0.9880 / 0.0239 / 0.8865 | `inflection_cubic` bacc 0.8909, l1rec 0.464, fv 0.218 | 1.324e-15 | **fail** (worse than pooled; drop<0.10) |
+| linear_algebra | 2031 | 0.0678 / 0.8907 | 0.9212 | 0.1575 | 0.5256 | 0.0864 | 0.9919 / 0.0162 / 0.9487 | `idempotent_tr` bacc 0.8938, l1rec 0.375, fv 0.212 | 2.151e-15 | **fail** (worse than pooled; drop<0.10) |
+| number_theory | 2039 | 0.0416 / 0.9475 | 0.9605 | 0.0637 | 0.8039 | 0.1501 | 0.9972 / 0.0056 / 0.9657 | `repunit_mod` bacc 0.9038, l1rec 0.875, fv 0.071 | 1.947e-15 | **fail** (worse than pooled) |
+
+What this records honestly:
+
+- Every small model loses to the 2MC1 pooled baseline on its family's bacc,
+  false-valid rate and label-1 recall; none is promoted. Algebra and
+  number_theory are closest and still clearly behind; calculus and
+  linear_algebra are far behind on false-valid/label-1 recall.
+- Per-algo bacc floor (>=0.90): algebra and number_theory pass (barely for
+  `repunit_mod`); calculus (`inflection_cubic` 0.8909) and linear_algebra
+  (`idempotent_tr` 0.8938) fail.
+- Content-permutation relative drop >=0.10 passes for algebra (0.1388) and
+  number_theory (0.1501), fails for calculus (0.0884) and linear_algebra
+  (0.0864). Control baccs: algebra 0.8429 permuted / 0.8814 zeroed /
+  0.9419 context-permuted; calculus 0.8615 / 0.8858 / 0.9212;
+  linear_algebra 0.8348 / 0.8529 / 0.8706; number_theory 0.8104 / 0.8487 /
+  0.9081.
+- Exports all verify with maxrel <= 2.2e-15 (<= 1e-9 gate).
+- No label collapse: created histograms are
+  algebra `[558,189,463,134,1157]`, calculus `[704,202,727,147,1602]`,
+  linear_algebra `[397,123,375,148,988]`, number_theory
+  `[472,182,404,130,851]`; label-1 recall is reported rather than hidden.
+- Large-tier per-family models are not run here; the 29.66M pooled model is
+  the baseline above. Geometry remains thin/1-test-algo; probability,
+  combinatorics and logic still have no test rows.
+
 ### P3 — Decision head A/B (after P2 baselines)
 
 - Wire a BCE-with-logits head (`lancius_bce_with_logits` already exists
@@ -209,6 +258,22 @@ unreachable on the I7 schema (unmasked sparse coords alone give 0.849);
 report **relative** collapse (drop ≥0.10 and ≤ content-free prior) and both
 numbers. Creation stays advisory.
 
+### Creation task folded under 2MC2 (former 2MC3)
+
+The separate 2MC3 phase is removed; its half-integer pilot is archived
+(gitignored) under `creation/pilot_2mc3/` and the work now lives under
+[`creation/`](creation/). The rational `poly_vector_create` task uses exact
+`t0 = p/q` parsing, denominator/magnitude-held-out splits (train q 1..6,
+val q 7..8, unseen q 9..12, extrapolated |p|, huge q/p, zero), and reports
+two paths separately: a **pure-model** raw-coefficient head (4/834 test
+checker-accepted) and a **decoder-enabled** factor head whose decoder uses
+prompt `(p, q)` to expand exact factors (834/834 accepted; learned part is
+mainly `distinct`, with prior control also accepted through the injected
+root). Parser Python/C parity is 20/20 and the live stress battery passes
+31/31 pipeline (factor) / 20/31 (raw). No promotion claim; see
+[`creation/README.md`](creation/README.md) for contract, controls and
+caveats.
+
 ## Gates (targets, not lowered)
 
 | Gate | Target |
@@ -242,11 +307,13 @@ generation_2/2MC/2MC2/
   scripts/
     prepare_family_pred_corpus_2mc2.py # family slices + meta/L/A/S (works)
     run_families.sh                    # fixed queue; DRY_RUN=1 supported
-    eval_creation_2mc2_pred.py         # planned
-    stress_creation_2mc2_pred.py       # planned
+    eval_creation_2mc2_pred.py         # per-family contract evaluator
+  creation/                            # folded former 2MC3 rational creation task
+    README.md                          # task contract, splits, results
+    scripts/                           # corpus, evaluator, stress, parity check
   corpus_family_<id>_<name>/           # gitignored; generated slices
-  training_create_<family>/            # gitignored; generated later
-  models/                              # gitignored; generated later
+  training_create_2mc2_<family>_small/ # gitignored; small-tier checkpoints
+  models/                              # gitignored; generated exports
   models_algebra/                      # gitignored pilot (5/20 epochs only)
   training_algebra.log                 # pilot log (untracked)
   training_queue.log                   # failed old queue log (untracked)
@@ -282,3 +349,9 @@ environment overrides; the current defaults are the P2 large tier
   epochs and stopped; queue failed with `rc=127`. No eval.
 - 2026-12-17 (this reconciliation): README rewritten as the single execution
   plan; baseline and pilot recorded; slice script and launcher committed.
+- 2026-12-17: P2 small-tier baselines run for algebra/calculus/
+  linear_algebra/number_theory; all below pooled, none promoted;
+  `eval_creation_2mc2_pred.py` added. Former 2MC3 pilot absorbed into
+  `creation/` as the rational `poly_vector_create` task; 2MC3
+  phase removed; parser Python/C fixes + parity; exact checker results
+  recorded (no promotion).

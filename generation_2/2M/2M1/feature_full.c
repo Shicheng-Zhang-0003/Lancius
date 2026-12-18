@@ -485,17 +485,45 @@ static int parse_rat_token(const char** pp, rat* out){
     const char* p = *pp;
     skip_ws(&p);
     int neg = 0;
-    if (*p == '-' || *p == '+') { neg = (*p == '-'); p++; }
-    long long num;
-    if (parse_u64(&p, &num) != 0) return -1;
-    long long den = 1;
-    if (*p == '/') {
-        const char* q = p + 1;
-        if (parse_u64(&q, &den) != 0) return -1;
-        p = q;
+    if (*p == '-' || *p == '+') { neg = (*p == '-'); p++; skip_ws(&p); }
+    long long ip = 0, fv = 0, scale = 1;
+    int idig = 0, fdig = 0;
+    while (isdigit((unsigned char)*p)) {
+        if (ip > (9223372036854775807LL - 9) / 10) return -1;
+        ip = ip * 10 + (*p - '0'); p++; idig++;
     }
-    if (den == 0) return -1;
-    *out = rat_make(neg ? -num : num, den);
+    if (*p == '.') {
+        const char* fd = p + 1;
+        while (isdigit((unsigned char)*fd)) {
+            if (scale > 922337203685477580LL) return -1;
+            fv = fv * 10 + (*fd - '0'); scale *= 10; fd++; fdig++;
+        }
+        if (fdig > 0) p = fd;
+    }
+    if (idig == 0 && fdig == 0) return -1;
+    __int128 num = (__int128)ip * scale + fv;
+    long long den = scale;
+    /* allow whitespace around a slash, mirroring Python _frac's
+     * whitespace stripping ("5 / 2" == "5/2") */
+    if (fdig > 0) {
+        const char* sp = p; skip_ws(&sp);
+        if (*sp == '/') return -1; /* Python int("2.5") fails */
+    } else {
+        const char* sp = p; skip_ws(&sp);
+        if (*sp == '/') {
+            p = sp + 1; skip_ws(&p);
+            long long den2;
+            if (parse_u64(&p, &den2) != 0 || den2 == 0) return -1;
+            den = den2;
+            const char* sp2 = p; skip_ws(&sp2);
+            p = sp2;
+        }
+    }
+    rat r;
+    r.n = neg ? -num : num;
+    r.d = den;
+    if (rat_norm_(&r) != 0) return -1;
+    *out = r;
     *pp = p;
     return 0;
 }
@@ -900,14 +928,21 @@ static int parse_params(int algo, const char* problem, const char* lower, rat* P
         P[0]=v[0]; P[1]=v[1]; P[2]=v[2]; P[3]=v[3];
         return 0; }
     case A_POLYCREATE: {
-        /* Prescribed root t0 (or x0) + optional distinctness requirement.
+        /* Prescribed root t0 (or x0/u0) + optional distinctness requirement.
          * Mirror of the Python parse_params branch. */
         int found = 0;
-        for (int vi = 0; vi < 2 && !found; vi++) {
-            char varc = vi == 0 ? 't' : 'x';
+        for (int vi = 0; vi < 3 && !found; vi++) {
+            char varc = vi == 0 ? 't' : (vi == 1 ? 'x' : 'u');
             const char* s2 = lower;
             while ((s2 = strchr(s2, varc)) != NULL) {
+                /* require a word boundary before the variable so letters
+                 * inside prose ("at", "construct") do not match */
+                if (s2 > lower && (isalnum((unsigned char)s2[-1]) || s2[-1] == '_')) {
+                    s2++;
+                    continue;
+                }
                 const char* q = s2 + 1;
+                if (isalnum((unsigned char)*q) || *q == '_') { s2++; continue; }
                 while (*q==' '||*q=='\t'||*q=='\n'||*q=='\r') q++;
                 if (*q == '=') {
                     q++;
@@ -921,7 +956,11 @@ static int parse_params(int algo, const char* problem, const char* lower, rat* P
         if (!found) return -1;
         P[1] = rat_int(0);
         if (ci_contains(lower, "not the same") || ci_contains(lower, "different") ||
-            ci_contains(lower, "distinct") || ci_contains(lower, "not identical"))
+            ci_contains(lower, "distinct") || ci_contains(lower, "not identical") ||
+            ci_contains(lower, "not be identical") || ci_contains(lower, "not be the same") ||
+            ci_contains(lower, "unequal") || ci_contains(lower, "separate") ||
+            ci_contains(lower, "not equal") || ci_contains(lower, "non-identical") ||
+            ci_contains(lower, "differ"))
             P[1] = rat_int(1);
         return 0; }
     case A_POLYVEC: {
