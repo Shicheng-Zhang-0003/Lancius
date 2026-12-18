@@ -54,6 +54,15 @@ def created_rows(X, pred):
     return rows
 
 
+def _sigmoid(z):
+    out = np.empty_like(z, dtype=np.float64)
+    pos = z >= 0
+    out[pos] = 1.0 / (1.0 + np.exp(-z[pos]))
+    ez = np.exp(z[~pos])
+    out[~pos] = ez / (1.0 + ez)
+    return out
+
+
 def load_split(corpus):
     X = np.fromfile(os.path.join(BASE, corpus, "test.X.bin"),
                     dtype=np.float64).reshape(-1, 65)
@@ -71,6 +80,8 @@ def main() -> int:
     ap.add_argument("--ckpt", default=os.path.join(
         BASE, "training_create_pred", "best.bin"))
     ap.add_argument("--corpus", default="corpus_create_pred")
+    ap.add_argument("--bce", action="store_true",
+                    help="checkpoint stores logits; apply sigmoid")
     args = ap.parse_args()
     if not os.path.exists(args.ckpt):
         print(f"FAIL: checkpoint not found: {args.ckpt}")
@@ -78,6 +89,8 @@ def main() -> int:
     model = load_ckpt(args.ckpt)
     X, Y, L, fam = load_split(args.corpus)
     pred = create_pred(model, X)
+    if args.bce:
+        pred = _sigmoid(pred)
     rows = created_rows(X, pred)
     P = oracle_labels(rows)
     rng = np.random.default_rng(2026)
@@ -119,7 +132,10 @@ def main() -> int:
     Xc[:, CONTEXT] = X[rng.permutation(len(X))][:, CONTEXT]
     for name, Xi in (("content-permuted", Xp), ("content-zeroed", Xz),
                      ("context-permuted", Xc)):
-        ri = created_rows(Xi, create_pred(model, Xi))
+        pi = create_pred(model, Xi)
+        if args.bce:
+            pi = _sigmoid(pi)
+        ri = created_rows(Xi, pi)
         print(f"bacc {name:18s} {metrics(L, ri)[1]:.3f}")
     return 0
 

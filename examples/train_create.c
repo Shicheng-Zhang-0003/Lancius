@@ -23,6 +23,14 @@
  * Architecture: IN -> H1(tanh) -> H2(tanh) -> OUT (LINEAR head: created
  * values are continuous, there is no softmax and no argmax anywhere).
  * Loss: lancius_mse over the full output vector, exact autodiff VJP.
+ *       With --bce, lancius_bce_with_logits over the three (or OUT)
+ *       predicate targets; the exported graph applies sigmoid so its
+ *       output is a probability and the checkpoint stays raw logits.
+ *       --bce is for conditional predicate targets (OUT=3), not full-row
+ *       autoencode/inpaint reconstruction.
+ *       With --init-from PATH, load weights and X/Y normalization stats
+ *       from a same-shape checkpoint but start a fresh optimizer, step 0,
+ *       and best=inf (weight-only warm start / shared-trunk fine-tune).
  * Optimizer: lancius_sgdm_step (oracle-verified lib) + decoupled WD
  * shrink on weights, global-norm clip, warmup+cosine LR -- all in
  * batch-invariant mean-loss units.  Partial batches are DROPPED (the
@@ -47,7 +55,7 @@
  *   train_create <dir> [H1 H2 EPOCHS BATCH]
  *        [--seed N] [--lr L] [--lr-min frac] [--wd f] [--mom f] [--clip f]
  *        [--warmup-frac f] [--tol f] [--autoencode] [--no-normalize]
- *        [--resume PATH] [--save-dir D]
+ *        [--resume PATH] [--save-dir D] [--init-from PATH] [--bce]
  *        [--export-lancius PATH] [--lancius-rows N] [--verify-lancius]
  *
  * Data layout: corpus.hdr (FEAT=IN, OUT, NTRAIN, NVAL, NTEST) +
@@ -120,6 +128,7 @@ static int NORMALIZE = 1;
 static int INPAINT = 0;
 static int MASK_INPUT = 0;   /* conditional mode, hidden input coords folded */
 static int EXPORT_ONLY = 0;  /* load best.bin, export, do not train */
+static int OBJECTIVE_BCE = 0;/* BCE-with-logits over raw 0/1 targets */
 static int MASKC[64];
 static int NMASK = 0;
 static int is_masked(size_t k){ for(int i=0;i<NMASK;i++) if(MASKC[i]==(int)k) return 1; return 0; }
@@ -274,7 +283,8 @@ static void tgraph_build(model* m){
     lancius_node* h2=lancius_tanh(TG_FWD,lancius_add(TG_FWD,
         lancius_matmul(TG_FWD,h1,NW2),NB2));
     lancius_node* z3=lancius_add(TG_FWD,lancius_matmul(TG_FWD,h2,NW3),NB3);
-    NLOSS=lancius_mse(TG_FWD,z3,NT);
+    NLOSS=OBJECTIVE_BCE ? lancius_bce_with_logits(TG_FWD,z3,NT)
+                        : lancius_mse(TG_FWD,z3,NT);
     if(!h1||!h2||!z3||!NLOSS) die("loss");
     lancius_optimize_fusion(TG_FWD); /* fuse linear+act (clone decomposes) */
     TG = lancius_ir_autodiff(TG_FWD, NLOSS); if(!TG) die("autodiff");
@@ -398,6 +408,14 @@ static void fwd_norm(const model* m, const double* X, size_t n, double* Y){
 
 typedef struct { double mse, mae, within_tol; size_t n, elems; } cmet;
 
+static double sigmoid_out(double x){
+    if (x >= 0.0) { double e = exp(-x); return 1.0 / (1.0 + e); }
+    double e = exp(x); return e / (1.0 + e);
+}
+static double activate_out(double v){
+    return OBJECTIVE_BCE ? sigmoid_out(v) : v;
+}
+
 /* Evaluate creations on an already-normalized corpus split, in RAW
  * units (prediction and target both denormalized before comparing). */
 static void eval_create_norm(const model* m, const corpus* c,
@@ -421,7 +439,7 @@ static void eval_create_norm(const model* m, const corpus* c,
     free(Xmask);
     const double* T = (AUTOENCODE || INPAINT) ? c->X : c->Y;
     for (size_t i = 0; i < c->n*OUT; i++) {
-        double pred_raw = Yp[i]*sdY[i%OUT] + muY[i%OUT];
+        double pred_raw = activate_out(Yp[i])*sdY[i%OUT] + muY[i%OUT];
         double tgt_raw = T[i]*sdY[i%OUT] + muY[i%OUT];
         double err = pred_raw - tgt_raw;
         out->mse += err*err;
@@ -495,6 +513,35 @@ static int load_state(const char* path, model* m,
     if (fread(m->mb3,8,OUT,f)!=OUT) { fclose(f); return -1; }
     fclose(f);
     g_step=(size_t)st; *step=st; *best_mse=bm; rng_state=rs;
+    m->T_valid=0;   /* weights replaced: cached transposes are stale */
+    return 0;
+}
+
+/* Weight-only warm start: load params + normalization from a same-shape
+ * checkpoint, but leave optimizer moments, RNG, step and best_mse fresh. */
+static int load_init(const char* path, model* m,
+                     double* muX, double* sdX, double* muY, double* sdY){
+    FILE* f=fopen(path,"rb"); if(!f) return -1;
+    uint32_t magic=0; size_t dims[5];
+    if (fread(&magic,sizeof magic,1,f)!=1 || magic!=CKPT_MAGIC) { fclose(f); return -1; }
+    if (fread(dims,sizeof dims,1,f)!=1) { fclose(f); return -1; }
+    if (dims[1]!=OUT||dims[2]!=H1||dims[3]!=H2)
+        { fprintf(stderr,"FATAL: init-from dims mismatch: ckpt OUT=%zu H1=%zu H2=%zu "
+                          "vs requested OUT=%zu H1=%zu H2=%zu (IN=%zu ckpt IN=%zu)\n",
+                          dims[1],dims[2],dims[3],OUT,H1,H2,IN,dims[0]); exit(2); }
+    if (dims[0]!=IN)
+        { fprintf(stderr,"FATAL: init-from dims mismatch: ckpt IN=%zu vs requested IN=%zu\n",
+                          dims[0],IN); exit(2); }
+    long st; double bm; uint64_t rs;
+    if (fread(&st,sizeof st,1,f)!=1 || fread(&bm,sizeof bm,1,f)!=1 ||
+        fread(&rs,sizeof rs,1,f)!=1) { fclose(f); return -1; }
+    if (fread(muX,8,IN,f)!=IN || fread(sdX,8,IN,f)!=IN ||
+        fread(muY,8,OUT,f)!=OUT || fread(sdY,8,OUT,f)!=OUT) { fclose(f); return -1; }
+    if (fread(m->W1,8,IN*H1,f)!=IN*H1 || fread(m->b1,8,H1,f)!=H1 ||
+        fread(m->W2,8,H1*H2,f)!=H1*H2 || fread(m->b2,8,H2,f)!=H2 ||
+        fread(m->W3,8,H2*OUT,f)!=H2*OUT || fread(m->b3,8,OUT,f)!=OUT)
+        { fclose(f); return -1; }
+    fclose(f);
     m->T_valid=0;   /* weights replaced: cached transposes are stale */
     return 0;
 }
@@ -578,6 +625,7 @@ static int export_lancius(const model* m, const char* path, size_t rows,
     lancius_node* h1 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, Xuse, W1n), b1n));
     lancius_node* h2 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, h1, W2n), b2n));
     lancius_node* z3 = lancius_add(g, lancius_matmul(g, h2, W3n), b3n);
+    if (z3 && OBJECTIVE_BCE) z3 = lancius_sigmoid(g, z3);
     if (!h1 || !h2 || !z3) {
         lancius_graph_destroy(g); free(W1f);free(b1f);free(W3f);free(b3f); return -1;
     }
@@ -647,7 +695,7 @@ static int verify_lancius(const char* path, const model* m,
     free(Xn2);
     double worst = 0.0, worst_rel = 0.0;
     for (size_t i = 0; i < n*OUT; i++) {
-        double r = ref[i]*sdY[i%OUT] + muY[i%OUT];
+        double r = activate_out(ref[i])*sdY[i%OUT] + muY[i%OUT];
         double d = fabs(r - out->runtime_data[i]);
         double rel = d / (1.0 + fabs(r));
         if (d > worst) worst = d;
@@ -691,6 +739,7 @@ int main(int argc, char** argv){
     const char* dir = NULL;
     const char* export_path = NULL;
     const char* resume_path = NULL;
+    const char* init_from = NULL;
     const char* save_dir = ".";
     int do_verify_rt = 0;
     size_t lancius_rows = 1;
@@ -728,6 +777,8 @@ int main(int argc, char** argv){
         else if (!strcmp(argv[i], "--lancius-rows") && i+1 < argc) lancius_rows=(size_t)strtoul(argv[++i],NULL,10);
         else if (!strcmp(argv[i], "--verify-lancius")) do_verify_rt=1;
         else if (!strcmp(argv[i], "--resume") && i+1 < argc) resume_path=argv[++i];
+        else if (!strcmp(argv[i], "--init-from") && i+1 < argc) init_from=argv[++i];
+        else if (!strcmp(argv[i], "--bce")) OBJECTIVE_BCE=1;
         else if (!strcmp(argv[i], "--save-dir") && i+1 < argc) save_dir=argv[++i];
         else if (argv[i][0] != '-') {
             switch (nposarg++) {
@@ -747,14 +798,18 @@ int main(int argc, char** argv){
         "  [--warmup-frac f] [--tol f] [--autoencode] [--inpaint] [--inpaint-coords \"53,57,61\"]\n"
         "  [--mask-inputs \"53,57,61\"] [--no-normalize]\n"
         "  [--early-stop-patience N] [--early-stop-min-delta f]\n"
-        "  [--resume PATH] [--save-dir D]\n"
+        "  [--resume PATH] [--save-dir D] [--init-from PATH] [--bce]\n"
         "  [--export-lancius PATH] [--export-only] [--lancius-rows N] [--verify-lancius]\n"
         "\n"
-        "Creation trainer: IN -> H1 -> H2 -> OUT (linear), MSE loss.\n"
+        "Creation trainer: IN -> H1 -> H2 -> OUT (linear), MSE loss by default.\n"
+        "--bce switches to BCE-with-logits on raw 0/1 predicate targets.\n"
         "Trains models that CREATE outputs (conditional generation or\n"
         "autoencoding), unlike the judgement (classifier) trainers.\n");
         return 2;
     }
+    if (resume_path && init_from) die("--resume and --init-from are mutually exclusive");
+    if (OBJECTIVE_BCE && (AUTOENCODE || INPAINT))
+        die("--bce is for conditional predicate targets only (not autoencode/inpaint)");
     if (BATCH == 0 || EPOCHS <= 0 || H1 == 0 || H2 == 0) die("H1/H2/BATCH/EPOCHS must be positive");
     if (!isfinite(LR) || LR <= 0.0) die("--lr must be finite and > 0");
     if (!isfinite(LR_MIN_FRAC) || LR_MIN_FRAC < 0.0 || LR_MIN_FRAC > 1.0)
@@ -793,15 +848,21 @@ int main(int argc, char** argv){
     double* muY=xcalloc(OUT,8,"muY"); double* sdY=xcalloc(OUT,8,"sdY");
     long ckpt_step=0; double ckpt_best=INFINITY;
     int has_ckpt = 0;
+    int has_stats = 0;
     char ckpt_last[1024]; snprintf(ckpt_last,sizeof ckpt_last,"%s/last.bin",save_dir);
     if (resume_path) {
         if (load_state(resume_path, &m, muX, sdX, muY, sdY, &ckpt_step, &ckpt_best) != 0)
             die("resume: cannot load checkpoint");
-        has_ckpt = 1;
+        has_ckpt = 1; has_stats = 1;
         printf("resuming from %s (step=%ld best_mse=%.6g)\n", resume_path, ckpt_step, ckpt_best);
+    } else if (init_from) {
+        if (load_init(init_from, &m, muX, sdX, muY, sdY) != 0)
+            die("init-from: cannot load checkpoint");
+        has_stats = 1;
+        printf("initializing weights from %s (fresh optimizer/step)\n", init_from);
     } else if (fsize(ckpt_last) >= 0) {
         if (load_state(ckpt_last, &m, muX, sdX, muY, sdY, &ckpt_step, &ckpt_best) == 0) {
-            has_ckpt = 1;
+            has_ckpt = 1; has_stats = 1;
             printf("auto-resuming from %s (step=%ld best_mse=%.6g); "
                    "use a fresh --save-dir to train from scratch\n",
                    ckpt_last, ckpt_step, ckpt_best);
@@ -809,10 +870,14 @@ int main(int argc, char** argv){
             fprintf(stderr, "WARN: ignoring incompatible or unreadable %s\n", ckpt_last);
         }
     }
-    if (!has_ckpt) {
+    if (OBJECTIVE_BCE) {
+        for (size_t k = 0; k < OUT; k++) { muY[k]=0.0; sdY[k]=1.0; }
+    }
+    if (!has_stats) {
         if (NORMALIZE) {
             fit_stats(tr.X, tr.n, IN, muX, sdX);
             if (AUTOENCODE || INPAINT) { memcpy(muY, muX, OUT*sizeof(double)); memcpy(sdY, sdX, OUT*sizeof(double)); }
+            else if (OBJECTIVE_BCE) { for (size_t k = 0; k < OUT; k++) { muY[k]=0.0; sdY[k]=1.0; } }
             else fit_stats(tr.Y, tr.n, OUT, muY, sdY);
         } else {
             for (size_t k = 0; k < IN; k++) { muX[k]=0.0; sdX[k]=1.0; }
@@ -882,14 +947,16 @@ int main(int argc, char** argv){
     }
     printf("================================================================\n");
     printf("  Lancius CREATION trainer  %zu -> %zu -> %zu -> %zu (%s)\n"
-           "  (%.3fM params)  MSE objective, linear creation head\n"
+           "  (%.3fM params)  %s objective, linear creation head\n"
            "  schedule: steps/epoch=%zu total=%d (partial tail batch dropped)\n"
            "================================================================\n",
            IN, H1, H2, OUT,
            INPAINT ? "inpaint"
                    : (MASK_INPUT ? "conditional, masked inputs"
                                  : (AUTOENCODE ? "autoencode" : "conditional")),
-           (double)nparams()/1e6, steps_per_epoch, total_steps);
+           (double)nparams()/1e6,
+           OBJECTIVE_BCE ? "BCE-with-logits" : "MSE",
+           steps_per_epoch, total_steps);
 
     char path_best[1024], path_last[1024];
     snprintf(path_best,sizeof path_best,"%s/best.bin",save_dir);
@@ -979,7 +1046,7 @@ int main(int argc, char** argv){
         memset(&tm, 0, sizeof tm); tm.n = te.n; tm.elems = te.n*OUT;
         const double* T = (AUTOENCODE || INPAINT) ? te.X : te.Y;
         for (size_t i = 0; i < te.n*OUT; i++) {
-            double pred_raw = Yp[i]*sdY[i%OUT] + muY[i%OUT];
+            double pred_raw = activate_out(Yp[i])*sdY[i%OUT] + muY[i%OUT];
             double tgt_raw = T[i]*sdY[i%OUT] + muY[i%OUT];
             double err = pred_raw - tgt_raw;
             tm.mse += err*err; tm.mae += fabs(err);
@@ -993,7 +1060,7 @@ int main(int argc, char** argv){
                 printf(" %.4f", T[r*OUT+c]*sdY[c] + muY[c]);
             printf("  created:");
             for (size_t c = 0; c < OUT; c++)
-                printf(" %.4f", Yp[r*OUT+c]*sdY[c] + muY[c]);
+                printf(" %.4f", activate_out(Yp[r*OUT+c])*sdY[c] + muY[c]);
             printf("\n");
         }
         free(Yp);

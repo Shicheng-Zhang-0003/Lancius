@@ -41,6 +41,31 @@ CONTENT_META = os.path.join(REPO, "generation_2", "2MC", "2MC1",
                             "corpus_content", "meta.json")
 
 
+def _sigmoid(z):
+    out = np.empty_like(z, dtype=np.float64)
+    pos = z >= 0
+    out[pos] = 1.0 / (1.0 + np.exp(-z[pos]))
+    ez = np.exp(z[~pos])
+    out[~pos] = ez / (1.0 + ez)
+    return out
+
+
+def _finish_pred(pred, bce):
+    return _sigmoid(pred) if bce else pred
+
+
+def _rows_with_pred(X, pred, bce, thresholds):
+    rows = X.copy()
+    if bce:
+        pred = _sigmoid(pred)
+    if thresholds is None:
+        rows[:, PRED] = pred
+    else:
+        rows[:, PRED] = (pred >= np.asarray(thresholds,
+                                            dtype=np.float64)).astype(float)
+    return rows
+
+
 def find_corpus(family: str, explicit: str | None):
     if explicit:
         return explicit
@@ -54,7 +79,18 @@ def main() -> int:
     ap.add_argument("--corpus", default=None)
     ap.add_argument("--ckpt", default=None)
     ap.add_argument("--out-json", default=None)
+    ap.add_argument("--bce", action="store_true",
+                    help="checkpoint stores logits; apply sigmoid to predictions")
+    ap.add_argument("--thresholds", default=None,
+                    help="comma-separated t53,t57,t61 decision thresholds "
+                         "(default: raw continuity, oracle threshold 0.5)")
     args = ap.parse_args()
+    thresholds = None
+    if args.thresholds:
+        thresholds = [float(x) for x in args.thresholds.split(",")]
+        if len(thresholds) != 3:
+            print("FAIL: --thresholds expects 3 comma-separated values")
+            return 2
     corpus = find_corpus(args.family, args.corpus)
     if args.ckpt is None:
         args.ckpt = os.path.join(BASE, f"training_create_2mc2_"
@@ -75,14 +111,15 @@ def main() -> int:
     S = np.fromfile(os.path.join(corpus, "test.S.bin"), dtype=np.int32)
     meta = json.load(open(os.path.join(corpus, "meta.json")))
     rng = np.random.default_rng(2026)
-    pred = create_pred(model, X)
-    rows = X.copy()
-    rows[:, PRED] = pred
+    raw_pred = create_pred(model, X)
+    pred = _finish_pred(raw_pred, args.bce)
+    rows = _rows_with_pred(X, raw_pred, args.bce, thresholds)
     P = oracle_labels(rows)
     agree, bacc, fv = metrics(L, rows)
     pmse = float(np.mean((pred - Y) ** 2))
     mae = float(np.mean(np.abs(pred - Y)))
-    pacc = [float(np.mean((pred[:, i] >= 0.5) == (Y[:, i] >= 0.5)))
+    th = ([0.5, 0.5, 0.5] if thresholds is None else thresholds)
+    pacc = [float(np.mean((pred[:, i] >= th[i]) == (Y[:, i] >= 0.5)))
             for i in range(3)]
     l1 = L == 1
     l1rec = float(np.mean(P[l1] == 1)) if l1.any() else float("nan")
@@ -109,7 +146,7 @@ def main() -> int:
     controls = {}
     for name, Xi in (("content_permuted", Xp), ("content_zeroed", Xz),
                      ("context_permuted", Xc)):
-        ri = X.copy(); ri[:, PRED] = create_pred(model, Xi)
+        ri = _rows_with_pred(Xi, create_pred(model, Xi), args.bce, thresholds)
         _ag, ba, fvi = metrics(L, ri)
         controls[name] = {"balanced_acc": ba, "false_valid": fvi,
                           "agreement": _ag}
@@ -155,6 +192,8 @@ def main() -> int:
         "pred_acc": pacc,
         "oracle_agreement": agree, "balanced_acc": bacc,
         "false_valid": fv, "label1_recall": l1rec,
+        "bce": bool(args.bce),
+        "thresholds": thresholds,
         "label1_n": l1n, "label1_created": l1created,
         "true_hist": np.bincount(L, minlength=5).tolist(),
         "created_hist": np.bincount(P, minlength=5).tolist(),
