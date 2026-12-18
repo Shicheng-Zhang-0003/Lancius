@@ -2,18 +2,20 @@
 
 Status: **proposed (2026-12-17), revised 2026-12-17**. This is the
 architecture proposal; `README.md` is the canonical staged execution plan
-and status. Nothing here is implemented in `train_create` yet.
+and status. The P3 decision-head and calibration pieces have since been
+implemented and A/B-tested; the shared-trunk/distillation pieces remain
+proposed.
 
 Implementation status (2026-12-17):
 
 | Item | State |
 |---|---|
-| 1. Decision-aligned BCE head | **Not implemented** (`train_create` is MSE + linear head; `lancius_bce_with_logits` exists in the loss library, used by `train_create_judge`) |
-| 2. Shared trunk + per-family heads | **Not implemented** (no trunk/head option in the trainer) |
+| 1. Decision-aligned BCE head | **Implemented `train_create --bce`** (sigmoid folded into export; checkpoint raw logits) and A/B-tested against pooled-small MSE. BCE improved ECE but lost bacc/false-valid/label-1 recall; MSE kept as the baseline. |
+| 2. Shared trunk + per-family heads | **Not implemented** (no trunk/head option in the trainer). Weight-only `--init-from` initialization/fine-tune was added and tied the pooled-small model with no consistent gain. |
 | 3. Distill / self-train / hard negatives | **Not implemented**; self-training also needs a candidate generator |
 | 4. Hard-negative mining | **Not implemented** |
 | 5. Seed ensemble | **Not implemented** |
-| 6. Calibration output | **Not implemented** |
+| 6. Calibration output | **Implemented** in `scripts/calibrate_creation_2mc2_pred.py` (val-only three-threshold tuning, reliability table + ECE/log-loss); also `--thresholds` in the evaluator. |
 
 The 2026-12-17 `models_algebra` pilot used the old 29.66M MSE head on the
 algebra slice, ran 5/20 epochs and was stopped; it is not a test of this

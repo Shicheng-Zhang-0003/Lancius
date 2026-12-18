@@ -17,13 +17,31 @@ Status (2026-12-17):
   the fixed 20 epochs and evaluated with the new
   `scripts/eval_creation_2mc2_pred.py`. All four are below the 2MC1 pooled
   baseline on bacc / false-valid / label-1 recall; no model passes the
-  promotion gates and none is promoted. Details below.
+  promotion gates. Details below.
+- **P2 pooled-small baseline passes gates on four large families** — one
+  1.647M `65->1024->1536->3` model trained on the pooled predicate corpus
+  for 20 epochs (best step 4408) beats the 2MC1 pooled baseline on bacc,
+  false-valid and label-1 recall for algebra, calculus, linear_algebra and
+  number_theory, and passes the fixed gates + full stress (23/23) with
+  export maxrel `1.989e-15`. Geometry ties the saturated 2MC1 baseline
+  (1.0/0/1.0) so the `+0.01` label-1 recall margin is unreachable there; no
+  downstream 2MC4 promotion is claimed.
+- **P2/P3 improvement experiments (2026-12-17)** — warm restarts improve
+  the scratch family models but still lose to the pooled-small baseline;
+  weight-only fine-tuning from pooled-small (`--init-from`) ties it with no
+  consistent gain; val-only threshold calibration improves all scratch
+  models and lowers pooled-small false-valid; BCE-with-logits (`--bce`)
+  improves ECE but loses discrimination to MSE, so MSE remains the
+  baseline. Details below.
 - **Creation folded from the removed 2MC3 phase** — exact rational
   `poly_vector_create` task lives under [`creation/`](creation/): raw
   pure-model head 4/834 test accepted, decoder-enabled factor head
   834/834 checker accepted (with caveats), parser parity 20/20. No
   promotion claim.
-- **No promoted family model and no evaluable claim yet.**
+- **No family model wired downstream; creation remains advisory.** The
+  pooled-small model is the P2 gate-passing baseline candidate on the four
+  large families; probability/combinatorics/logic still have no test rows
+  and geometry is a thin saturated tie.
 
 Canonical documents: this README is the execution plan and status;
 [`DESIGN.md`](DESIGN.md) is the architecture proposal (decision-aligned head,
@@ -211,35 +229,127 @@ What this records honestly:
   the baseline above. Geometry remains thin/1-test-algo; probability,
   combinatorics and logic still have no test rows.
 
-### P3 — Decision head A/B (after P2 baselines)
+**Pooled-small baseline (2026-12-17, gate-passing on four large families).**
+One `65 -> 1024 -> 1536 -> 3` model (1,646,595 params) trained on the pooled
+`2MC1/corpus_create_pred` split (train 59,622 / val 10,516 / test 10,733),
+`--mask-inputs 53,57,61 --seed 20261217 --lr 0.02`, batch 256, full 20
+epochs; best step 4408 (val MSE 0.00608432). Export
+`models/create_2mc2_pooled_small.lancius` verifies maxrel `1.989e-15`.
+Overall pooled test (n=10,733): predMSE 0.00539, oracle agreement 0.995,
+bacc **0.996**, false-valid 0.007, label-1 recall **0.979**, created hist
+`[2299, 979, 2113, 888, 4454]`. Per-family default metrics:
 
-- Wire a BCE-with-logits head (`lancius_bce_with_logits` already exists
-  and is audited; `train_create` is MSE-only today) or reuse a five-class
-  classifier path. The 2MC1 five-class corpus `corpus_content_masked` is
-  available for this A/B.
-- Three logits with sigmoid thresholds calibrated on val, or a 5-class
-  softmax head; report reliability/ECE as well as the contract metrics.
-- A/B against the P2 MSE model on the same splits and seeds before changing
-  the pooled or per-family objective.
+| family | n | 2MC1 pooled bacc / fv / l1rec | pooled-small bacc / fv / l1rec | content drop | per-algo worst (n>=100) | stress | verdict |
+|---|---:|---|---|---:|---|---|---|
+| algebra | 2501 | 0.9932 / 0.0136 / 0.9340 | **0.9957 / 0.0086 / 0.9575** | 0.1604 | `partial_fractions` bacc 0.9647, l1rec 0.625 | 23/23 | **pass** (all gates) |
+| calculus | 3382 | 0.9880 / 0.0239 / 0.8865 | **0.9928 / 0.0137 / 0.9681** | 0.1583 | `second_derivative` bacc 0.9767, l1rec 1.0 | 23/23 | **pass** (all gates) |
+| linear_algebra | 2031 | 0.9919 / 0.0162 / 0.9487 | **0.9984 / 0.0032 / 0.9957** | 0.1949 | `scalar_mult` bacc 0.9925, l1rec 0.976 | 23/23 | **pass** (all gates) |
+| number_theory | 2039 | 0.9972 / 0.0056 / 0.9657 | **0.9996 / 0.0008 / 0.9902** | 0.2160 | `chinese_remainder` bacc 0.9978, l1rec 0.889 | 23/23 | **pass** (all gates) |
+| geometry | 780 | 1.0000 / 0.0000 / 1.0000 | **1.0000 / 0.0000 / 1.0000** | 0.2115 | `circle_circumference` bacc 1.0000, l1rec 1.0 | 23/23 | saturated tie (recall margin unreachable) |
+
+Controls for the four large families (content-permuted / content-zeroed /
+context-permuted bacc): algebra 0.8353 / 0.8814 / 0.5952, calculus 0.8345 /
+0.8858 / 0.5973, linear_algebra 0.8034 / 0.8529 / 0.6156, number_theory
+0.7836 / 0.8516 / 0.6253; geometry 0.7885 / 0.8542 / 0.6410. Stress battery
+`scripts/stress_creation_2mc2_pred.py` passes 23/23 on all five slices
+(determinism, controls, noise/zeroing, OOD finite, label distribution,
+sparse parity, per-algo floor, export forward/scrambling/NaN-Inf invariance).
+All fixed gates therefore pass on the four large evaluable families; no
+downstream use is claimed and geometry remains a thin tie.
+
+**Warm restarts (2026-12-17, negative vs pooled).** Resuming the four
+scratch `small` checkpoints (`--resume last.bin`, 20 additional epochs to
+total 40, same seed/lr; best steps algebra 2680, calculus 1760,
+linear_algebra 1209, number_theory 2030) improves every scratch model,
+confirming undertraining, but none reaches the pooled baseline gates:
+
+| family | scratch default bacc / fv / l1rec | warm-r2 default bacc / fv / l1rec | warm-r2 calibrated th; bacc / fv / l1rec | verdict |
+|---|---|---|---|---|
+| algebra | 0.9817 / 0.0366 / 0.8915 | 0.9918 / 0.0165 / 0.9245 | `0.48,0.40,0.78`; 0.9961 / 0.0079 / 0.9340 | fail l1rec margin |
+| calculus | 0.9499 / 0.0967 / 0.6489 | 0.9618 / 0.0595 / 0.7908 | `0.54,0.18,0.72`; 0.9705 / 0.0209 / 0.8865 | fail (below pooled) |
+| linear_algebra | 0.9212 / 0.1575 / 0.5256 | 0.9422 / 0.1155 / 0.7094 | `0.62,0.44,0.68`; 0.9651 / 0.0396 / 0.9145 | fail (below pooled) |
+| number_theory | 0.9605 / 0.0637 / 0.8039 | 0.9742 / 0.0350 / 0.9216 | `0.62,0.10,0.68`; 0.9674 / 0.0127 / 0.9902 | fail (below pooled) |
+
+Exports verify maxrel `1.512e-15`–`2.522e-15`; no warm-restart model is
+promoted.
+
+**Weight-only fine-tune from pooled-small (2026-12-17, tie/no gain).** The
+new `train_create --init-from PATH` loads only weights and normalization
+statistics into a fresh optimizer/step. Fine-tuning each family slice from
+the pooled-small `best.bin` (`--lr 0.005`, 20 epochs) gives default results
+equal to pooled-small and only threshold-level calibrated moves:
+algebra `0.9957/0.0086/0.9575` (cal `0.9971/0.0057/0.9811`), calculus
+`0.9930/0.0132/0.9681` (cal `0.9956/0.0081/0.9787`), linear_algebra
+`0.9984/0.0032/0.9957` (cal unchanged), number_theory
+`0.9996/0.0008/0.9902` (cal `1.0000/0.0000/0.9902`). Test ECE is
+0.0111–0.0193 (slightly below pooled-small 0.0124–0.0202), but there is no
+consistent discrimination gain and no new gate pass; record as a null
+result and keep the pooled-small model as the simpler baseline. Exports
+verify maxrel `1.878e-15`–`2.925e-15`.
+
+### P3 — Decision head A/B and calibration (2026-12-17)
+
+- Added `scripts/calibrate_creation_2mc2_pred.py`: tunes the three
+  decision thresholds on the family **val** split only (coordinate
+  descent maximizing balanced accuracy, then lowering false-valid and
+  preserving label-1 recall), reports val/test default vs calibrated and
+  probability reliability/ECE + clipped log-loss. `eval_creation_2mc2_pred.py`
+  accepts `--bce` and `--thresholds`, and the 2MC1 pooled evaluator accepts
+  `--bce`.
+- Pooled-small val calibration (default -> calibrated test):
+  algebra (`0.42,0.24,0.78`) `0.9957/0.0086/0.9575` ->
+  `0.9986/0.0029/0.9623`, test ECE 0.0124;
+  calculus (`0.50,0.50,0.68`) `0.9928/0.0137/0.9681` ->
+  `0.9956/0.0081/0.9716`, ECE 0.0129;
+  linear_algebra (`0.56,0.50,0.50`) unchanged `0.9984/0.0032/0.9957`,
+  ECE 0.0202;
+  number_theory (`0.50,0.50,0.68`) `0.9996/0.0008/0.9902` ->
+  `1.0000/0.0000/0.9902`, ECE 0.0174. Calibration never harms pooled-small
+  test metrics; it lowers false-valid for algebra/calculus/number_theory.
+- Scratch small-family calibration improves bacc vs default — algebra
+  0.9817 -> 0.9952, calculus 0.9499 -> 0.9673, linear_algebra 0.9212 ->
+  0.9403, number_theory 0.9605 -> 0.9557 (l1rec 0.8039 -> 0.9265) — but all
+  remain below pooled-small on at least bacc, false-valid or label-1 recall;
+  none is promoted.
+- Implemented `train_create --bce`: `lancius_bce_with_logits` over the
+  three predicate targets with sigmoid folded into the exported graph
+  (checkpoint stays raw logits). A/B on the pooled corpus with the same
+  shape, seed, lr, batch and 20 epochs (best step 4176; export maxrel
+  `1.452e-17`; stress 23/23 on all five slices):
+
+| family | MSE default bacc/fv/l1rec | BCE default bacc/fv/l1rec | MSE calibrated | BCE calibrated | BCE test ECE (MSE) |
+|---|---|---|---|---|---|
+| algebra | 0.9957 / 0.0086 / 0.9575 | 0.9939 / 0.0122 / 0.9340 | 0.9986 / 0.0029 / 0.9623 | 0.9953 / 0.0057 / 0.9811 | 0.0085 (0.0124) |
+| calculus | 0.9928 / 0.0137 / 0.9681 | 0.9882 / 0.0229 / 0.9043 | 0.9956 / 0.0081 / 0.9716 | 0.9945 / 0.0081 / 0.9716 | 0.0095 (0.0129) |
+| linear_algebra | 0.9984 / 0.0032 / 0.9957 | 0.9937 / 0.0113 / 0.9658 | 0.9984 / 0.0032 / 0.9957 | 0.9978 / 0.0032 / 0.9872 | 0.0125 (0.0202) |
+| number_theory | 0.9996 / 0.0008 / 0.9902 | 0.9982 / 0.0024 / 0.9804 | 1.0000 / 0.0000 / 0.9902 | 0.9941 / 0.0016 / 0.9804 | 0.0103 (0.0174) |
+
+BCE gives better ECE (and similar log-loss) but loses bacc, false-valid and
+label-1 recall to MSE at the same budget; BCE calibrated beats MSE
+calibrated only on algebra label-1 recall while losing bacc/false-valid.
+The A/B keeps MSE as the pooled baseline. Geometry remains the saturated
+1.0/0/1.0 tie under both objectives.
 
 ### P4 — Shared trunk, family heads, distillation (only on P2/P3 evidence)
 
 As in [`DESIGN.md`](DESIGN.md): one trunk plus small per-family heads keyed
 by the family embedding, initialized/distilled from the pooled 2MC1 model.
-Hard-negative mining uses the exact checker to build easier-to-confuse
-predicate flips from existing rows. **Rejection sampling / self-training
-requires a candidate generator that proposes new claims; the fixed I7
-corpus cannot supply that by itself — specify the generator before
-promising this round.** Seed ensembles (3–5) are compared with their best
-member; report the spread.
-
-Nothing in P3/P4 is implemented yet; do not describe it as landed.
+`--init-from` plus per-family fine-tune is available as the simpler
+weight-only warm-start baseline above, but a shared trunk/head trainer,
+hard-negative mining, distillation or a seed ensemble is still not
+implemented. **Rejection sampling / self-training requires a candidate
+generator that proposes new claims; the fixed I7 corpus cannot supply that
+by itself — specify the generator before promising this round.** Seed
+ensembles (3–5) are compared with their best member; report the spread.
 
 ### P5 — Evaluation, stress, promotion
 
-Reuse `2MC1/scripts/eval_creation_2mc1_pred.py` and
-`stress_creation_2mc1_pred.py` parameterized by family/corpus/checkpoint/
-export, or add `scripts/eval_creation_2mc2_*.py` (planned).
+`scripts/eval_creation_2mc2_pred.py` (per-family contract report with
+controls/per-algo worst cases, `--bce`/`--thresholds`),
+`scripts/calibrate_creation_2mc2_pred.py` (val-only threshold calibration +
+ECE/reliability) and `scripts/stress_creation_2mc2_pred.py` (23-check stress
+battery including exported-graph masked invariance) are implemented and
+were run on the pooled-small MSE and BCE baselines.
 
 Per-family stress minimum: finite metrics; bacc/false-valid gates; label-1
 producible where the class exists in test; determinism + reload; content
@@ -292,8 +402,12 @@ caveats.
 1. Prepare and audit per-family slices (done for 5 families); plan corpus v2
    for the 4 thin/absent families.
 2. Run the P2 right-sized baselines on the four evaluable large families,
-   one at a time, with logs; evaluate and stress each.
-3. A/B the decision head (P3) on the pooled corpus.
+   one at a time, with logs; evaluate and stress each (done: scratch small
+   negative; pooled-small passes gates on four large families; warm
+   restarts and weight-only fine-tune recorded).
+3. A/B the decision head (P3) on the pooled corpus (done: threshold
+   calibration implemented; BCE improves ECE but not discrimination, so
+   MSE stays the baseline).
 4. Only then build the shared-trunk/family-head trainer (P4) and re-evaluate.
 5. Update `../README.md` roster and `MATHEMATICS` status with evidence.
 
@@ -302,17 +416,23 @@ caveats.
 ```
 generation_2/2MC/2MC2/
   README.md                            # this plan + status
-  DESIGN.md                            # architecture proposal (not implemented)
+  DESIGN.md                            # architecture proposal + implementation status
   EVAL_CONTRACT.md                     # frozen P0 report schema
   scripts/
     prepare_family_pred_corpus_2mc2.py # family slices + meta/L/A/S (works)
     run_families.sh                    # fixed queue; DRY_RUN=1 supported
-    eval_creation_2mc2_pred.py         # per-family contract evaluator
+    eval_creation_2mc2_pred.py         # per-family contract evaluator (+--bce/--thresholds)
+    calibrate_creation_2mc2_pred.py    # val-only threshold calibration + ECE
+    stress_creation_2mc2_pred.py       # 23-check family stress/export battery
   creation/                            # folded former 2MC3 rational creation task
     README.md                          # task contract, splits, results
     scripts/                           # corpus, evaluator, stress, parity check
   corpus_family_<id>_<name>/           # gitignored; generated slices
   training_create_2mc2_<family>_small/ # gitignored; small-tier checkpoints
+  training_create_2mc2_pooled_small/   # gitignored; pooled-small baseline
+  training_create_2mc2_<family>_small_r2/   # gitignored; warm-restart runs
+  training_create_2mc2_<family>_finetune/   # gitignored; --init-from runs
+  training_create_2mc2_pooled_small_bce/    # gitignored; BCE A/B run
   models/                              # gitignored; generated exports
   models_algebra/                      # gitignored pilot (5/20 epochs only)
   training_algebra.log                 # pilot log (untracked)
@@ -355,3 +475,9 @@ environment overrides; the current defaults are the P2 large tier
   `creation/` as the rational `poly_vector_create` task; 2MC3
   phase removed; parser Python/C fixes + parity; exact checker results
   recorded (no promotion).
+- 2026-12-17 (later): selected P2/P3 improvement tracks run:
+  pooled-small `65->1024->1536->3` baseline passes fixed gates + 23/23
+  stress on four large families (geometry saturated tie); warm restarts
+  improve scratch but lose to pooled; `--init-from` fine-tune ties pooled;
+  val calibration + ECE/reliability implemented; `--bce` A/B improves ECE
+  but loses discrimination, so MSE remains; no downstream promotion.
