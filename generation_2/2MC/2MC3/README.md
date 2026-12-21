@@ -395,3 +395,28 @@ Honest limit: the policy learns to imitate and vary symbolic constructions;
 it does not learn the arithmetic itself, and the seed program is
 tool-assisted. The 0.49 wild acceptance is real exact-checker acceptance,
 not a decoder-injected root.
+
+### Stopping analysis: SPRT and conformal (2026-12-21)
+
+Post-hoc on fresh 16-sample runs of the library policy (`sp = 0.5`, `p1 =
+0.8`, `alpha = 0.05`, `beta = 0.1`; conformal cap `K` = first-accept quantile
+at `1-alpha` on val):
+
+| split | fixed solved | SPRT mean n | SPRT solved | SPRT false-neg | conformal K | conformal mean n | missed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| val | 1.000 | 8.76 | 1.000 | 0 | 2 | 1.10 | 1 |
+| test_interp | 1.000 | 9.14 | 0.956 | 7 | 2 | 1.06 | 3 |
+| test_wild | 0.853 | 8.26 | 0.588 | 54 | 7 | 2.53 | 8 |
+
+Both schemes roughly halve or better the checker calls, but both pay in false
+negatives, and the cost explodes off-distribution: SPRT drops wild solved
+rate to 0.588 (54 prompts lost) and the conformal cap calibrated on val
+(K=2) misses 8 wild prompts. This is the honest stopping trade-off: with a
+stochastic policy that solves some prompts rarely, no sequential test can
+save compute without a controlled miss rate, and val-calibrated conformal
+coverage does not transfer to the wild split. A conservative `p1` or a
+per-family cap would trade samples back for misses.
+
+Fisher note: the trainer's optimizer already applies the diagonal empirical
+Fisher preconditioner through Adam/AdamW's second moment; a full-matrix
+Fisher/K-FAC step is the remaining piece and is not implemented.
