@@ -420,3 +420,30 @@ per-family cap would trade samples back for misses.
 Fisher note: the trainer's optimizer already applies the diagonal empirical
 Fisher preconditioner through Adam/AdamW's second moment; a full-matrix
 Fisher/K-FAC step is the remaining piece and is not implemented.
+
+## M7 scale-equivariant representation (2026-12-21)
+
+The root condition is invariant under the joint action
+
+```
+t0 -> lambda*t0,   (a, b, c) -> (a, lambda*b, lambda^2*c)
+=> a*t0^2, b*t0, c are invariant monomials
+```
+
+`scripts/scale_equivariant.py` compares a raw-scale MLP with a log-polar
+(signed-log) canonicalization of those monomials and of the residual target,
+then repairs `c' = c - r_hat` and lets the exact checker decide:
+
+| representation | train residual MSE | wild repair acceptance | unique |
+|---|---:|---:|---:|
+| raw-scale MLP (M3 baseline) | 1.25680 | **0.000** | 0.00 |
+| log-polar MLP | **0.00011** | **0.000** | 0.00 |
+
+The equivariant coordinate improves the regression error by four orders of
+magnitude, confirming that signed-log canonicalization is the right
+representation for scale extrapolation. It still repairs nothing: exact
+acceptance requires exact residual cancellation, and any finite-precision
+predictor leaves a nonzero residual. This is the same lesson as M3 from the
+other side: equivariance fixes *approximation*, but exactness has to be a
+symbolic correction step, not a learned representation. The log-polar model
+is therefore a useful proposal/ranking prior, not an acceptor.
