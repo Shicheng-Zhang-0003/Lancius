@@ -40,6 +40,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import wild_common as W  # noqa: E402
 
+FE = W.C.FE
+
 
 # ---- terms -----------------------------------------------------------------
 # ('v',)            the variable t
@@ -57,11 +59,11 @@ def size(t):
 
 def subterms(t):
     yield t
-    if t[0] in ("add", "mul", "pow2"):
-        for a in t[1:]:
-            yield from subterms(a)
-    elif t[0] == "lib":
+    if t[0] == "lib":
         for a in t[2:]:
+            yield from subterms(a)
+    elif t[0] not in ("v", "c", "h"):
+        for a in t[1:]:
             yield from subterms(a)
 
 
@@ -78,9 +80,40 @@ def render(t):
         return f"({render(t[1])} * {render(t[2])})"
     if t[0] == "pow2":
         return f"({render(t[1])})^2"
+    if t[0] == "sqrt":
+        return f"sqrt({render(t[1])})"
+    if t[0] == "neg":
+        return f"(-{render(t[1])})"
+    if t[0] == "sub":
+        return f"({render(t[1])} - {render(t[2])})"
+    if t[0] == "div":
+        return f"({render(t[1])} / {render(t[2])})"
     if t[0] == "lib":
         return f"{t[1]}({', '.join(render(a) for a in t[2:])})"
     raise ValueError(t)
+
+
+def polyzero_program(task):
+    """Program for a common root via the quadratic formula on component 0."""
+    params, acc = None, None
+    prompt = task["prompt"]
+    params = FE.parse_params_from_problem(prompt, "poly_vector_zero")
+    steps = FE._steps_polyvec(params)
+    acc = FE.acceptable_final_values("poly_vector_zero", steps, prompt)
+    a, b, c = params["comps"][0]
+    disc = b * b - 4 * a * c
+    sq = FE._sqrtq(disc) if disc >= 0 else None
+    if sq is None:
+        return None
+    r_plus = (-b + sq) / (2 * a)
+    sign = 1 if r_plus in acc else -1
+    A, B, C = ("c", F(a)), ("c", F(b)), ("c", F(c))
+    four = ("c", F(4))
+    disc_t = ("sub", ("pow2", B), ("mul", four, ("mul", A, C)))
+    root = ("div", ("add", ("neg", B),
+                    ("mul", ("c", F(sign)), ("sqrt", disc_t))),
+            ("mul", ("c", F(2)), A))
+    return root
 
 
 def task_program(task):
@@ -102,7 +135,8 @@ def anti_unify(a, b, memo=None):
     if a == b:
         memo[key] = a
         return a
-    if a[0] == b[0] and a[0] in ("add", "mul", "pow2"):
+    if (a[0] == b[0] and a[0] not in ("v", "c", "h")
+            and len(a) == len(b) and a[0] != "lib"):
         res = (a[0],) + tuple(anti_unify(x, y, memo)
                              for x, y in zip(a[1:], b[1:]))
     elif a[0] == "lib" and b[0] == "lib" and a[1] == b[1] \
@@ -161,12 +195,12 @@ def rewrite(term, template, name):
     b = match(template, term)
     if b is not None:
         return ("lib", name) + tuple(b[h] for h in holes(template))
-    if term[0] in ("add", "mul", "pow2"):
-        return (term[0],) + tuple(rewrite(a, template, name)
-                                 for a in term[1:])
     if term[0] == "lib":
         return (term[0], term[1]) + tuple(rewrite(a, template, name)
                                          for a in term[2:])
+    if term[0] not in ("v", "c", "h"):
+        return (term[0],) + tuple(rewrite(a, template, name)
+                                 for a in term[1:])
     return term
 
 
@@ -220,17 +254,31 @@ def main() -> int:
     ap.add_argument("--pairs", type=int, default=400)
     ap.add_argument("--lam", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--grammar", default="polyvec",
+                    choices=("polyvec", "polyzero"))
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
-    tasks = [t for t in W.build_tasks() if t["split"] in
-             ("train", "val", "test_interp", "test_wild") and t.get("t0")]
-    train_tasks = [t for t in tasks if t["split"] == "train"]
-    hold_tasks = [t for t in tasks if t["split"] in
-                  ("test_interp", "test_wild")]
-    train_progs = [task_program(t)[0] for t in train_tasks] + \
-                  [task_program(t)[1] for t in train_tasks]
-    hold_progs = [task_program(t)[0] for t in hold_tasks] + \
-                 [task_program(t)[1] for t in hold_tasks]
+    if args.grammar == "polyzero":
+        import wild_polyzero as PZ
+        tasks = [t for t in PZ.build_tasks()
+                 if t["split"] in ("train", "val", "test_interp",
+                                   "test_wild")]
+        prog = polyzero_program
+        train_progs = [p for t in tasks if t["split"] == "train"
+                       for p in [prog(t)] if p is not None]
+        hold_progs = [p for t in tasks if t["split"] in
+                      ("test_interp", "test_wild")
+                      for p in [prog(t)] if p is not None]
+    else:
+        tasks = [t for t in W.build_tasks() if t["split"] in
+                 ("train", "val", "test_interp", "test_wild") and t.get("t0")]
+        train_tasks = [t for t in tasks if t["split"] == "train"]
+        hold_tasks = [t for t in tasks if t["split"] in
+                      ("test_interp", "test_wild")]
+        train_progs = [task_program(t)[0] for t in train_tasks] + \
+                      [task_program(t)[1] for t in train_tasks]
+        hold_progs = [task_program(t)[0] for t in hold_tasks] + \
+                     [task_program(t)[1] for t in hold_tasks]
     base_train = dl(train_progs, [], args.lam)
     base_hold = dl(hold_progs, [], args.lam)
     print(f"train programs={len(train_progs)} DL={base_train:.1f} | "
