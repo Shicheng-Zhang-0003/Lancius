@@ -1,0 +1,126 @@
+# 2MC3 - wild, on-the-fly creation
+
+Status: **scoped (2026-12-20), not started**. `2MC2` recreates calibrated
+predicate rows and scores fixed-corpus witnesses; 2MC3 is the phase where
+the model has to *construct* a valid object for a prompt it has never seen,
+with the exact checker as the only acceptance oracle. Nothing here is
+implemented yet; this file is the contract to build against.
+
+## Why 2MC3 is not 2MC2
+
+2MC2 measures how well a model recreates the three masked predicate
+coordinates (53/57/61) of an existing row, or how well a decoder expands a
+factor form on a fixed grid. Both are *recognition* tasks: the answer is
+already implicit in the row or the prompt root. 2MC3 asks for a witness:
+
+```
+prompt  ->  parse to a typed task spec  ->  propose candidates
+        ->  exact checker accept/reject  ->  rank/repair  ->  emit witness
+```
+
+The model never decides acceptance. It proposes, ranks and repairs; the
+checker accepts. Success is measured by exact-checker acceptance of
+*novel* witnesses, not by oracle agreement with a stored label.
+
+## Definitions
+
+- **Wild prompt**: natural-language or structured instruction whose
+  phrasing template, denominator/magnitude range, or grammar combination
+  was not in training. Irrational/unsupported prompts must fail closed.
+- **True creation**: the pipeline emits at least one witness the exact
+  checker accepts, and the witness was produced by search/generation, not
+  by copying a canonical row. Report distinct valid witnesses per prompt,
+  not just the first hit.
+- **Tool-assisted vs pure-model**: any symbolic step (exact expansion,
+  grammar enumeration, residual solving) must be declared. A result that
+  uses the prompt root or a symbolic solver is reported separately from a
+  raw neural proposal, exactly as 2MC2 reports factor vs raw heads.
+- **False accept**: a witness emitted as valid that the checker rejects.
+  This must be structurally impossible (checker gates emission); any
+  occurrence is a bug, not a metric.
+
+## Scope of v0
+
+- Grammar: the existing rational `poly_vector_create` checker
+  (`2MC2/creation/`) as the first task, since its checker, parser and
+  corpus already exist and are audited.
+- Second grammar after v0: one more exact construction checker from
+  `tools/prm/algos.py` (e.g. prescribed-root or system-solve), chosen only
+  when its checker is already exact and its witness space is non-trivial.
+- The generator may be: grammar enumeration + learned proposal over
+  integer grids, beam search with a learned value head, or iterative
+  repair from checker residuals. The proposal/value/repair heads are the
+  trainable part; the checker is not.
+- No autoregressive token head in v0 unless the proposal ablation shows
+  the structured search is the bottleneck.
+
+## Splits and leakage
+
+Group-wise by instance parameters and phrasing template, never row-random:
+
+| split | rule |
+|---|---|
+| train | seen denominators/magnitudes, seen phrasing templates |
+| val | held-out parameter groups, seen templates |
+| test_interp | unseen denominators / magnitudes, seen templates |
+| test_wild | unseen phrasing templates and/or unseen grammar combinations |
+| test_adversarial | near-miss prompts (distinct bit flipped, off-by-one t0, unsupported forms) |
+
+No parameter set, template or witness appears in two splits. The wild
+split is the headline; interpolation is reported only for comparison.
+
+## Metrics (per split)
+
+| metric | meaning |
+|---|---|
+| exact acceptance | prompts with >=1 checker-accepted witness / prompts |
+| unique witnesses | distinct accepted witnesses per prompt (mean, median, max) |
+| coverage | fraction of the checker's witness space reached (bucketed by form) |
+| search cost | proposals evaluated, checker calls, wall time to first accept |
+| value calibration | predicted accept probability vs measured, ECE |
+| fail-closed | unsupported prompts rejected with no fabricated witness |
+| false accept | must be 0 |
+| diversity | pairwise distance / form histogram of accepted witnesses |
+| pure vs tool-assisted | reported separately, never merged |
+
+## Gates (fixed before training)
+
+- Wild exact acceptance >= 0.90 with >= 2 distinct accepted witnesses on
+  >= 50% of solvable wild prompts.
+- Interpolation acceptance >= 0.98; adversarial false-valid = 0.
+- No split where acceptance comes from a single canonical form only.
+- Value head ECE <= 0.05 before the search budget is tuned.
+- Search budget capped (checker calls per prompt); report cost at the cap.
+- All checkers exact; no model-generated label ever enters acceptance.
+
+## Milestones
+
+- **M0** contract + corpus/task spec for `poly_vector_create` wild prompts.
+- **M1** generator v0 (grammar enumeration + exact checker), measure
+  coverage/search cost; this is the floor any learned proposal must beat.
+- **M2** learned proposal/value head; ablation vs M1 at equal checker budget.
+- **M3** wild + adversarial stress, parser parity, fail-closed battery.
+- **M4** second grammar, only after M1-M3 evidence.
+
+## Layout
+
+```
+generation_2/2MC/2MC3/
+  README.md                  # this contract
+  scripts/                   # task spec, generator, eval (to be added)
+  corpus_*/                  # gitignored generated corpora
+  training_*/                # gitignored checkpoints/logs
+  models/                    # gitignored exports
+```
+
+The former 2MC3 half-integer pilot is archived under
+`../2MC2/creation/pilot_2mc3/` and is not part of this phase.
+
+## Open questions (decide before M1)
+
+1. First wild dimension: phrasing templates, parameter ranges, or both?
+2. Is symbolic grammar enumeration allowed in the v0 generator? (Yes by
+   default, reported as tool-assisted; the pure-model head is the
+   separate benchmark.)
+3. Second grammar choice after `poly_vector_create`.
+4. Compute budget per wild prompt (checker calls, wall time).

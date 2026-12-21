@@ -39,7 +39,7 @@ Status (2026-12-17):
   models and lowers pooled-small false-valid; BCE-with-logits (`--bce`)
   improves ECE but loses discrimination to MSE, so MSE remains the
   baseline. Details below.
-- **Creation folded from the removed 2MC3 phase** — exact rational
+- **Creation folded from the former 2MC3 pilot** — exact rational
   `poly_vector_create` task lives under [`creation/`](creation/): raw
   pure-model head 4/834 test accepted, decoder-enabled factor head
   834/834 checker accepted (with caveats), parser parity 20/20. No
@@ -445,9 +445,11 @@ numbers. Creation stays advisory.
 
 ### Creation task folded under 2MC2 (former 2MC3)
 
-The separate 2MC3 phase is removed; its half-integer pilot is archived
-(gitignored) under `creation/pilot_2mc3/` and the work now lives under
-[`creation/`](creation/). The rational `poly_vector_create` task uses exact
+The former 2MC3 half-integer pilot is archived (gitignored) under
+`creation/pilot_2mc3/` and its creation work now lives under
+[`creation/`](creation/); 2MC3 itself has been re-scoped (2026-12-20) as
+wild, on-the-fly creation (see [`../2MC3/README.md`](../2MC3/README.md)).
+The rational `poly_vector_create` task uses exact
 `t0 = p/q` parsing, denominator/magnitude-held-out splits (train q 1..6,
 val q 7..8, unseen q 9..12, extrapolated |p|, huge q/p, zero), and reports
 two paths separately: a **pure-model** raw-coefficient head (4/834 test
