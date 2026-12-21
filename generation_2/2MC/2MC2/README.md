@@ -354,6 +354,28 @@ per-fold comparison needs pooled training with that fold's algorithm
 excluded, which is not run yet. Fold 0 of the pooled model remains the best
 clean estimate.
 
+**Fair pooled leave-one-algo-out (2026-12-21).**
+`scripts/run_v2_fold_pooled_2mc2.sh` now trains the 1.647M model on the full
+pooled v2 corpus with each fold's test *and* val algorithm removed from
+train, then calibrates and evaluates on the clean fold directory (3 runs in
+parallel). Default / calibrated `bacc / false-valid / label-1 recall`:
+
+| family | fold 0 | fold 1 | fold 2 | fold 3 |
+|---|---|---|---|---|
+| probability | 0.989/0.019/0.948 -> 0.975/0.015/0.990 | 0.988/0.024/0.921 -> 0.953/0.012/0.882 | 0.995/0.011/0.857 -> 0.997/0.005/0.643 | 0.942/0.109/0.463 -> 0.946/0.091/0.525 |
+| combinatorics | 0.992/0.007/1.000 -> 0.994/0.010/0.989 | 1.000/0.000/1.000 -> 1.000/0.000/0.606 | 0.972/0.000/0.985 -> unchanged | — |
+| geometry | 1.000/0.000/1.000 (28 test rows) | 0.994/0.012/1.000 | 1.000/0.000/1.000 | — |
+| logic | 0.997/0.007/0.988 -> 1.000/0.000/1.000 | 0.995/0.009/0.976 -> 0.999/0.001/1.000 | — | — |
+
+With pooling restored, the four small families reach the same 0.94-1.00
+bacc band as the large ones, confirming that the earlier 0.88-0.95 per-fold
+numbers were data starvation, not a family-specific failure. Calibration is
+still not uniformly safe: it helps logic and most probability folds but
+cuts label-1 recall on probability fold 2 (0.857 -> 0.643) and
+combinatorics fold 1 (1.000 -> 0.606), so calibrated thresholds must be
+reported alongside defaults, not instead of them. Geometry fold 0 has 28
+test rows and is not evidence; geometry fold 2 has one test algorithm.
+
 **Warm restarts (2026-12-17, negative vs pooled).** Resuming the four
 scratch `small` checkpoints (`--resume last.bin`, 20 additional epochs to
 total 40, same seed/lr; best steps algebra 2680, calculus 1760,
