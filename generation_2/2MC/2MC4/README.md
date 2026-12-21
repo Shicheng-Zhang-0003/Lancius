@@ -1,6 +1,6 @@
 # 2MC4 - FDE integration of creation models
 
-Status: **P0 started (2026-12-21)**. This phase wires 2MC creation into the
+Status: **P0+P1 landed (2026-12-21)**. This phase wires 2MC creation into the
 2M8-lineage forced-FDE solver. Creation proposes and ranks; the exact
 checker and the frozen judge ensemble accept. No training is started in
 this phase without a separate go-ahead.
@@ -66,7 +66,11 @@ is `final_accept`. Both are reported separately.
 
 - **P0** round-trip harness + metrics on wild tasks (this landing).
 - **P1** `create_bridge` variant wrapping the 2MC pooled predicate model;
-  parity with the existing 2M8 bridge on the same inputs.
+  parity with the existing 2M8 bridge on the same inputs (done: 44/44
+  checks in `scripts/check_create_bridge_2mc.py`; both bridges run, the
+  2MC bridge leaves non-masked coords bit-identical, its three predicates
+  match the Python evaluator to <=1.5e-15, and it is deterministic and
+  family-invariant).
 - **P2** solver integration behind a flag; creation advisory in the
   revision prompt only.
 - **P3** live replay of the 2026-12-06 battery; record accepted / invalid /
@@ -80,6 +84,9 @@ generation_2/2MC/2MC4/
   README.md                  # this contract
   scripts/
     creation_roundtrip.py    # P0 propose-verify-revise harness
+    check_create_bridge_2mc.py # P1 bridge interface + model parity
+  plugin/
+    create_bridge_2mc.c      # P1 pooled creation bridge (same ctypes API)
   models/                    # gitignored exports
   training_*/                # gitignored (none yet)
 ```
