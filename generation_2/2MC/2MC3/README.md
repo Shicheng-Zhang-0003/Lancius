@@ -107,7 +107,9 @@ split is the headline; interpolation is reported only for comparison.
 - **M3** checker world model + repair, wild/adversarial stress
   (measured: MLP world model fails, linear world model and exact repair
   succeed, see below).
-- **M4** second grammar, only after M1-M3 evidence.
+- **M4** second grammar (`poly_vector_zero` common-root task; measured:
+  exact solver 1.000, bounded pure grid 1.000 seen / 0.250 interp / 0.000
+  wild, see below).
 
 ## M1 results (2026-12-20, exact checker, 64/2048 proposal budgets)
 
@@ -189,6 +191,29 @@ features are sufficient; the failure is in the MLP's ability to represent
 an exact linear map at scale (spectral bias / tanh saturation), not in the
 representation. Exact symbolic repair is the declared tool-assisted
 ceiling (100%) and is not a creation score.
+
+## M4 second grammar: `poly_vector_zero` (2026-12-20)
+
+`scripts/wild_polyzero.py` builds 96 audited tasks for a different task
+type: given `<p(t), q(t)>` of two quadratics, create a value `t` where the
+whole vector is zero (a rational root common to both). The checker is the
+2M1 extractor's own discriminant/root/intersection path, re-parsed and
+re-computed for every prompt (0 audit failures, acceptable set exactly
+`{t0}`). Four phrasing templates and three parameter groups are split by
+template/group.
+
+| split | n | exact solver | pure grid (q<=12, |p|<=24, budget 64) | grid first |
+|---|---:|---:|---:|---:|
+| train | 32 | 1.000 | 1.000 | 16.75 |
+| val | 16 | 1.000 | 1.000 | 16.75 |
+| test_interp | 16 | 1.000 | 0.250 | 62.0 |
+| test_wild | 32 | 1.000 | **0.000** | — |
+
+Same shape as the first grammar: the exact symbolic solver is 100% by
+construction (tool-assisted), while bounded pure enumeration collapses as
+soon as `t0` leaves the grid (large denominators/magnitudes). No learned
+model is attached to this grammar yet; it exists as a second exact checker
+to test transfer once one is.
 
 ## Layout
 
