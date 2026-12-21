@@ -72,7 +72,12 @@ is `final_accept`. Both are reported separately.
   match the Python evaluator to <=1.5e-15, and it is deterministic and
   family-invariant).
 - **P2** solver integration behind a flag; creation advisory in the
-  revision prompt only.
+  revision prompt only (verified at wrapper level: no solver code change is
+  needed because 2M8 already exposes `--create-plugin` and `--models-dir`.
+  Point them at `plugin/create_bridge_2mc.so` and `2MC4/models/`; the 2MC
+  bridge is ctypes-API compatible, `CreateBridge.create` preserves every
+  non-masked coordinate and `consistency` returns its MSE/label. A live
+  run still needs Ollama, so the live battery remains P3.)
 - **P3** live replay of the 2026-12-06 battery; record accepted / invalid /
   unverifiable per case.
 - **P4** promotion decision (still advisory unless the gates say otherwise).
