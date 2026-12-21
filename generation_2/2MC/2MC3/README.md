@@ -104,7 +104,9 @@ split is the headline; interpolation is reported only for comparison.
   (done: `scripts/eval_wild_generator.py`).
 - **M2** learned proposal/value head; ablation vs M1 at equal checker budget
   (value head v0 measured: mixed, see below).
-- **M3** wild + adversarial stress, parser parity, fail-closed battery.
+- **M3** checker world model + repair, wild/adversarial stress
+  (measured: MLP world model fails, linear world model and exact repair
+  succeed, see below).
 - **M4** second grammar, only after M1-M3 evidence.
 
 ## M1 results (2026-12-20, exact checker, 64/2048 proposal budgets)
@@ -161,6 +163,32 @@ learned the large-denominator arithmetic and over-ranks its training
 distribution. This is a negative OOD result for M2 v0, not a win; the next
 attempt needs scale-aware features (or a checker world model) rather than a
 wider MLP.
+
+## M3 checker world model + repair (2026-12-20)
+
+`scripts/gen_world_corpus.py` builds a world-model corpus: 4 prompt
+features + 6 coefficients + scale-aware interactions `[a0*t0^2, b0*t0,
+a1*t0^2, b1*t0]`, target = exact residuals `(r0, r1)` (FEAT 14, OUT 2).
+`scripts/eval_world_repair.py` proposes `(a0,b0,a1,b1)`, predicts residuals,
+repairs `c = -r_hat`, and lets the exact checker decide. References: exact
+symbolic repair and no repair.
+
+| method | split | solved | unique | first |
+|---|---|---:|---:|---:|
+| MLP world (`14->64->64->2`, 5,250 params) | test_wild | **0.000** | 0.00 | — |
+| exact symbolic repair | test_wild | 1.000 | 27.02 | 1.32 |
+| OLS world model (closed form) | test_wild | **1.000** | 15.97 | 1.50 |
+
+The MLP world model reaches val residual MSE 1.53 (raw units) and repairs
+**nothing**: residual cancellation needs near-exact prediction, and the
+normalized tanh MLP does not deliver it on extrapolated magnitudes. The
+diagnostic least-squares fit on the same features recovers the relation
+exactly (weights 1 on `c0, a0*t0^2, b0*t0` and `c1, a1*t0^2, b1*t0`,
+everything else ~1e-15) and solves 204/204 wild tasks. So the interaction
+features are sufficient; the failure is in the MLP's ability to represent
+an exact linear map at scale (spectral bias / tanh saturation), not in the
+representation. Exact symbolic repair is the declared tool-assisted
+ceiling (100%) and is not a creation score.
 
 ## Layout
 
