@@ -42,6 +42,6 @@ for fam in probability combinatorics geometry logic; do
     specs+=("$fam $fold")
   done
 done
-printf '%s\n' "${specs[@]}" | xargs -P "$WORKERS" -n 1 bash -c \
-  'set -- $0; run_one "$1" "$2"' 2>/dev/null
+printf '%s\n' "${specs[@]}" | xargs -P "$WORKERS" -n 2 bash -c \
+  'run_one "$1" "$2"' _
 echo V2_FOLD_POOLED_DONE
