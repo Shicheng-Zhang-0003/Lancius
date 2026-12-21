@@ -112,6 +112,9 @@ split is the headline; interpolation is reported only for comparison.
   wild, see below).
 - **M5** program representation + MDL library learning (measured: 4
   abstractions, held-out description length -51.4%, see below).
+- **M6** program-token policy with the exact checker in the loop
+  (measured: 0.56 val / 0.49 wild exact acceptance vs 0.00/0.02 uniform;
+  dense-reward GRPO collapsed, expert iteration was kept, see below).
 
 ## M1 results (2026-12-20, exact checker, 64/2048 proposal budgets)
 
@@ -340,3 +343,42 @@ The former 2MC3 half-integer pilot is archived under
    separate benchmark.)
 3. Second grammar choice after `poly_vector_create`.
 4. Compute budget per wild prompt (checker calls, wall time).
+
+## M6 program-token policy with exact reward (2026-12-21)
+
+`scripts/program_policy.py` generates witnesses as prefix token programs:
+
+```
+leaves  t | p | q | 0 | 1 | 2        ops  add | sub | mul | pow2
+witness = <P0, P1>   (valid iff the slot counter returns to zero)
+```
+
+The policy is a masked-softmax `64->64->11` MLP over the derivation state
+(prompt features, component, slots, completed-subtree coefficients, op
+counts, last four tokens). The exact checker decides acceptance; the
+curriculum rejects trivial zero-polynomial witnesses (the contract itself
+still accepts them).
+
+| method | val acc | test_interp | test_wild |
+|---|---:|---:|---:|
+| uniform-random policy | 0.000 | 0.000 | 0.020 |
+| behavior cloning on verified seeds | 0.580 | — | — |
+| + expert iteration (STaR) | **0.560** | **0.537** | **0.490** |
+
+Seeds are checker-verified constructions (`p0 = q*t-p`,
+`p1 = p0*(1+t)`, or `p0+t` when `t0=0`). Expert iteration samples programs,
+keeps only exact accepts, and retrains by cross-entropy. It plateaus at
+~0.6 acceptance with ~1 distinct witness per solved prompt.
+
+Negative result: GRPO with a dense verifier-shaped reward drove val
+acceptance from 0.54 to **0.00** (no KL anchor, sparse exact reward), so
+the recorded method is expert iteration. Two real bugs were found while
+building this: the degree-2 polynomial product was mis-indexed (it
+truncated the wrong terms), and appending tokens after a complete prefix
+expression composes inside its last operand rather than forming a new
+subtree. Both are fixed in the script.
+
+Honest limit: the policy learns to imitate and vary symbolic constructions;
+it does not learn the arithmetic itself, and the seed program is
+tool-assisted. The 0.49 wild acceptance is real exact-checker acceptance,
+not a decoder-injected root.
