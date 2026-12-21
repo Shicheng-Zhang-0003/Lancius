@@ -8,7 +8,13 @@ Status (2026-12-17):
   geometry), produced by `scripts/prepare_family_pred_corpus_2mc2.py` as a
   byte-identical slice of the 2MC1 predicate corpus. This is the documented
   **fallback**, not corpus v2; the thin/absent families still need a
-  regenerated split.
+  regenerated split. **Corpus v2 is now written** by
+  `scripts/prepare_family_pred_corpus_v2_2mc2.py`: deduplicated rows
+  regrouped into per-family algorithm-holdout splits (fixed holdout for
+  >=5-algorithm families, leave-one-algo-out folds for probability/
+  combinatorics/geometry/logic), so every family has an evaluable
+  held-out test set. It is a re-split of existing rows, not new instances
+  (details under P1).
 - **One pilot run, inconclusive** — `models_algebra/` is an old-objective
   29.66M MSE model stopped at epoch 5/20 (see below). It is not a result for
   the specialist design and does not pass any gate.
@@ -42,6 +48,12 @@ Status (2026-12-17):
   pooled-small model is the P2 gate-passing baseline candidate on the four
   large families; probability/combinatorics/logic still have no test rows
   and geometry is a thin saturated tie.
+- **Corpus v2 + retrained baselines (2026-12-20)** — per-family
+  algorithm-holdout splits now exist for all eight families (folds for the
+  four small ones), and the pooled v2 models were retrained: the 1.647M
+  model is competitive or better than the 29.66M model on most families and
+  passes 23/23 stress on the four fixed-holdout families. Only fold 0 of the
+  small families is clean for the pooled models; no downstream promotion.
 
 Canonical documents: this README is the execution plan and status;
 [`DESIGN.md`](DESIGN.md) is the architecture proposal (decision-aligned head,
@@ -172,6 +184,36 @@ the existing corpus, writes `meta.json`, `L/A/S` files, and asserts
 algorithm-disjointness; families without test rows are skipped with a
 warning. The slice is reproducible from the recorded source SHA-256 values.
 
+**Corpus v2 (2026-12-20): per-family algorithm-holdout regroup.** The new
+`scripts/prepare_family_pred_corpus_v2_2mc2.py --all --pooled` regroups the
+same audited rows (union of the pooled splits, no regenerated instances)
+into per-family splits, so every family now has an algorithm-disjoint
+held-out test set:
+
+- Byte-identical rows are deduplicated first: 3,015 rows removed overall
+  (including the 8 known cross-algorithm duplicates in number_theory).
+  Per-family removed counts: algebra 653, calculus 692, linear_algebra 37,
+  number_theory 1230 (8 cross-algo), probability 0, combinatorics 128,
+  geometry 44, logic 231.
+- Families with >=5 algorithms get one seeded split (test ~20%, val ~15%,
+  assigned by algorithm; seed `20261220 + family_id`): algebra test 4688
+  rows / 16 algos, calculus 3968 / 7, linear_algebra 2464 / 10,
+  number_theory 4118 / 6; each test set keeps label-1 rows.
+- probability (4 algos), combinatorics (3), geometry (3), logic (2) get
+  leave-one-algorithm-out folds instead of a fixed holdout. For logic's
+  folds the single remaining algorithm is split 80/20 by a stable CRC hash
+  into train/val, so its train and val share one algorithm (recorded in
+  meta; test stays algorithm-disjoint).
+- The pooled v2 corpus (`corpus_v2_pooled`: train 45128 / val 14032 /
+  test 18696) concatenates each family's first entry (fixed split or fold
+  0). It keeps test algorithms family-disjoint but is not claimed
+  instance-disjoint across families.
+- Honest limits: v2 is a re-split, not new data; geometry fold 0 has only
+  28 test rows (2 label-1), and fold sizes vary, so per-fold reporting is
+  required for the <=4-algorithm families. The per-family v2 corpora live
+  under gitignored `corpus_v2_family_<id>_<name>/` with `meta.json`
+  provenance and overlap audits.
+
 ### P2 — Right-sized baselines before architecture (next)
 
 For the four large families with usable test rows (algebra, calculus,
@@ -256,6 +298,39 @@ context-permuted bacc): algebra 0.8353 / 0.8814 / 0.5952, calculus 0.8345 /
 sparse parity, per-algo floor, export forward/scrambling/NaN-Inf invariance).
 All fixed gates therefore pass on the four large evaluable families; no
 downstream use is claimed and geometry remains a thin tie.
+
+**Corpus v2 baseline (2026-12-20).** Retrained on `corpus_v2_pooled`
+(train 45,128 / val 14,032 / test 18,696) with the same seed, lr, batch and
+20 epochs: the 1.647M `65->1024->1536->3` model (best step 3168, val MSE
+0.00981083, export maxrel `2.296e-15`) and the 29.66M
+`65->4096->7168->3` model (best step 3168, val MSE 0.0193547, export
+maxrel `4.250e-15`). Because v2 regroups the same rows, models trained on
+the old split are contaminated on v2 test and are **not** used as
+baselines; only these two v2-trained models are compared. Clean held-out
+results (fixed-holdout families; fold 0 for the <=4-algorithm families):
+
+| family | n | 1.647M bacc / fv / l1rec | 29.66M bacc / fv / l1rec | note |
+|---|---:|---|---|---|
+| algebra | 4688 | **0.9975 / 0.0049 / 0.9761** | 0.9972 / 0.0057 / 0.9689 | small ahead |
+| calculus | 3968 | **0.9962 / 0.0076 / 0.9726** | 0.9950 / 0.0099 / 0.9452 | small ahead |
+| linear_algebra | 2464 | **0.9951 / 0.0089 / 0.9615** | 0.9942 / 0.0116 / 0.9444 | small ahead |
+| number_theory | 4118 | 0.9991 / 0.0019 / **0.9850** | **0.9993 / 0.0014** / 0.9812 | tie (large bacc/fv) |
+| probability | 1283 | 0.9887 / 0.0190 / **0.9479** | **0.9905** / 0.0190 / 0.9167 | mixed |
+| combinatorics | 1187 | 0.9924 / 0.0065 / **1.0000** | **0.9991 / 0.0000** / 0.9333 | mixed |
+| geometry | 28 | 1.0000 / 0.0000 / 1.0000 | 1.0000 / 0.0000 / 1.0000 | saturated, tiny |
+| logic | 960 | **0.9965 / 0.0070 / 0.9875** | 0.9930 / 0.0140 / 0.9375 | small ahead |
+
+The 1.6M model is again competitive or better than the 29.7M model on most
+families, reinforcing "parameter count is not the lever". Val-only
+calibration on the fixed-holdout families improves test metrics (e.g.
+calculus `0.9962/0.0076/0.9726` -> `0.9988/0.0024/0.9932`; linear_algebra
+-> `0.9978/0.0034/0.9829`; number_theory -> `0.9998/0.0005/0.9850`; algebra
+unchanged bacc). The 1.647M v2 model also passes the 23/23 stress battery on
+all four fixed-holdout families. Only **fold 0** of the <=4-algorithm
+families is clean for these pooled models; other folds' test algorithms
+appear in pooled train/val, so per-fold models must be trained before those
+folds are reported. Geometry's clean fold 0 has 28 test rows and is not
+evidence.
 
 **Warm restarts (2026-12-17, negative vs pooled).** Resuming the four
 scratch `small` checkpoints (`--resume last.bin`, 20 additional epochs to
@@ -420,6 +495,7 @@ generation_2/2MC/2MC2/
   EVAL_CONTRACT.md                     # frozen P0 report schema
   scripts/
     prepare_family_pred_corpus_2mc2.py # family slices + meta/L/A/S (works)
+    prepare_family_pred_corpus_v2_2mc2.py # per-family algorithm-holdout regroup + pooled v2
     run_families.sh                    # fixed queue; DRY_RUN=1 supported
     eval_creation_2mc2_pred.py         # per-family contract evaluator (+--bce/--thresholds)
     calibrate_creation_2mc2_pred.py    # val-only threshold calibration + ECE
@@ -481,3 +557,10 @@ environment overrides; the current defaults are the P2 large tier
   improve scratch but lose to pooled; `--init-from` fine-tune ties pooled;
   val calibration + ECE/reliability implemented; `--bce` A/B improves ECE
   but loses discrimination, so MSE remains; no downstream promotion.
+- 2026-12-20: corpus v2 written by
+  `prepare_family_pred_corpus_v2_2mc2.py` (per-family algorithm holdout,
+  leave-one-algo-out folds for the 4 small families, deduped rows, pooled v2
+  corpus). Retrained 1.647M and 29.66M pooled models on v2: the 1.6M is
+  again competitive or better on most families, passes 23/23 stress on the
+  four fixed-holdout families, and val calibration helps; non-zero folds
+  need per-fold models before reporting.

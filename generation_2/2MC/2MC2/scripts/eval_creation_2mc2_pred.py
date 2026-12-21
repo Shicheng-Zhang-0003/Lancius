@@ -109,7 +109,8 @@ def main() -> int:
     L = np.fromfile(os.path.join(corpus, "test.L.bin"), dtype=np.int32)
     A = np.fromfile(os.path.join(corpus, "test.A.bin"), dtype=np.int32)
     S = np.fromfile(os.path.join(corpus, "test.S.bin"), dtype=np.int32)
-    meta = json.load(open(os.path.join(corpus, "meta.json")))
+    meta_path = os.path.join(corpus, "meta.json")
+    meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
     rng = np.random.default_rng(2026)
     raw_pred = create_pred(model, X)
     pred = _finish_pred(raw_pred, args.bce)

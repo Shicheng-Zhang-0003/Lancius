@@ -59,6 +59,16 @@ Consequence: the first runnable families are
 algebra / calculus / linear_algebra / number_theory, each with the 2MC1
 pooled model as its baseline.
 
+Corpus v2 (2026-12-20, `scripts/prepare_family_pred_corpus_v2_2mc2.py`)
+regroups the same rows into per-family algorithm-holdout splits, so
+probability / combinatorics / geometry / logic now have leave-one-algo-out
+folds and every family has an evaluable held-out test set. It is a re-split,
+not new data: probability/combinatorics/geometry/logic still have <=4
+algorithms and must be reported per fold, and geometry's clean fold 0 has
+only 28 test rows. The pooled v2 corpus is `corpus_v2_pooled`; only models
+retrained on v2 may be evaluated on v2 test (old-split models are
+contaminated).
+
 ## Family split (pinned convention)
 
 The I7 family coordinate is recorded at coord 58 (`I7_FAM_ID` order:
