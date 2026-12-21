@@ -257,6 +257,24 @@ transfer only because the same constants recur. Extending the program
 language and testing whether learned abstractions help a bounded
 enumerator on a *new* grammar is the next step.
 
+`scripts/bounded_enumerator.py` tests whether the library helps search:
+enumerate first-component programs as coefficient triples up to a node
+budget, with and without `A0(a,b) = a*t + b` (constant arguments cost 3
+nodes instead of the 5-node `add(mul(c,t),c)`), and count held-out tasks
+whose `p0` vanishes exactly at `t0`.
+
+| budget K | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| without library | 0.050 | 0.050 | 0.099 | 0.099 | 0.099 | 0.099 | 0.099 |
+| with library | 0.050 | 0.050 | **0.132** | 0.132 | **0.176** | 0.176 | **0.253** |
+
+The library helps at every budget from 3 on and roughly doubles coverage
+at K=7 (0.099 -> 0.253). Both remain low: this is bounded enumeration with
+small constants, not full creation, and the no-library curve saturates
+because bounded integer coefficients cannot represent large-denominator
+roots. The positive signal is that a learned abstraction changes the search
+frontier, which is the property 2MC3 needs.
+
 ## Layout
 
 ```
