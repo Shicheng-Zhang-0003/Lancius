@@ -275,6 +275,26 @@ because bounded integer coefficients cannot represent large-denominator
 roots. The positive signal is that a learned abstraction changes the search
 frontier, which is the property 2MC3 needs.
 
+**Second grammar.** The same MDL loop run on `poly_vector_zero` solution
+programs (the quadratic formula on component 0, exact rationals) learns
+
+```
+A0 := -$0 + $1 * sqrt($0^2 - 4*$2)     # monic root numerator
+A1 := A0($0, -1, $1)                  # minus root
+A2 := A1($0, 2/3)
+A3 := A0($0, 1, $1)                   # plus root
+train DL      576.0 -> 241.0
+held-out DL   864.0 -> 336.0   (-61.1%)
+held-out uses A3 20, A1 28
+```
+
+Every component is monic, so `b = 1` is absorbed and the learned concept is
+the quadratic-formula numerator `(-b + s*sqrt(b^2-4ac))`. It is the same
+kind of result as on the first grammar: a recognizable mathematical
+formula emerges from compression, with a held-out description-length gain.
+It is not yet a proof that the abstraction improves generation on this
+grammar -- that needs a bounded enumerator for the second grammar.
+
 ## Layout
 
 ```
