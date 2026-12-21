@@ -85,7 +85,8 @@
 #include <lancius/lancius_train.h>
 #include "avx_dot.h"
 
-#define CKPT_MAGIC 0x43385243u /* "CR8C": creation checkpoint */
+#define CKPT_MAGIC 0x43385243u /* "CR8C": creation checkpoint v1 */
+#define CKPT_MAGIC_V2 0x43385244u /* "CR8D": v1 + linear skip weights */
 #define PI_2 3.14159265358979323846
 
 static void die(const char* m){ fprintf(stderr, "FATAL: %s\n", m); exit(2); }
@@ -129,6 +130,7 @@ static int INPAINT = 0;
 static int MASK_INPUT = 0;   /* conditional mode, hidden input coords folded */
 static int EXPORT_ONLY = 0;  /* load best.bin, export, do not train */
 static int OBJECTIVE_BCE = 0;/* BCE-with-logits over raw 0/1 targets */
+static int USE_SKIP = 0;    /* linear skip from input to output */
 static int MASKC[64];
 static int NMASK = 0;
 static int is_masked(size_t k){ for(int i=0;i<NMASK;i++) if(MASKC[i]==(int)k) return 1; return 0; }
@@ -215,14 +217,18 @@ static corpus load_split(const char* dir, const char* split, size_t n){
 /* ---- model ---- */
 typedef struct {
     double *W1,*b1,*W2,*b2,*W3,*b3;
+    double *Ws,*bs;                         /* linear skip (optional) */
     double *mW1,*mb1,*mW2,*mb2,*mW3,*mb3;
+    double *mWs,*mbs;
     double *gW1,*gb1,*gW2,*gb2,*gW3,*gb3;
+    double *gWs,*gbs;
     double *Xb,*Tb;
     double *W1T,*W2T,*W3T; int T_valid;      /* cached transposes (fwd_norm) */
 } model;
 
 static size_t nparams(void){
-    return IN*H1 + H1 + H1*H2 + H2 + H2*OUT + OUT;
+    return IN*H1 + H1 + H1*H2 + H2 + H2*OUT + OUT
+         + (USE_SKIP ? IN*OUT + OUT : 0);
 }
 
 static void minit(model* m){
@@ -236,6 +242,9 @@ static void minit(model* m){
     m->gW1=xcalloc(IN*H1,8,"gW1"); m->gb1=xcalloc(H1,8,"gb1");
     m->gW2=xcalloc(H1*H2,8,"gW2"); m->gb2=xcalloc(H2,8,"gb2");
     m->gW3=xcalloc(H2*OUT,8,"gW3");m->gb3=xcalloc(OUT,8,"gb3");
+    m->Ws=xcalloc(IN*OUT,8,"Ws");  m->bs=xcalloc(OUT,8,"bs");
+    m->mWs=xcalloc(IN*OUT,8,"mWs");m->mbs=xcalloc(OUT,8,"mbs");
+    m->gWs=xcalloc(IN*OUT,8,"gWs");m->gbs=xcalloc(OUT,8,"gbs");
     m->Xb=xcalloc(BATCH*IN,8,"Xb"); m->Tb=xcalloc(BATCH*OUT,8,"Tb");
     double s1=sqrt(2.0/((double)IN+(double)H1));
     double s2=sqrt(2.0/((double)H1+(double)H2));
@@ -249,6 +258,7 @@ static void mfree(model* m){
     free(m->W1);free(m->b1);free(m->W2);free(m->b2);free(m->W3);free(m->b3);
     free(m->mW1);free(m->mb1);free(m->mW2);free(m->mb2);free(m->mW3);free(m->mb3);
     free(m->gW1);free(m->gb1);free(m->gW2);free(m->gb2);free(m->gW3);free(m->gb3);
+    free(m->Ws);free(m->bs);free(m->mWs);free(m->mbs);free(m->gWs);free(m->gbs);
     free(m->Xb);free(m->Tb);
 }
 
@@ -258,6 +268,7 @@ static lancius_graph* TG_FWD = NULL;
 static lancius_training_graph* TG = NULL;
 static lancius_schedule* BS = NULL;
 static lancius_node *NX,*NW1,*NB1,*NW2,*NB2,*NW3,*NB3,*NT,*NLOSS;
+static lancius_node *NWs=NULL,*NBs=NULL;
 
 static void tgraph_build(model* m){
     TG_FWD = lancius_graph_create(); if(!TG_FWD) die("graph");
@@ -268,6 +279,8 @@ static void tgraph_build(model* m){
     NB2 = lancius_input(TG_FWD, 1, H2);
     NW3 = lancius_input(TG_FWD, H2, OUT);
     NB3 = lancius_input(TG_FWD, 1, OUT);
+    if (USE_SKIP) { NWs = lancius_input(TG_FWD, IN, OUT);
+                    NBs = lancius_input(TG_FWD, 1, OUT); }
     NT  = lancius_input(TG_FWD, BATCH, OUT);
     if(!NX||!NW1||!NB1||!NW2||!NB2||!NW3||!NB3||!NT) die("builders");
     lancius_node_bind_external(NX, m->Xb);
@@ -277,12 +290,17 @@ static void tgraph_build(model* m){
     lancius_node_bind_external(NB2, m->b2);
     lancius_node_bind_external(NW3, m->W3);
     lancius_node_bind_external(NB3, m->b3);
+    if (USE_SKIP) { lancius_node_bind_external(NWs, m->Ws);
+                    lancius_node_bind_external(NBs, m->bs); }
     lancius_node_bind_external(NT, m->Tb);
     lancius_node* h1=lancius_tanh(TG_FWD,lancius_add(TG_FWD,
         lancius_matmul(TG_FWD,NX,NW1),NB1));
     lancius_node* h2=lancius_tanh(TG_FWD,lancius_add(TG_FWD,
         lancius_matmul(TG_FWD,h1,NW2),NB2));
     lancius_node* z3=lancius_add(TG_FWD,lancius_matmul(TG_FWD,h2,NW3),NB3);
+    if (USE_SKIP && z3)
+        z3=lancius_add(TG_FWD, z3,
+                       lancius_add(TG_FWD, lancius_matmul(TG_FWD,NX,NWs), NBs));
     NLOSS=OBJECTIVE_BCE ? lancius_bce_with_logits(TG_FWD,z3,NT)
                         : lancius_mse(TG_FWD,z3,NT);
     if(!h1||!h2||!z3||!NLOSS) die("loss");
@@ -298,11 +316,12 @@ static void tgraph_free(void){
     BS = NULL; TG = NULL; TG_FWD = NULL;
 }
 
-static double* GPTR[6]; static size_t GN[6];
+static double* GPTR[8]; static size_t GN[8];
 static void grad_registry(model* m){
     GPTR[0]=m->gW1; GN[0]=IN*H1;   GPTR[1]=m->gb1; GN[1]=H1;
     GPTR[2]=m->gW2; GN[2]=H1*H2;   GPTR[3]=m->gb2; GN[3]=H2;
     GPTR[4]=m->gW3; GN[4]=H2*OUT;  GPTR[5]=m->gb3; GN[5]=OUT;
+    GPTR[6]=m->gWs; GN[6]=IN*OUT;  GPTR[7]=m->gbs; GN[7]=OUT;
 }
 
 static double step_model(model* m){
@@ -321,13 +340,14 @@ static double step_model(model* m){
     HG(m->gW1,NW1,IN*H1); HG(m->gb1,NB1,H1);
     HG(m->gW2,NW2,H1*H2); HG(m->gb2,NB2,H2);
     HG(m->gW3,NW3,H2*OUT); HG(m->gb3,NB3,OUT);
+    if (USE_SKIP) { HG(m->gWs,NWs,IN*OUT); HG(m->gbs,NBs,OUT); }
 #undef HG
-    for (int t = 0; t < 6; t++)
+    for (int t = 0; t < 8; t++)
         for (size_t i = 0; i < GN[t]; i++)
             if (!isfinite(GPTR[t][i])) {
                 fprintf(stderr, "FATAL: non-finite grad tensor %d at step %zu\n", t, g_step); exit(2);
             }
-    lancius_clip_global_norm(GPTR, GN, 6, CLIP);
+    lancius_clip_global_norm(GPTR, GN, 8, CLIP);
     return loss;
 }
 
@@ -343,10 +363,12 @@ static void apply_step(model* m, double lr){
     UPD(m->b2,m->mb2,m->gb2,H2,0.0);
     UPD(m->W3,m->mW3,m->gW3,H2*OUT,WD);
     UPD(m->b3,m->mb3,m->gb3,OUT,0.0);
+    if (USE_SKIP) { UPD(m->Ws,m->mWs,m->gWs,IN*OUT,WD);
+                   UPD(m->bs,m->mbs,m->gbs,OUT,0.0); }
 #undef UPD
-    const double* allw[6] = {m->W1,m->b1,m->W2,m->b2,m->W3,m->b3};
-    size_t alln[6] = {IN*H1,H1,H1*H2,H2,H2*OUT,OUT};
-    for (int t = 0; t < 6; t++)
+    const double* allw[8] = {m->W1,m->b1,m->W2,m->b2,m->W3,m->b3,m->Ws,m->bs};
+    size_t alln[8] = {IN*H1,H1,H1*H2,H2,H2*OUT,OUT,IN*OUT,OUT};
+    for (int t = 0; t < 8; t++)
         for (size_t i = 0; i < alln[t]; i++)
             if (!isfinite(allw[t][i])) {
                 fprintf(stderr, "FATAL: param tensor %d diverged at step %zu\n", t, g_step); exit(2);
@@ -399,6 +421,13 @@ static void fwd_norm(const model* m, const double* X, size_t n, double* Y){
                     double s=m->b3[c];
                     for(size_t j=0;j<H2;j++) s+=hid2[j]*m->W3[j*OUT+c];
                     Y[i*OUT+c]=s;
+                }
+            }
+            if (USE_SKIP) {
+                for(size_t c=0;c<OUT;c++){
+                    double s=m->bs[c];
+                    for(size_t k=0;k<IN;k++) s+=X[i*IN+k]*m->Ws[k*OUT+c];
+                    Y[i*OUT+c]+=s;
                 }
             }
         }
@@ -458,7 +487,7 @@ static int save_state(const char* path, const model* m,
                       const double* muY, const double* sdY,
                       long step, double best_mse){
     FILE* f=fopen(path,"wb"); if(!f) return -1;
-    uint32_t magic=CKPT_MAGIC;
+    uint32_t magic=USE_SKIP ? CKPT_MAGIC_V2 : CKPT_MAGIC;
     size_t dims[5]={IN,OUT,H1,H2,BATCH};
     fwrite(&magic,sizeof magic,1,f);
     fwrite(dims,sizeof dims,1,f);
@@ -470,9 +499,11 @@ static int save_state(const char* path, const model* m,
     fwrite(m->W1,8,IN*H1,f);   fwrite(m->b1,8,H1,f);
     fwrite(m->W2,8,H1*H2,f);   fwrite(m->b2,8,H2,f);
     fwrite(m->W3,8,H2*OUT,f);  fwrite(m->b3,8,OUT,f);
+    if (USE_SKIP) { fwrite(m->Ws,8,IN*OUT,f); fwrite(m->bs,8,OUT,f); }
     fwrite(m->mW1,8,IN*H1,f);  fwrite(m->mb1,8,H1,f);
     fwrite(m->mW2,8,H1*H2,f);  fwrite(m->mb2,8,H2,f);
     fwrite(m->mW3,8,H2*OUT,f); fwrite(m->mb3,8,OUT,f);
+    if (USE_SKIP) { fwrite(m->mWs,8,IN*OUT,f); fwrite(m->mbs,8,OUT,f); }
     int ok = ferror(f)==0;
     fclose(f);
     return ok ? 0 : -1;
@@ -483,7 +514,9 @@ static int load_state(const char* path, model* m,
                       long* step, double* best_mse){
     FILE* f=fopen(path,"rb"); if(!f) return -1;
     uint32_t magic=0; size_t dims[5];
-    if (fread(&magic,sizeof magic,1,f)!=1 || magic!=CKPT_MAGIC) { fclose(f); return -1; }
+    if (fread(&magic,sizeof magic,1,f)!=1 ||
+        (magic!=CKPT_MAGIC && magic!=CKPT_MAGIC_V2)) { fclose(f); return -1; }
+    int has_skip = (magic==CKPT_MAGIC_V2);
     if (fread(dims,sizeof dims,1,f)!=1) { fclose(f); return -1; }
     if (dims[0]!=IN||dims[1]!=OUT||dims[2]!=H1||dims[3]!=H2)
         { fprintf(stderr,"FATAL: checkpoint dims mismatch: ckpt IN=%zu OUT=%zu "
@@ -505,12 +538,20 @@ static int load_state(const char* path, model* m,
     if (fread(m->b2,8,H2,f)!=H2) { fclose(f); return -1; }
     if (fread(m->W3,8,H2*OUT,f)!=H2*OUT) { fclose(f); return -1; }
     if (fread(m->b3,8,OUT,f)!=OUT) { fclose(f); return -1; }
+    if (has_skip) {
+        if (fread(m->Ws,8,IN*OUT,f)!=IN*OUT || fread(m->bs,8,OUT,f)!=OUT)
+            { fclose(f); return -1; }
+    }
     if (fread(m->mW1,8,IN*H1,f)!=IN*H1) { fclose(f); return -1; }
     if (fread(m->mb1,8,H1,f)!=H1) { fclose(f); return -1; }
     if (fread(m->mW2,8,H1*H2,f)!=H1*H2) { fclose(f); return -1; }
     if (fread(m->mb2,8,H2,f)!=H2) { fclose(f); return -1; }
     if (fread(m->mW3,8,H2*OUT,f)!=H2*OUT) { fclose(f); return -1; }
     if (fread(m->mb3,8,OUT,f)!=OUT) { fclose(f); return -1; }
+    if (has_skip) {
+        if (fread(m->mWs,8,IN*OUT,f)!=IN*OUT || fread(m->mbs,8,OUT,f)!=OUT)
+            { fclose(f); return -1; }
+    }
     fclose(f);
     g_step=(size_t)st; *step=st; *best_mse=bm; rng_state=rs;
     m->T_valid=0;   /* weights replaced: cached transposes are stale */
@@ -523,7 +564,9 @@ static int load_init(const char* path, model* m,
                      double* muX, double* sdX, double* muY, double* sdY){
     FILE* f=fopen(path,"rb"); if(!f) return -1;
     uint32_t magic=0; size_t dims[5];
-    if (fread(&magic,sizeof magic,1,f)!=1 || magic!=CKPT_MAGIC) { fclose(f); return -1; }
+    if (fread(&magic,sizeof magic,1,f)!=1 ||
+        (magic!=CKPT_MAGIC && magic!=CKPT_MAGIC_V2)) { fclose(f); return -1; }
+    int has_skip = (magic==CKPT_MAGIC_V2);
     if (fread(dims,sizeof dims,1,f)!=1) { fclose(f); return -1; }
     if (dims[1]!=OUT||dims[2]!=H1||dims[3]!=H2)
         { fprintf(stderr,"FATAL: init-from dims mismatch: ckpt OUT=%zu H1=%zu H2=%zu "
@@ -541,6 +584,10 @@ static int load_init(const char* path, model* m,
         fread(m->W2,8,H1*H2,f)!=H1*H2 || fread(m->b2,8,H2,f)!=H2 ||
         fread(m->W3,8,H2*OUT,f)!=H2*OUT || fread(m->b3,8,OUT,f)!=OUT)
         { fclose(f); return -1; }
+    if (has_skip) {
+        if (fread(m->Ws,8,IN*OUT,f)!=IN*OUT || fread(m->bs,8,OUT,f)!=OUT)
+            { fclose(f); return -1; }
+    }
     fclose(f);
     m->T_valid=0;   /* weights replaced: cached transposes are stale */
     return 0;
@@ -566,6 +613,8 @@ static int export_lancius(const model* m, const char* path, size_t rows,
     }
     double* W1f=xcalloc(ncol*H1,8,"W1f"); double* b1f=xcalloc(H1,8,"b1f");
     double* W3f=xcalloc(H2*OUT,8,"W3f"); double* b3f=xcalloc(OUT,8,"b3f");
+    double* Wsf=USE_SKIP?xcalloc(ncol*OUT,8,"Wsf"):NULL;
+    double* bsf=USE_SKIP?xcalloc(OUT,8,"bsf"):NULL;
     size_t cc = 0;
     for (size_t k = 0; k < IN; k++) {
         if (folded && is_masked(k)) continue;
@@ -580,13 +629,30 @@ static int export_lancius(const model* m, const char* path, size_t rows,
                 s -= (muX[k]/sdX[k]) * m->W1[k*H1+j];
         b1f[j] = s;
     }
+    if (USE_SKIP) {
+        size_t cs = 0;
+        for (size_t k = 0; k < IN; k++) {
+            if (folded && is_masked(k)) continue;
+            for (size_t c = 0; c < OUT; c++)
+                Wsf[cs*OUT+c] = m->Ws[k*OUT+c] / sdX[k] * sdY[c];
+            cs++;
+        }
+        for (size_t c = 0; c < OUT; c++) {
+            double s = m->bs[c];
+            for (size_t k = 0; k < IN; k++)
+                if (!((INPAINT || MASK_INPUT) && is_masked(k)))
+                    s -= (muX[k]/sdX[k]) * m->Ws[k*OUT+c];
+            bsf[c] = s * sdY[c];
+        }
+    }
     for (size_t j = 0; j < H2; j++)
         for (size_t c = 0; c < OUT; c++)
             W3f[j*OUT+c] = m->W3[j*OUT+c] * sdY[c];
     for (size_t c = 0; c < OUT; c++) b3f[c] = m->b3[c]*sdY[c] + muY[c];
 
     lancius_graph* g = lancius_graph_create();
-    if (!g) { free(W1f);free(b1f);free(W3f);free(b3f); return -1; }
+    if (!g) { free(W1f);free(b1f);free(W3f);free(b3f);free(Wsf);free(bsf);
+              return -1; }
     lancius_node* Xn  = lancius_input(g, rows, IN);
     lancius_node* W1n = lancius_input(g, ncol, H1);
     lancius_node* b1n = lancius_input(g, 1, H1);
@@ -594,6 +660,8 @@ static int export_lancius(const model* m, const char* path, size_t rows,
     lancius_node* b2n = lancius_input(g, 1, H2);
     lancius_node* W3n = lancius_input(g, H2, OUT);
     lancius_node* b3n = lancius_input(g, 1, OUT);
+    lancius_node* Wsn = USE_SKIP ? lancius_input(g, ncol, OUT) : NULL;
+    lancius_node* bsn = USE_SKIP ? lancius_input(g, 1, OUT) : NULL;
     lancius_node* Xuse = Xn;
     if (Xn && folded) {
         lancius_node* parts[128];
@@ -613,8 +681,10 @@ static int export_lancius(const model* m, const char* path, size_t rows,
              ? lancius_concat(g, (const lancius_node* const*)parts,
                               nparts, 1) : NULL;
     }
-    if (!Xn||!W1n||!b1n||!W2n||!b2n||!W3n||!b3n||!Xuse) {
-        lancius_graph_destroy(g); free(W1f);free(b1f);free(W3f);free(b3f); return -1;
+    if (!Xn||!W1n||!b1n||!W2n||!b2n||!W3n||!b3n||!Xuse
+        || (USE_SKIP && (!Wsn || !bsn))) {
+        lancius_graph_destroy(g); free(W1f);free(b1f);free(W3f);free(b3f);
+        free(Wsf);free(bsf); return -1;
     }
     lancius_node_bind_external(W1n, W1f);
     lancius_node_bind_external(b1n, b1f);
@@ -622,19 +692,25 @@ static int export_lancius(const model* m, const char* path, size_t rows,
     lancius_node_bind_external(b2n, m->b2);
     lancius_node_bind_external(W3n, W3f);
     lancius_node_bind_external(b3n, b3f);
+    if (USE_SKIP) { lancius_node_bind_external(Wsn, Wsf);
+                    lancius_node_bind_external(bsn, bsf); }
     lancius_node* h1 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, Xuse, W1n), b1n));
     lancius_node* h2 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, h1, W2n), b2n));
     lancius_node* z3 = lancius_add(g, lancius_matmul(g, h2, W3n), b3n);
+    if (USE_SKIP && z3)
+        z3 = lancius_add(g, z3,
+                         lancius_add(g, lancius_matmul(g, Xuse, Wsn), bsn));
     if (z3 && OBJECTIVE_BCE) z3 = lancius_sigmoid(g, z3);
     if (!h1 || !h2 || !z3) {
-        lancius_graph_destroy(g); free(W1f);free(b1f);free(W3f);free(b3f); return -1;
+        lancius_graph_destroy(g); free(W1f);free(b1f);free(W3f);free(b3f);
+        free(Wsf);free(bsf); return -1;
     }
     lancius_optimize_fusion(g);
     int rc = lancius_graph_save(g, path);
     if (rc != 0) fprintf(stderr, "lancius_graph_save failed: %s\n",
                          lancius_error_string(lancius_get_error()));
     lancius_graph_destroy(g);
-    free(W1f);free(b1f);free(W3f);free(b3f);
+    free(W1f);free(b1f);free(W3f);free(b3f);free(Wsf);free(bsf);
     return rc;
 }
 
@@ -779,6 +855,7 @@ int main(int argc, char** argv){
         else if (!strcmp(argv[i], "--resume") && i+1 < argc) resume_path=argv[++i];
         else if (!strcmp(argv[i], "--init-from") && i+1 < argc) init_from=argv[++i];
         else if (!strcmp(argv[i], "--bce")) OBJECTIVE_BCE=1;
+        else if (!strcmp(argv[i], "--skip")) USE_SKIP=1;
         else if (!strcmp(argv[i], "--save-dir") && i+1 < argc) save_dir=argv[++i];
         else if (argv[i][0] != '-') {
             switch (nposarg++) {
@@ -798,11 +875,12 @@ int main(int argc, char** argv){
         "  [--warmup-frac f] [--tol f] [--autoencode] [--inpaint] [--inpaint-coords \"53,57,61\"]\n"
         "  [--mask-inputs \"53,57,61\"] [--no-normalize]\n"
         "  [--early-stop-patience N] [--early-stop-min-delta f]\n"
-        "  [--resume PATH] [--save-dir D] [--init-from PATH] [--bce]\n"
+        "  [--resume PATH] [--save-dir D] [--init-from PATH] [--bce] [--skip]\n"
         "  [--export-lancius PATH] [--export-only] [--lancius-rows N] [--verify-lancius]\n"
         "\n"
         "Creation trainer: IN -> H1 -> H2 -> OUT (linear), MSE loss by default.\n"
         "--bce switches to BCE-with-logits on raw 0/1 predicate targets.\n"
+        "--skip adds a linear input->output path (exact-arithmetic aid).\n"
         "Trains models that CREATE outputs (conditional generation or\n"
         "autoencoding), unlike the judgement (classifier) trainers.\n");
         return 2;

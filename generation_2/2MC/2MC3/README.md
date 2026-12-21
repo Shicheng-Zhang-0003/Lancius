@@ -178,19 +178,24 @@ symbolic repair and no repair.
 | method | split | solved | unique | first |
 |---|---|---:|---:|---:|
 | MLP world (`14->64->64->2`, 5,250 params) | test_wild | **0.000** | 0.00 | — |
+| MLP world + linear skip (`--skip`, 5,280 params) | test_wild | **0.000** | 0.00 | — |
 | exact symbolic repair | test_wild | 1.000 | 27.02 | 1.32 |
 | OLS world model (closed form) | test_wild | **1.000** | 15.97 | 1.50 |
 
 The MLP world model reaches val residual MSE 1.53 (raw units) and repairs
 **nothing**: residual cancellation needs near-exact prediction, and the
-normalized tanh MLP does not deliver it on extrapolated magnitudes. The
+normalized tanh MLP does not deliver it on extrapolated magnitudes. Adding
+the linear skip path (`train_create --skip`, checkpoint v2 `CR8D`,
+backward-compatible with v1) cuts val MSE to 0.233 but test MSE explodes
+(1.27e14) on huge-`t0` extrapolation and repair is still 0.000. The
 diagnostic least-squares fit on the same features recovers the relation
 exactly (weights 1 on `c0, a0*t0^2, b0*t0` and `c1, a1*t0^2, b1*t0`,
 everything else ~1e-15) and solves 204/204 wild tasks. So the interaction
-features are sufficient; the failure is in the MLP's ability to represent
-an exact linear map at scale (spectral bias / tanh saturation), not in the
-representation. Exact symbolic repair is the declared tool-assisted
-ceiling (100%) and is not a creation score.
+features are sufficient; the failure is the MLP's ability to represent an
+exact linear map at scale (spectral bias / tanh saturation), and a skip
+connection improves the fit but not enough for exactness. Exact symbolic
+repair is the declared tool-assisted ceiling (100%) and is not a creation
+score.
 
 ## M4 second grammar: `poly_vector_zero` (2026-12-20)
 

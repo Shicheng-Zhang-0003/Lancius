@@ -49,7 +49,10 @@ def value_forward(model, X, bce):
     Xn = (X - muX) / sdX
     h1 = np.tanh(Xn @ W1 + b1)
     h2 = np.tanh(h1 @ W2 + b2)
-    raw = (h2 @ W3 + b3) * sdY + muY
+    raw = h2 @ W3 + b3
+    if getattr(model, "skip_W", None) is not None:
+        raw = raw + Xn @ model.skip_W + model.skip_b
+    raw = raw * sdY + muY
     return (_sigmoid(raw[:, 0]) if bce else raw[:, 0])
 
 

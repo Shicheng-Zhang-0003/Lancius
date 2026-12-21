@@ -33,6 +33,13 @@ MASK = (53, 57, 61)
 CONTEXT = (50, 55, 58, 59, 60)
 
 
+class Model(tuple):
+    """Checkpoint tuple (10 fields) plus optional linear-skip attributes."""
+
+    skip_W = None
+    skip_b = None
+
+
 def load_ckpt(path: str):
     buf = open(path, "rb").read()
     off = 0
@@ -45,8 +52,9 @@ def load_ckpt(path: str):
         return vals
 
     (magic,) = take("<I")
-    if magic != 0x43385243:  # "CR8C"
+    if magic not in (0x43385243, 0x43385244):  # "CR8C" v1 / "CR8D" v2
         raise SystemExit(f"FAIL: bad checkpoint magic {magic:#x}")
+    has_skip = magic == 0x43385244
     IN, OUT, H1, H2, BATCH = take("<5Q")
     # layout: long step, double best_mse, uint64 rng_state
     step = struct.unpack_from("<q", buf, off)[0]; off += 8
@@ -64,10 +72,19 @@ def load_ckpt(path: str):
     W1 = take_arr(IN * H1).reshape(IN, H1); b1 = take_arr(H1)
     W2 = take_arr(H1 * H2).reshape(H1, H2); b2 = take_arr(H2)
     W3 = take_arr(H2 * OUT).reshape(H2, OUT); b3 = take_arr(OUT)
+    Ws = bs = None
+    if has_skip:
+        Ws = take_arr(IN * OUT).reshape(IN, OUT); bs = take_arr(OUT)
     nparams = IN * H1 + H1 + H1 * H2 + H2 + H2 * OUT + OUT
+    if has_skip:
+        nparams += IN * OUT + OUT
     print(f"ckpt: {path} step={step} best_val_mse={best_mse:.6g} "
-          f"{IN}->{H1}->{H2}->{OUT} params={nparams} ({nparams/1e6:.3f}M)")
-    return muX, sdX, muY, sdY, W1, b1, W2, b2, W3, b3
+          f"{IN}->{H1}->{H2}->{OUT} params={nparams} ({nparams/1e6:.3f}M)"
+          + (" +skip" if has_skip else ""))
+    model = Model((muX, sdX, muY, sdY, W1, b1, W2, b2, W3, b3))
+    model.skip_W = Ws
+    model.skip_b = bs
+    return model
 
 
 def create(model, Xraw):
@@ -76,7 +93,10 @@ def create(model, Xraw):
     Xn[:, list(MASK)] = 0.0
     h1 = np.tanh(Xn @ W1 + b1)
     h2 = np.tanh(h1 @ W2 + b2)
-    return (h2 @ W3 + b3) * sdY + muY
+    z = h2 @ W3 + b3
+    if getattr(model, "skip_W", None) is not None:
+        z = z + Xn @ model.skip_W + model.skip_b
+    return z * sdY + muY
 
 
 def oracle_labels(X):

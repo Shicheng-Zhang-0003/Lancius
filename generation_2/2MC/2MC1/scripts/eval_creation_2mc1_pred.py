@@ -45,7 +45,10 @@ def create_pred(model, Xraw):
     Xn[:, PRED] = 0.0
     h1 = np.tanh(Xn @ W1 + b1)
     h2 = np.tanh(h1 @ W2 + b2)
-    return (h2 @ W3 + b3) * sdY + muY
+    z = h2 @ W3 + b3
+    if getattr(model, "skip_W", None) is not None:
+        z = z + Xn @ model.skip_W + model.skip_b
+    return z * sdY + muY
 
 
 def created_rows(X, pred):
