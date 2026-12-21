@@ -332,6 +332,28 @@ appear in pooled train/val, so per-fold models must be trained before those
 folds are reported. Geometry's clean fold 0 has 28 test rows and is not
 evidence.
 
+**Per-fold models (2026-12-20, data-starved lower bound).**
+`scripts/run_v2_fold_models_2mc2.sh` trained one separate 1.647M model per
+fold on that fold's train/val only (batch 16), then calibrated on the fold
+val and reported the fold test. Default / calibrated `bacc / false-valid /
+label-1 recall`:
+
+| family | fold 0 | fold 1 | fold 2 | fold 3 |
+|---|---|---|---|---|
+| probability | 0.9489/0.0912/0.667 -> 0.9648/0.0558/0.698 | 0.9252/0.0872/0.553 -> 0.9202/0.1225/0.408 | 0.9586/0.0737/0.571 -> 0.9679/0.0368/0.714 | 0.8887/0.2032/0.075 -> 0.8981/0.2014/0.000 |
+| combinatorics | 0.9258/0.0715/0.256 -> 0.8796/0.0537/0.311 | 0.8810/0.1186/0.452 -> 0.8877/0.1838/0.212 | 0.9124/0.1357/0.697 -> 0.8450/0.1131/0.697 | — |
+| geometry | 0.7308/0.5000/0.500 -> 1.0000/0.0000/1.000 | 0.9518/0.0964/0.000 -> 0.9548/0.0904/0.375 | 0.8815/0.2370/0.547 -> 0.9395/0.0957/1.000 | — |
+| logic | 0.9335/0.1331/0.613 -> 0.8906/0.0543/0.938 | 0.9495/0.1009/0.207 -> 0.9322/0.0498/0.268 | — | — |
+
+These models see only 1-2 training algorithms, so they are a starvation
+lower bound, not a fair measure of the fold: on fold 0 they are clearly
+worse than the pooled model (e.g. probability 0.9489 vs 0.9887,
+combinatorics 0.9258 vs 0.9924, logic 0.9335 vs 0.9965). Calibration is
+unstable on these tiny sets (it helps some folds and hurts others). A fair
+per-fold comparison needs pooled training with that fold's algorithm
+excluded, which is not run yet. Fold 0 of the pooled model remains the best
+clean estimate.
+
 **Warm restarts (2026-12-17, negative vs pooled).** Resuming the four
 scratch `small` checkpoints (`--resume last.bin`, 20 additional epochs to
 total 40, same seed/lr; best steps algebra 2680, calculus 1760,

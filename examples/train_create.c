@@ -895,12 +895,14 @@ int main(int argc, char** argv){
             die2("--export-only: cannot load", bestp);
         printf("export-only: %s (step=%ld best_mse=%.6g)\n",
                bestp, ckpt_step, ckpt_best);
-        if (export_lancius(&m, export_path, lancius_rows, muX, sdX, muY, sdY) != 0)
+        size_t erows = lancius_rows < te.n ? lancius_rows : te.n;
+        if (erows < 1) erows = 1;
+        if (export_lancius(&m, export_path, erows, muX, sdX, muY, sdY) != 0)
             die("export-lancius failed");
         printf("exported %s (%zu rows, normalization folded: raw-in/raw-out)\n",
-               export_path, lancius_rows);
+               export_path, erows);
         if (do_verify_rt) {
-            size_t vn = lancius_rows < te.n ? lancius_rows : te.n;
+            size_t vn = erows;
             int vrc = verify_lancius(export_path, &m, te.X, vn,
                                      muX, sdX, muY, sdY);
             if (vrc != 0) die("verify-lancius failed");
@@ -1073,13 +1075,15 @@ int main(int argc, char** argv){
     printf("================================================================\n");
 
     if (export_path) {
-        if (export_lancius(&m, export_path, lancius_rows, muX, sdX, muY, sdY) != 0)
+        size_t erows = lancius_rows < te.n ? lancius_rows : te.n;
+        if (erows < 1) erows = 1;
+        if (export_lancius(&m, export_path, erows, muX, sdX, muY, sdY) != 0)
             die("export failed");
         printf("exported %s (%zu rows, normalization folded: raw-in/raw-out)\n",
-               export_path, lancius_rows);
+               export_path, erows);
         if (do_verify_rt) {
-            /* verify on RAW test inputs (first lancius_rows rows) */
-            size_t vn = lancius_rows < te.n ? lancius_rows : te.n;
+            /* verify on RAW test inputs (first erows rows) */
+            size_t vn = erows;
             /* te.X is normalized in memory; rebuild raw for the first vn rows */
             double* Xraw=(double *)(void *)malloc(vn*IN*sizeof(double));
             if (!Xraw) die("verify buffers");
