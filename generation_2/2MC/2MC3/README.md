@@ -102,7 +102,8 @@ split is the headline; interpolation is reported only for comparison.
 - **M1** generator v0 (grammar enumeration + exact checker), measure
   coverage/search cost; this is the floor any learned proposal must beat
   (done: `scripts/eval_wild_generator.py`).
-- **M2** learned proposal/value head; ablation vs M1 at equal checker budget.
+- **M2** learned proposal/value head; ablation vs M1 at equal checker budget
+  (value head v0 measured: mixed, see below).
 - **M3** wild + adversarial stress, parser parity, fail-closed battery.
 - **M4** second grammar, only after M1-M3 evidence.
 
@@ -137,6 +138,29 @@ Read honestly:
 Next (M2): a learned proposal/value head over the same candidate grammar,
 compared with the grid floor at equal checker budget; the value head must
 rank promising candidates because the grid is too sparse to enumerate.
+
+## M2 value head (2026-12-20, mixed)
+
+`scripts/gen_value_corpus.py` labels pure grid candidates with the exact
+checker (FEAT 10 = 4 prompt + 6 coefficients, OUT 1) and
+`scripts/eval_value_search.py` ranks a 2048-candidate pool by the value
+head, exact-checks the top 64, and compares with complexity order at the
+same budget (4,929-param `10->64->64->1` BCE model).
+
+| run | split | value solved / unique | baseline solved / unique |
+|---|---|---:|---:|
+| v0 (256 cands, 0.85% pos) | test_wild | 0.103 / 1.40 | 0.559 / 1.74 |
+| balanced (1024 cands, pos x8) | train | 0.500 / 1.92 | 0.540 / 0.98 |
+| balanced | test_interp | 0.487 / 1.79 | 0.537 / 0.95 |
+| balanced | test_wild | 0.338 / 0.91 | 0.559 / 1.74 |
+
+The naive value head is much worse than enumeration. With positive
+oversampling it trades a little solved rate for roughly twice the distinct
+witnesses in-distribution, but it still loses on the wild split: it has not
+learned the large-denominator arithmetic and over-ranks its training
+distribution. This is a negative OOD result for M2 v0, not a win; the next
+attempt needs scale-aware features (or a checker world model) rather than a
+wider MLP.
 
 ## Layout
 

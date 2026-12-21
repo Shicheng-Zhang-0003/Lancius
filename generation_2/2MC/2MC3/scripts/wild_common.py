@@ -174,5 +174,18 @@ def normalize_poly(coef):
     return tuple(x / nz for x in c)
 
 
+def grid_candidates(coef_range=2):
+    """Expanded integer coefficient pairs, simple polynomials first."""
+    vals = [(a, b, c) for a in range(-coef_range, coef_range + 1)
+            for b in range(-coef_range, coef_range + 1)
+            for c in range(-coef_range, coef_range + 1)]
+    vals.sort(key=lambda v: (sum(abs(x) for x in v),
+                             sum(x != 0 for x in v), v))
+    pairs = [(c0, c1) for c0 in vals for c1 in vals]
+    pairs.sort(key=lambda pr: (sum(abs(x) for x in pr[0])
+                               + sum(abs(x) for x in pr[1]), pr))
+    return pairs
+
+
 def canonical_coeffs(p: int, q: int, distinct: int):
     return C.canonical_coeffs(p, q, distinct)
