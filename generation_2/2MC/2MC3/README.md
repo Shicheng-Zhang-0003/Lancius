@@ -1,10 +1,10 @@
 # 2MC3 - wild, on-the-fly creation
 
-Status: **scoped (2026-12-20), not started**. `2MC2` recreates calibrated
-predicate rows and scores fixed-corpus witnesses; 2MC3 is the phase where
-the model has to *construct* a valid object for a prompt it has never seen,
-with the exact checker as the only acceptance oracle. Nothing here is
-implemented yet; this file is the contract to build against.
+Status: **M1 floor measured (2026-12-20)**; M2 (learned proposal) not
+started. `2MC2` recreates calibrated predicate rows and scores fixed-corpus
+witnesses; 2MC3 is the phase where the model has to *construct* a valid
+object for a prompt it has never seen, with the exact checker as the only
+acceptance oracle.
 
 ## Why 2MC3 is not 2MC2
 
@@ -95,12 +95,48 @@ split is the headline; interpolation is reported only for comparison.
 
 ## Milestones
 
-- **M0** contract + corpus/task spec for `poly_vector_create` wild prompts.
+- **M0** contract + corpus/task spec for `poly_vector_create` wild prompts
+  (done: `scripts/wild_common.py`; 545 tasks, all prompts re-parsed and
+  audited to the exact `(t0, distinct)` spec, 0 failures; unsupported
+  prompts fail closed 3/3).
 - **M1** generator v0 (grammar enumeration + exact checker), measure
-  coverage/search cost; this is the floor any learned proposal must beat.
+  coverage/search cost; this is the floor any learned proposal must beat
+  (done: `scripts/eval_wild_generator.py`).
 - **M2** learned proposal/value head; ablation vs M1 at equal checker budget.
 - **M3** wild + adversarial stress, parser parity, fail-closed battery.
 - **M4** second grammar, only after M1-M3 evidence.
+
+## M1 results (2026-12-20, exact checker, 64/2048 proposal budgets)
+
+`corpus_wild/m1_floor.json`; `root` = tool-assisted factor proposal
+`(q*t-p)*(m*t+n)` (uses prompt parameters), `grid` = pure expanded
+integer-coefficient proposal from `[-2,2]^9` (never reads the prompt).
+
+| split | n | root solved | root unique | grid solved | grid unique | grid multi-witness |
+|---|---:|---:|---:|---:|---:|---:|
+| train | 100 | 1.000 | 24.00 | 0.600 | 2.90 | 0.200 |
+| val | 50 | 1.000 | 24.00 | 0.600 | 2.90 | 0.200 |
+| test_interp | 160 | 1.000 | 24.00 | 0.575 | 2.52 | 0.150 |
+| test_wild | 204 | 1.000 | 24.00 | 0.559 | 6.76 | 0.118 |
+| test_adversarial | 31 | 0.903 (fail-closed 1.0) | 21.68 | 0.645 | 25.23 | 0.387 |
+
+Read honestly:
+
+- The root proposal solves 100% at the first proposal by construction; it
+  is a coverage/diversity probe, not a creation score. It finds many
+  non-canonical witnesses (canonical-first rate 0.0), which is what the
+  diversity metric is for.
+- The pure grid proposal is the real neural-substrate floor: ~56-60%
+  solved with a handful of unique witnesses. It *cannot* solve large
+  denominators: an integer coefficient set bounded by 2 can only have
+  roots `p/q` with `q | leading coefficient`, so huge-`q` prompts are
+  unrepresentable. That is an expressivity limit, not a training failure.
+- Adversarial unsupported prompts (`sqrt(2)`, `pi`, `1/0`) fail closed in
+  both modes (no fabricated witness), as required.
+
+Next (M2): a learned proposal/value head over the same candidate grammar,
+compared with the grid floor at equal checker budget; the value head must
+rank promising candidates because the grid is too sparse to enumerate.
 
 ## Layout
 
