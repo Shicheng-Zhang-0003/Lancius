@@ -292,8 +292,31 @@ Every component is monic, so `b = 1` is absorbed and the learned concept is
 the quadratic-formula numerator `(-b + s*sqrt(b^2-4ac))`. It is the same
 kind of result as on the first grammar: a recognizable mathematical
 formula emerges from compression, with a held-out description-length gain.
-It is not yet a proof that the abstraction improves generation on this
-grammar -- that needs a bounded enumerator for the second grammar.
+
+`scripts/second_grammar_enumerator.py` tests generation on that grammar:
+enumerate exact answer expressions over the component coefficients and
+constants up to a node budget, with and without the learned `A0/A1/A3`
+nodes (no `sqrt` primitive without the library), and count tasks whose
+acceptable common-root set is hit.
+
+| budget K | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| without library | 0.167 | 0.167 | 0.583 | 0.583 | 0.833 | 0.833 | 1.000 | 1.000 | 1.000 |
+| with library | 0.167 | 0.167 | 0.583 | 0.583 | 0.833 | **1.000** | 1.000 | 1.000 | 1.000 |
+
+The library buys exactly one budget step (K=6). This is a weak positive and
+an honest limit: the second grammar's answers are rational and already
+expressible by bounded coefficient arithmetic, so `sqrt` is not needed to
+hit them; the abstraction helps only where the plain expression is one node
+too long. Enumerating with library (4m24s) is also the expensive path.
+
+**Cross-grammar transfer.** Applying the library learned on one grammar to
+the other grammar's held-out programs gives **zero uses and zero DL
+reduction in both directions** (polyvec -> polyzero `864 -> 864`,
+polyzero -> polyvec `4368 -> 4368`). The abstractions are grammar-specific:
+their leaves and operators do not occur in the other language. Transfer
+would need a shared program representation, not just shared combinator
+syntax.
 
 ## Layout
 

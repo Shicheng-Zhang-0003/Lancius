@@ -256,6 +256,11 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--grammar", default="polyvec",
                     choices=("polyvec", "polyzero"))
+    ap.add_argument("--transfer-from", default=None,
+                    choices=("polyvec", "polyzero"),
+                    help="learn the library on the other grammar's train "
+                         "programs and apply it to this grammar's held-out "
+                         "programs")
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
     if args.grammar == "polyzero":
@@ -283,6 +288,34 @@ def main() -> int:
     base_hold = dl(hold_progs, [], args.lam)
     print(f"train programs={len(train_progs)} DL={base_train:.1f} | "
           f"held-out programs={len(hold_progs)} DL={base_hold:.1f}")
+    if args.transfer_from:
+        if args.transfer_from == "polyzero":
+            import wild_polyzero as PZ2
+            src_tasks = [t for t in PZ2.build_tasks()
+                         if t["split"] == "train"]
+            src_progs = [p for t in src_tasks
+                         for p in [polyzero_program(t)] if p is not None]
+        else:
+            src_tasks = [t for t in W.build_tasks()
+                         if t["split"] == "train" and t.get("t0")]
+            src_progs = [task_program(t)[0] for t in src_tasks] + \
+                        [task_program(t)[1] for t in src_tasks]
+        src_lib, _sp, _sd = learn_library(
+            src_progs, args.max_abstractions, args.pairs, args.lam, args.seed)
+        hold = list(hold_progs)
+        for name, tpl, _d in src_lib:
+            hold = rewrite_all(hold, tpl, name)
+        use = {}
+        for prog in hold:
+            for s_ in subterms(prog):
+                if s_[0] == "lib":
+                    use[s_[1]] = use.get(s_[1], 0) + 1
+        transferred = dl(hold, [], args.lam)
+        print(f"cross-grammar transfer {args.transfer_from} -> "
+              f"{args.grammar}: library={len(src_lib)} "
+              f"held-out DL {base_hold:.1f} -> {transferred:.1f} "
+              f"uses={use}")
+        return 0
     lib, rewritten, cur_train = learn_library(
         train_progs, args.max_abstractions, args.pairs, args.lam, args.seed)
     # apply the learned library to held-out programs in order
