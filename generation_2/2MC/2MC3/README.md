@@ -110,6 +110,8 @@ split is the headline; interpolation is reported only for comparison.
 - **M4** second grammar (`poly_vector_zero` common-root task; measured:
   exact solver 1.000, bounded pure grid 1.000 seen / 0.250 interp / 0.000
   wild, see below).
+- **M5** program representation + MDL library learning (measured: 4
+  abstractions, held-out description length -51.4%, see below).
 
 ## M1 results (2026-12-20, exact checker, 64/2048 proposal budgets)
 
@@ -219,6 +221,41 @@ construction (tool-assisted), while bounded pure enumeration collapses as
 soon as `t0` leaves the grid (large denominators/magnitudes). No learned
 model is attached to this grammar yet; it exists as a second exact checker
 to test transfer once one is.
+
+## M5 program representation + library learning (2026-12-20)
+
+`scripts/program_library.py` represents witnesses as small polynomial
+programs (`t`, rational constants, add, mul, pow2) instead of coefficient
+vectors. The canonical witness for a task is `p0 = q*t - p`,
+`p1 = p0*(1 + d*t)`. A greedy MDL loop anti-unifies pairs of subterms and
+keeps an abstraction only when
+
+```
+DL = sum_programs size(rewrite(prog, library))
+     + lambda * sum_defs size(definition)
+```
+
+decreases. Learned on the 200 train programs, applied to 728 held-out
+programs:
+
+```
+A0 := ($0 * t) + $1                 # linear root form
+A1 := A0($0, $1) * (1 + t)          # distinctness construction
+A2 := A0($0, -1)                   # constant specialization
+A3 := A0($0, 2)
+train DL      1200.0 -> 558.0
+held-out DL   4368.0 -> 2124.0   (-51.4%)
+held-out uses A0 486, A1 182, A2 30, A3 30
+```
+
+This is the first result matching "invent a reusable mathematical
+concept": the learner discovers the linear root form and the construction
+that turns one witness into a distinct second one, and the abstractions pay
+for themselves on held-out programs. It is still small: a hand-written
+program language, four abstractions, and constant specializations that
+transfer only because the same constants recur. Extending the program
+language and testing whether learned abstractions help a bounded
+enumerator on a *new* grammar is the next step.
 
 ## Layout
 
