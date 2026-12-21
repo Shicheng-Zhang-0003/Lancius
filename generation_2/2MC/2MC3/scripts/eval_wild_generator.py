@@ -52,19 +52,6 @@ def _root_candidates(p, q, distinct, mult_range):
                     yield (m0, n0, m1, n1)
 
 
-def _grid_candidates(coef_range):
-    vals = [(a, b, c) for a in range(-coef_range, coef_range + 1)
-            for b in range(-coef_range, coef_range + 1)
-            for c in range(-coef_range, coef_range + 1)]
-    # Simple polynomials first: low total degree-of-freedom before high.
-    vals.sort(key=lambda v: (sum(abs(x) for x in v),
-                             sum(x != 0 for x in v), v))
-    pairs = [(c0, c1) for c0 in vals for c1 in vals]
-    pairs.sort(key=lambda pr: (sum(abs(x) for x in pr[0])
-                               + sum(abs(x) for x in pr[1]), pr))
-    yield from pairs
-
-
 def _normalized_pair(c0, c1):
     return (W.normalize_poly(c0), W.normalize_poly(c1))
 
@@ -78,7 +65,7 @@ def run_task(task, mode, budget, mult_range=4, coef_range=2,
         cands = _root_candidates(p, q, d, mult_range)
         budget = min(budget, 64)
     else:
-        cands = _grid_candidates(coef_range)
+        cands = W.grid_candidates(coef_range)
         budget = grid_budget
     rng = np.random.default_rng(task["id"])
     calls = 0
