@@ -395,6 +395,62 @@ def _uniform_sample(task, rng):
     return ok, (info[2] if info else None)
 
 
+def sample_sequences(policy, tasks, rng, samples=16):
+    seqs = []
+    for task in tasks:
+        seq = []
+        for _ in range(samples):
+            _r, ok, _info = build_trace(policy, task, rng)
+            seq.append(bool(ok))
+        seqs.append(seq)
+    return seqs
+
+
+def sprt_decision(seq, p0, p1, alpha, beta):
+    """Wald SPRT on the per-sample accept Bernoulli; returns (n, H)."""
+    A = np.log((1 - beta) / alpha)
+    B = np.log(beta / (1 - alpha))
+    llr = 0.0
+    for n, ok in enumerate(seq, 1):
+        llr += np.log(p1 / p0) if ok else np.log((1 - p1) / (1 - p0))
+        if llr >= A:
+            return n, "H1"
+        if llr <= B:
+            return n, "H0"
+    return len(seq), "H1" if any(seq) else "H0"
+
+
+def stopping_report(seqs, alpha=0.05, beta=0.1, p0=0.5, p1=0.8):
+    fixed = [any(s) for s in seqs]
+    spr = [sprt_decision(s, p0, p1, alpha, beta) for s in seqs]
+    spr_solved = [h == "H1" and any(s) for s, (_n, h) in zip(seqs, spr)]
+    fn = sum(1 for f, d in zip(fixed, spr_solved) if f and not d)
+    # split-conformal cap: first-accept quantile among solved val prompts
+    firsts = [next((i + 1 for i, ok in enumerate(s) if ok), None)
+              for s in seqs if any(s)]
+    K = None
+    if firsts:
+        K = int(np.quantile(firsts, 1 - alpha, method="higher"))
+        K = max(1, min(K, len(seqs[0])))
+    used, missed = [], 0
+    for s, f in zip(seqs, fixed):
+        fa = next((i + 1 for i, ok in enumerate(s) if ok), len(s) + 1)
+        used.append(min(fa, K))
+        if f and fa > K:
+            missed += 1
+    n_fixed = sum(len(s) for s in seqs)
+    return {
+        "fixed_solved": round(float(np.mean(fixed)), 4),
+        "sprt_mean_samples": round(float(np.mean([n for n, _h in spr])), 3),
+        "sprt_solved": round(float(np.mean(spr_solved)), 4),
+        "sprt_false_negative": fn,
+        "conformal_K": K,
+        "conformal_mean_samples": round(float(np.mean(used)), 3),
+        "conformal_missed": missed,
+        "fixed_samples": n_fixed,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--iters", type=int, default=300)
@@ -486,6 +542,20 @@ def main() -> int:
                      "uniform_acc": unif[0], "uniform_unique": unif[1]}
         print(f"{name:12s} policy acc={learned[0]:.3f} unique={learned[1]:.2f}"
               f" | uniform acc={unif[0]:.3f} unique={unif[1]:.2f}")
+    # SPRT / conformal early stopping (post-hoc on fresh 16-sample runs).
+    print("\nstopping analysis (16 samples/prompt fixed):")
+    out["stopping"] = {}
+    for name, ts in (("val", val), ("test_interp", interp),
+                     ("test_wild", wild)):
+        seqs = sample_sequences(policy, ts, rng)
+        r = stopping_report(seqs)
+        out["stopping"][name] = r
+        print(f"{name:12s} fixed solved={r['fixed_solved']:.3f} | "
+              f"SPRT n={r['sprt_mean_samples']:.2f} solved={r['sprt_solved']:.3f} "
+              f"fn={r['sprt_false_negative']} | "
+              f"conformal K={r['conformal_K']} "
+              f"n={r['conformal_mean_samples']:.2f} "
+              f"missed={r['conformal_missed']}")
     if args.out_json:
         with open(args.out_json, "w") as fh:
             json.dump(out, fh, indent=1)
