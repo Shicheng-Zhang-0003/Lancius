@@ -34,13 +34,27 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import wild_common as W  # noqa: E402
 
-LEAVES = ["t", "p", "q", "0", "1", "2"]
+LEAVES = ["t", "p", "np", "q", "0", "1", "2"]
 OPS = {"add": 2, "sub": 2, "mul": 2, "pow2": 1}
-VOCAB = LEAVES + list(OPS)
+LIB_OPS = {"A0": 2, "A1": 2}   # A0(a,b)=a*t+b, A1=A0*(1+t)
+BASE_VOCAB = LEAVES + list(OPS)
+LIB_VOCAB = BASE_VOCAB + list(LIB_OPS)
+VOCAB = BASE_VOCAB
 VIDX = {v: i for i, v in enumerate(VOCAB)}
 ARITY = {v: 0 for v in LEAVES}
 ARITY.update(OPS)
 MAXTOK = 16  # per component
+
+
+def set_library(on):
+    global VOCAB, VIDX, ARITY, NIN
+    VOCAB = LIB_VOCAB if on else BASE_VOCAB
+    VIDX = {v: i for i, v in enumerate(VOCAB)}
+    ARITY = {v: 0 for v in LEAVES}
+    ARITY.update(OPS)
+    if on:
+        ARITY.update(LIB_OPS)
+    NIN = 4 + 3 + 6 + 3 + len(OPS) + 4 * len(VOCAB)
 
 
 def allowed(need, emitted):
@@ -63,6 +77,13 @@ def apply_op(tok, args):
         return (a[1] * a[1] + 2 * a[0] * a[2], 2 * a[1] * a[2],
                 a[2] * a[2])
     a, b = args
+    if tok == "A0":
+        # A0(a,b) = a*t + b, degree-2 truncated
+        return (a[1] + b[0], a[2] + b[1], b[2])
+    if tok == "A1":
+        # A1(a,b) = A0(a,b) * (1 + t)
+        base = (a[1] + b[0], a[2] + b[1], b[2])
+        return (base[0] + base[1], base[1] + base[2], base[2])
     if tok == "add":
         return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
     if tok == "sub":
@@ -94,7 +115,7 @@ def state_features(task, comp, need, emitted, stack, prev_comp, opcount,
     return np.asarray(feats, dtype=np.float64)
 
 
-NIN = 4 + 3 + 6 + 3 + len(OPS) + 4 * len(VOCAB)  # 64
+NIN = 0  # set by set_library()
 
 
 class Policy:
@@ -126,6 +147,14 @@ class Policy:
         pr /= pr.sum()
         a = int(rng.choice(len(pr), p=pr))
         return a, (h1, h2, a, pr)
+
+    def copy(self):
+        new = Policy.__new__(Policy)
+        new.params = {k: v.copy() for k, v in self.params.items()}
+        new.m = {k: v.copy() for k, v in self.m.items()}
+        new.v = {k: v.copy() for k, v in self.v.items()}
+        new.t = self.t
+        return new
 
     def grad_step(self, grads, lr, beta1=0.9, beta2=0.999, eps=1e-8):
         self.t += 1
@@ -161,6 +190,8 @@ def build_trace(policy, task, rng):
                     stack.append((F(0), F(1), F(0)))
                 elif tok == "p":
                     stack.append((F(0), F(0), F(p)))
+                elif tok == "np":
+                    stack.append((F(0), F(0), F(-p)))
                 elif tok == "q":
                     stack.append((F(0), F(0), F(q)))
                 else:
@@ -217,6 +248,9 @@ def expert_tokens(task):
     p0 = q*t - p; p1 = p0 (not distinct) or p0*(1+t) (distinct).  When
     t0 = 0, p0*(1+t) == p0 as polynomials, so use p0 + t instead.
     """
+    if "A0" in VOCAB:
+        p0 = ["A0", "q", "np"]
+        return p0 + (["A1", "q", "np"] if task["distinct"] else p0)
     p0 = ["sub", "mul", "q", "t", "p"]
     if not task["distinct"]:
         return p0 + p0
@@ -253,6 +287,8 @@ def build_forced(policy, task, tokens):
                     stack.append((F(0), F(1), F(0)))
                 elif tok == "p":
                     stack.append((F(0), F(0), F(p)))
+                elif tok == "np":
+                    stack.append((F(0), F(0), F(-p)))
                 elif tok == "q":
                     stack.append((F(0), F(0), F(q)))
                 else:
@@ -297,7 +333,7 @@ def ce_grad(policy, states):
     return grads
 
 
-def policy_grad(policy, states, adv):
+def policy_grad(policy, states, adv, ref=None, beta=0.0):
     grads = {k: np.zeros_like(v) for k, v in policy.params.items()}
     for (x, mask, a), ad in zip(states, adv):
         h1, h2, logits = policy.forward(x)
@@ -308,6 +344,15 @@ def policy_grad(policy, states, adv):
         H = -float(np.sum(pr * np.log(pr + 1e-20)))
         dz = -ad * pr - 0.01 * pr * (np.log(pr + 1e-20) + H)
         dz[a] += ad
+        if ref is not None and beta > 0.0:
+            _r1, _r2, rlogits = ref.forward(x)
+            rlogits = np.where(mask, rlogits, -1e30)
+            rz = rlogits - rlogits.max()
+            pref = np.exp(rz)
+            pref /= pref.sum()
+            logpr = np.log(pr + 1e-20)
+            kl = float(np.sum(pr * (logpr - np.log(pref + 1e-20))))
+            dz += beta * pr * (logpr - np.log(pref + 1e-20) - kl)
         grads["W3"] += np.outer(h2, dz)
         grads["b3"] += dz
         dh2 = (dz @ policy.params["W3"].T) * (1 - h2 * h2)
@@ -357,12 +402,16 @@ def main() -> int:
     ap.add_argument("--batch-prompts", type=int, default=8)
     ap.add_argument("--lr", type=float, default=0.01)
     ap.add_argument("--pretrain-iters", type=int, default=40)
+    ap.add_argument("--kl-beta", type=float, default=0.5)
+    ap.add_argument("--library", action="store_true",
+                    help="include the M5 abstractions A0/A1 in the grammar")
     ap.add_argument("--expert-iters", type=int, default=0,
                     help="STaR-style iterations: sample, keep exact accepts, "
                          "retrain by cross-entropy")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
+    set_library(args.library)
     rng = np.random.default_rng(args.seed)
     tasks = [t for t in W.build_tasks() if t.get("t0")]
     train = [t for t in tasks if t["split"] == "train"]
@@ -401,6 +450,7 @@ def main() -> int:
         sv, uv = evaluate(policy, val, rng)
         print(f"expert {eit:3d} accepted={n_ok}/{len(batch)*args.group} "
               f"val acc={sv:.3f} unique={uv:.2f}")
+    ref_policy = policy.copy()
     for it in range(1, args.iters + 1):
         batch = [train[i] for i in rng.choice(len(train),
                                              size=args.batch_prompts,
@@ -409,17 +459,18 @@ def main() -> int:
         for task in batch:
             group = [build_trace(policy, task, rng)
                      for _ in range(args.group)]
-            rewards = np.array([g[0] for g in group])
+            rewards = np.array([g[1] for g in group], dtype=np.float64)
             mean = rewards.mean()
-            for reward, _ok, info in group:
+            for _reward, ok, info in group:
                 if info is None:
                     continue
-                adv = float(np.clip(reward - mean, -2.0, 2.0))
+                adv = float(np.clip(float(ok) - mean, -1.0, 1.0))
                 logps, states, _key = info
                 all_adv += [adv] * len(states)
                 all_states += states
         if all_states:
-            grads = policy_grad(policy, all_states, all_adv)
+            grads = policy_grad(policy, all_states, all_adv,
+                                ref_policy, args.kl_beta)
             policy.grad_step(grads, args.lr)
         if it % 50 == 0 or it == 1:
             sv, uv = evaluate(policy, val, rng)

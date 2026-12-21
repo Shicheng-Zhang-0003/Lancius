@@ -363,7 +363,18 @@ still accepts them).
 |---|---:|---:|---:|
 | uniform-random policy | 0.000 | 0.000 | 0.020 |
 | behavior cloning on verified seeds | 0.580 | — | — |
-| + expert iteration (STaR) | **0.560** | **0.537** | **0.490** |
+| + expert iteration (STaR) | 0.560 | 0.537 | 0.490 |
+| + KL-anchored exact-reward GRPO | 0.620 | 0.588 | 0.446 |
+| + library abstractions `A0/A1` in the grammar | **1.000** | **1.000** | **0.863** |
+
+All numbers are 16-sample acceptance (i.e. best-of-16 over the policy, the
+same as `lancius_generate_best_of` with the exact checker as the score
+callback); expert iteration is rejection-sampling self-training
+(`lancius_rejection_sample` pattern). The library row is the headline: M5's
+learned abstractions `A0(a,b)=a*t+b` and `A1=A0*(1+t)` as grammar tokens
+raise wild acceptance from 0.446-0.490 to **0.863** at the same token
+budget, with more distinct witnesses (1.17-1.52 vs ~0.6). This is the first
+measured loop where a learned abstraction improves creation itself.
 
 Seeds are checker-verified constructions (`p0 = q*t-p`,
 `p1 = p0*(1+t)`, or `p0+t` when `t0=0`). Expert iteration samples programs,
@@ -371,8 +382,10 @@ keeps only exact accepts, and retrains by cross-entropy. It plateaus at
 ~0.6 acceptance with ~1 distinct witness per solved prompt.
 
 Negative result: GRPO with a dense verifier-shaped reward drove val
-acceptance from 0.54 to **0.00** (no KL anchor, sparse exact reward), so
-the recorded method is expert iteration. Two real bugs were found while
+acceptance from 0.54 to **0.00**. With exact 0/1 reward, a KL anchor to the
+BC policy and clipped advantages it no longer collapses, but it only ties
+the expert-iteration policy (0.62/0.588/0.446), so expert iteration plus the
+library is the recorded method. Two real bugs were found while
 building this: the degree-2 polynomial product was mis-indexed (it
 truncated the wrong terms), and appending tokens after a complete prefix
 expression composes inside its last operand rather than forming a new
