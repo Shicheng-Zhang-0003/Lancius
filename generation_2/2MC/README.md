@@ -145,12 +145,16 @@ inputs with the set's statistics.
 |---|---|---|
 | **2MC1** | Bottleneck ablation report; augmented-row format spec + corpus generator v1 (covered algos as controls); per-set mu/sd tooling; **creation-only 30.1M pooled-I7 model trained 2026-12-07** (masked MSE 0.082–0.137/family — see `2MC1/README.md`) | Ablation confirms context-bit dominance; generator reproduces sparse targets bit-exactly when content block zeroed |
 | **2MC2** | Specialist creation models under the micromodel budget (see `2MC2/README.md`): P0 contract, per-family corpus slices, right-sized MSE baselines, then decision-head and shared-trunk/family-head A/B; plus the folded `poly_vector_create` rational content-creation task under `2MC2/creation/` (former 2MC3 pilot absorbed here) | P0 frozen; per-family baselines on the evaluable families beat pooled on per-algo / false-valid / label-1 gates; no claim without eval/stress/export; creation task reports pure-model vs decoder-enabled exact-checker acceptance separately |
+| **2MC3** | Wild, on-the-fly creation (see `2MC3/README.md`): construct *novel* witnesses for unseen prompts with the exact checker as the only oracle, measure unique-witness coverage, diversity and search cost | Wild exact acceptance + >=2 distinct witnesses on half of solvable prompts; zero false accepts; fail-closed on unsupported prompts |
 | **2MC4** | FDE integration in a 2M8-lineage solver: creation-ranked generative cycles, checker-accepted constructions; live replay of the 2026-12-06 transcript battery | Transcript cases pass live; raw-creation stress (2M6-style battery) ≥ prior baselines with 0 false accepts |
 | **2MC5+** | Scale-out candidates: more grammars (including the construction grammars started in 2MC2 creation), derivation-step conditioning, larger models, AdamW decision revisited | Per-phase gates; only on 2MC4 evidence |
 
 Construction grammar (`poly_vector_create` checker/parser, rational creation
-corpus and exact-acceptance evaluation) now lives in **2MC2** under
-`2MC2/creation/`; the separate 2MC3 phase is removed.
+corpus and exact-acceptance evaluation) lives in **2MC2** under
+`2MC2/creation/`; the former 2MC3 half-integer pilot is archived there under
+`pilot_2mc3/`. **2MC3 has been re-scoped** (2026-12-20) as wild, on-the-fly
+creation: novel checker-accepted witnesses for unseen prompts, with
+diversity and search-cost metrics (see `2MC3/README.md`).
 
 ## Layout (as phases land)
 
@@ -159,6 +163,7 @@ generation_2/2MC/
 ├── README.md          # this plan
 ├── 2MC1/README.md     # phase 1: ablation + format + corpus v1
 ├── 2MC2/…             # specialist creation models + creation/ rational poly_vector task
+├── 2MC3/README.md     # wild, on-the-fly creation contract (scoped)
 ├── 2MC4/…             # FDE integration solver + live battery
 └── (models/, corpus*/, training*/ gitignored, as in 2M5)
 ```
