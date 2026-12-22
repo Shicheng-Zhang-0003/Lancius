@@ -16,7 +16,7 @@ Lancius is primarily built with GNU Make.
 - GNU Make, or CMake 3.15+
 - Linux/POSIX (`pthread.h` and `unistd.h` are used; Windows/MSVC is not a
   target)
-- Python3 + NumPy for `make check-oracle` (hard requirement: `kernel_oracle.py`/`graph_oracle.py` import NumPy at module scope); PyTorch CPU for the full 276/276 evidence (`pip install --index-url https://download.pytorch.org/whl/cpu torch`; conv/math/trainlib layers have no non-circular NumPy fallback)
+- Python3 + NumPy for `make check-oracle` (hard requirement: `kernel_oracle.py`/`graph_oracle.py` import NumPy at module scope); PyTorch CPU for the full oracle evidence — 290 comparisons on the V1.3-RC1 tree (`pip install --index-url https://download.pytorch.org/whl/cpu torch`; conv/math/trainlib layers have no non-circular NumPy fallback)
 
 On Debian/Ubuntu-like systems:
 
@@ -105,10 +105,12 @@ python3 -m pip install onnx onnxruntime numpy
 
 ## Validation
 
-Lancius `V1.2-Stable` uses a layered validation suite. The stable release was
-gated on GCC 13 and re-run inside official GCC 14 and GCC 15 containers, plus
-real aarch64 and ILP32 (`-m32`) builds. Every gate below passed on GCC 13, 14
-and 15.
+Lancius `V1.3-RC1` uses a layered validation suite, inherited from the
+V1.2-Stable battery and extended with the training-framework audits (creation
+ops, the reference trainers, distributed, dynamic shapes, layers, profiler,
+metrics). The stable baseline was gated on GCC 13 and re-run inside official
+GCC 14 and GCC 15 containers, plus real aarch64 and ILP32 (`-m32`) builds.
+Every gate below passed on GCC 13, 14 and 15.
 
 The minimum development gate is:
 
@@ -168,6 +170,16 @@ This runs the primary regression and correctness suite, including:
   secret cookies + owner checks, pool_submit NULL_PTR, VM checked execution
   + trailing-HALT fix, planner fail-closed, Python TOCTOU + inflate caps,
   CLI topk 1..100. See `CHANGELOG.md` + `docs/DESPOT_TRUTH_V2.md` §20.
+- V1.3-RC1 training-framework audits: creation ops (`audit_creation_ops`,
+  1111 checks incl. op-registry/serialization walks), the training framework
+  (94 checks incl. gradchecks), train backward incl. higher-order, per-sample
+  gradients and hooks (62), dynamic shapes incl. symbolic dims and packing
+  (117), distributed collectives/DP/ZeRO-1/tensor-parallel (31), layers,
+  profiler/anomaly, metrics/TensorBoard events, mixed precision and
+  checkpointing; plus the reference trainers with convergence gates —
+  `train_generate`, `train_text_lm`, `train_create_judge`, `train_grpo`,
+  `train_dpo`, `train_ppo`. The tallies are in the
+  [release notes](../releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md).
 
 Every audit in the gate propagates failures through its exit code: a green
 `make check` means every check passed, not just that binaries ran.
@@ -262,7 +274,8 @@ python3 tools/audit/audit_pytorch_parity.py
 ### Gate Integrity Gates
 
 These exist because the gates above were written by the same person who wrote
-the code, and a gate nobody checked for its own ability to fail is decoration.
+the code; a gate whose ability to fail has never been demonstrated adds no
+evidence.
 
 ```bash
 make check-oracle     # recompute every kernel and graph op in NumPy/PyTorch/closed form
@@ -271,14 +284,13 @@ make check-ubstrict   # UBSan alone with -fno-sanitize-recover=all (signed overf
 make check-mutation   # inject real defects and require this gate to go red
 ```
 
-`make check-mutation` is the one that matters most: it makes 20 mutation
-attempts (18 real defects + 1 verified-neutral arena-rounding + 2 targets that
-cannot be located) and requires the gate to catch every real one. The first run
-caught 8 and **missed 7**; each of those 7 became a permanent check in
-`audit_v7_hardening`. The current tally is 17 caught, 1 verified behaviourally
-neutral, 0 holes, and 2 skipped coverage gaps (`clip_global_norm` and the
-`L1→L2` global-norm clip, both recorded in `KNOWN_LIMITATIONS.md`). Details and
-the per-mutation record are in `docs/DESPOT_TRUTH_V2.md` §16.
+`make check-mutation` is the one that matters most: it injects real defects
+and requires the gate to catch them. The first run caught 8 and **missed 7**;
+each of those 7 became a permanent check in `audit_v7_hardening`. The latest
+recorded run (the V1.3-RC1 release notes) made 20 attempts: 15 caught,
+0 survived, 1 verified behaviourally neutral, and 4 skipped pre-existing
+coverage gaps — tallies move with the tree as targets do. The per-mutation
+record is in `docs/DESPOT_TRUTH_V2.md` §16/§20.
 
 ### Cross-Compiler and Cross-Architecture Validation
 
@@ -307,9 +319,10 @@ own initialisation is unsupported there; this is a qemu limitation, not a
 Lancius defect.
 
 The external oracles were produced inside the GCC 14 and GCC 15 containers and
-compared on the host, so the checking side never links Lancius: 46/46 kernels,
-45/45 graph ops, 169/169 train-lib, 11/11 conv2d and 13/13
-reductions+softmax.
+compared on the host, so the checking side never links Lancius. The current
+oracle tally on the V1.3-RC1 tree is 290 comparisons: 52/52 kernels, 45/45
+graph ops, 169/169 train-lib, 11/11 conv2d and 13/13 reductions+softmax (the
+V1.2-Stable matrix recorded 46/46 kernels).
 
 ### Primary-source verification
 
@@ -333,8 +346,8 @@ remain unchecked, is `docs/DESPOT_TRUTH_V2.md` §17. Despot V9 (§20) re-proves
 every kernel against NumPy 2.5.1 / torch 2.13 CPU; Despot V10 (§21) adds
 `make check-physics`, which re-derives the same substrate a second time from
 IEEE 754-2019, ISO/IEC 60929 decimal arithmetic, zlib and the source papers —
-an engine that never executes Lancius and needs no torch: 284 oracle
-comparisons (46/46 kernels + 45/45 graph + 169/169 train-lib + 11/11 conv2d +
+an engine that never executes Lancius and needs no torch: 290 oracle
+comparisons (52/52 kernels + 45/45 graph + 169/169 train-lib + 11/11 conv2d +
 13/13 reductions+softmax) plus 56 physics checks, 0 skipped with torch present;
 `oracle_gate.sh` fails if torch present but skips>0.
 
@@ -344,6 +357,6 @@ Six gates run on every push (`check`, `check-long`, `check-sanitizers`,
 `.github/workflows/gate.yml`. `check-oracle` requires torch in CI (CPU wheel);
 local runs without torch stay green but report loud WARNING skips.
 `check-physics` needs only python3's standard library, so it stays green where
-torch is absent — but it is then the only gate that can speak about the
+torch is absent — but it is then the only gate that exercises the
 numerics substrate at all.
 

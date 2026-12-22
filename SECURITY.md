@@ -57,7 +57,7 @@ CLI topk 1..100 + 100k display bound. See `CHANGELOG.md` and
   detects corruption and accidental edits, not a hostile writer. The loader
   validates ranks, shapes, element counts and per-node budgets before allocating,
   and `LANCIUS_MAX_TENSOR_BYTES` bounds the total.
-- **The arena will not be talked into an OOM.** Alignment must be a power of two
+- **The arena rejects allocation requests that would overflow.** Alignment must be a power of two
   and at most 1 MiB, element counts are checked with overflow-guarded
   multiplication, and every absurd request returns `OVERFLOW` rather than
   wrapping into a multi-gigabyte grow. `H4` of the V7 audit pins the cap from

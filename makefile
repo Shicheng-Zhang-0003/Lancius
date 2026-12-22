@@ -214,11 +214,11 @@ clean:
 
 .PHONY: all clean help env check check-long check-sanitizers \
         check-oracle check-mutation \
-        check-ubstrict check-physics install uninstall
+        check-ubstrict check-physics bench_kernels install uninstall
 
 # ---- terminal friendliness: know where things are without searching -----
 help:
-	@echo "Lancius V1.2-Stable — outputs all live under build/ ($(BUILD)/bin, $(BUILD)/lib, $(BUILD)/obj)"
+	@echo "Lancius V1.3-RC1 — outputs all live under build/ ($(BUILD)/bin, $(BUILD)/lib, $(BUILD)/obj)"
 	@echo
 	@echo "  make               build everything (library + all binaries)"
 	@echo '  make env           print eval-able:  eval $$(make env)'
@@ -352,7 +352,7 @@ check: all
 check-long: check
 	$(BIN)/soak_fuzz
 	$(BIN)/fuzz_lancius 12345
-	@echo "V1.2-Stable long check complete."
+	@echo "V1.3-RC1 long check complete."
 
 # --- v11A1 Task 13b/c (known-answer + regression audits) live in the LINK
 # table above; the following is the V7 truth block on sanitizers. ---
@@ -422,5 +422,10 @@ check-mutation:
 # arithmetic + zlib + the source papers) that never executes Lancius. ---
 check-physics:
 	@./tools/audit/physics_gate.sh
+
+# --- measurement (never a gate): build then run the kernel bench. STATUS.md
+# and HOW_IT_WORKS.md document this verb; the binary alone is build/bin/bench_kernels. ---
+bench_kernels: $(BIN)/bench_kernels
+	$(BIN)/bench_kernels
 
 PREFIX ?= /usr/local

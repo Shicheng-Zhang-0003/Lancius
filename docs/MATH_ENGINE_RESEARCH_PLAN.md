@@ -251,7 +251,7 @@ Implement Euclid, extended Euclid, modular exponentiation/inverse, small-prime/p
 
 Implement exact finite probability first, then derivative rules and polynomial integration. Add inequality transformations with sign/domain conditions. Add certified intervals only where exact forms are insufficient.
 
-**Gate:** each theorem checker validates its assumptions and exact result; interval cases report bounds and inconclusive outcomes honestly.
+**Gate:** each theorem checker validates its assumptions and exact result; interval cases report bounds and inconclusive outcomes explicitly.
 
 ### Phase 6 — Bounded automation
 

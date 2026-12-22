@@ -77,3 +77,17 @@ Run parity validation against ONNX Runtime (fails non-zero on divergence):
 python3 tools/audit/audit_pytorch_parity.py
 ```
 
+## safetensors Interoperability
+
+`lancius_safetensors.h` (new in V1.3-RC1) reads and writes the standard
+safetensors container — F64/F32/F16/BF16 and integer/bool dtypes — with
+strict header validation (duplicate names, overlapping or out-of-bounds
+ranges, unknown dtypes and size mismatches fail loud), and can bind a named
+tensor straight into a graph INPUT node (`lancius_safetensors_bind_node`), so
+pretrained weights need no Lancius-specific conversion step.
+
+It is conversion-only: every tensor is read into a fresh FP64 buffer, so
+there is no zero-copy view and no mmap of huge checkpoints. It moves
+weights, not architectures — you still build the graph yourself. Boundaries:
+`KNOWN_LIMITATIONS.md`.
+

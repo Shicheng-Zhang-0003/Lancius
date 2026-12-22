@@ -107,7 +107,7 @@ capabilities 2M3 documented but never wired up made real:
   to `chat_verified.jsonl` (gitignored; `--session-log` to redirect
   or disable). Invalid/unverifiable verdicts store nothing.
 
-## Honest limits
+## Limits
 
 - Guided revision searches *pattern space* (predicate vectors), not answer
   space: it can point at a valid derivation structure but cannot invent

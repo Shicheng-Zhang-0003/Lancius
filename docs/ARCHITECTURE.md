@@ -1,11 +1,13 @@
-# Lancius V1.2-Stable Architecture Overview
+# Lancius Architecture Overview
 
-**Architecture of the V1.2-Stable release.** This page gives the shape of the
-system; [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) gives the pipeline stage by stage
-with the actual API names and files. The release is stable: the v2 model
-format and stable C ABI are frozen and compatible with V1.1-Stable, and the
-gate suite is green across GCC 13/14/15, Clang 18 (compile-clean), aarch64
-and 32-bit x86.
+**Architecture of the V1.3-RC1 release candidate: the V1.2-Stable
+architecture plus the additive training-framework line** (decode/sampling,
+policy losses, dynamic shapes, distributed execution, serving, interop,
+observability). This page gives the shape of the system;
+[`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) gives the pipeline stage by stage
+with the actual API names and files. The v2 model format and stable C ABI
+are frozen and compatible with V1.1-Stable; the gate suite is green across
+GCC 13/14/15, Clang 18 (compile-clean), aarch64 and 32-bit x86.
 
 ## High Level Pipeline
 
@@ -68,7 +70,7 @@ on diamond graphs. **V9: any planning error tears down and returns NULL**
 (never a partial plan + sticky error). Arena uses 32B footprints with `SIZE_MAX`-guarded
 `uintptr_t` align math. All profiling uses `_checked` sizing, never aborting.
 
-### Numerical Honesty
+### Numerical contracts
 
 V1.2-Stable executes N-dimensional trailing-rank broadcast
 (`out[I]=A[bcast(I)] OP B[bcast(I)]`, `out=max(a,b)`), max-subtracted
@@ -127,13 +129,19 @@ per-tensor quantization.
 
 ## Future Direction
 
-v12 development may expand:
+The v13 cycle may expand:
 
 -   ~~`SUM_AXIS_ND` for per-axis N-dim broadcast grad reduction~~ — shipped in
     R3-1 and made reachable in V7 (`docs/DESPOT_TRUTH_V2.md` §16.4); the op
     trains and its VJP is exact to ~1e-9 by central difference
--   FP32 operator expansion + FP32 KV-cache
--   broader ONNX coverage + dynamic shape exploration
+-   ~~FP32 operator expansion + FP32 KV-cache~~ — delivered in V1.3-RC1 as
+    native FP32 compute subsets (forward and backward, matmul with FP64
+    accumulation) and FP32 contiguous KV caches; the paged cache remains
+    FP64-only and full FP32 coverage is still open
+-   ~~dynamic shape exploration~~ — a first slice shipped in V1.3-RC1
+    (INPUT respecialization, symbolic dims, per-shape plan cache);
+    literal-attribute ops and backward-graph propagation remain boundaries
+-   broader ONNX coverage (still LeNet-class)
 -   backend support, optimization passes, ecosystem integration
 
 
@@ -166,7 +174,8 @@ assertion, which is what makes them testable.
 ### Builder and executor must agree
 
 A builder is a proof that a node is executable. When they disagree, the op is
-either unbuildable or unloadable, and the executor's capability is a lie.
+either unbuildable or unloadable, and the executor accepts inputs the
+contract does not cover.
 
 `lancius_broadcast`, `lancius_broadcast_4d` and the BROADCAST executor all
 implement one rule: trailing-rank alignment with per-dim `da == 1 || da ==

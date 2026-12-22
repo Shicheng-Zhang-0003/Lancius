@@ -7,7 +7,7 @@ Where the project is going and the non-technical contracts.
 
 ## Roadmap
 
-Lancius is currently in the v12 development cycle.
+Lancius is currently in the v13 development cycle.
 
 The internal milestone progression is:
 
@@ -19,43 +19,44 @@ For public GitHub releases, internal milestones are mapped as follows:
 
 | Internal Milestone | Public Release       | Purpose                              |
 |--------------------|----------------------|--------------------------------------|
-| `v11A1`            | `V1.1-AlphaRC1`      | Foundation and runtime honesty       |
+| `v11A1`            | `V1.1-AlphaRC1`      | Foundation and runtime error contracts |
 | `v11A2`            | `V1.1-AlphaRC2`      | Transformer runtime usability        |
 | `v11A3`            | `V1.1-AlphaRC3`      | Freeze, hardening, and bug hunting   |
 | `v11S`             | `V1.1`               | Stable release                       |
 | `v12R1`            | `V1.2RC1`            | Previous development milestone: hardening plus numerical correctness |
 | `v12R2`            | `V1.2RC3`            | Base development milestone (R2 phase: mute mathematician learns) |
 | `v12R2.1`          | `V1.2RC3.1`          | First point release: model/dataset/fabric iterations; I3 + I4 assets |
-| `v12R2.2`          | `V1.2RC3.2`          | Second point release: I6 flagship verifier lands, I5 rules engine |
+| `v12R2.2`          | `V1.2RC3.2`          | Second point release: I6 verifier lands, I5 rules engine |
 | `v12R2.3`          | `V1.2-RC3.3`          | Historical point release: corpus label-noise floor removed; prior I6 metric headline withdrawn after audit |
 | `v12R2.4`          | `V1.2-RC3.4`          | Final point release: compact I6 family experts, corrected trainer numerics, 150-algorithm expanded stress bundle |
 | `v12R2` (1.2.0)    | `V1.2-Stable`         | **Stable release:** consolidates the V1.2-RC3.x line and hardens cross-compiler / cross-architecture builds |
-| `v13R1`            | `V1.3-RC1` (dev line) | **Next development milestone:** Lancius Generation 2 Models — new model line, same gate discipline |
+| `v13R1`            | `V1.3-RC1`           | **Current development milestone:** the training framework (Generation 2 model work grows as the research track under `generation_2/`) |
 
 ### Current Milestone
 
 This release is:
 
 ```text
-V1.2-Stable  (internal line v12R2, version v1.2.0)
+V1.3-RC1  (internal line v13R1, version v1.3.0-rc1)
 ```
 
 Its theme is:
 
-> Mute mathematician learns, and the tree is proven portable. V1.2-Stable
-> consolidates v12R1 honesty, corrected training numerics, the compact I6
-> verifier family and the I7 configuration, and validates the C sources across
-> GCC 13/14/15, Clang 18, aarch64 and 32-bit x86. I6 scores generated
-> checker-derived verdict features; it does not parse or solve free-form math.
+> V1.3 adds the other half: a training framework that can build a small
+> language model, train it with sparse targets, sample from it through a KV
+> cache, judge what it produced, and optimize it with policy objectives — on
+> CPU, in plain C, with every capability behind a standing gate. Everything is
+> additive on the V1.2-Stable model format and ABI.
 
-Stable baseline: V1.1-Stable. Previous development milestone: v12R1.
+Stable baseline: V1.2-Stable. Previous development milestone: v12R2.
 
 ### Next Milestone
 
-The next development milestone is `v13R1`, dedicated to **Lancius Generation 2 Models**.
-It opens the v13 series after V1.2-Stable; scope is fixed in
-`docs/v13R1_SCOPE.md`. Generation 2 Models is a new model line trained and
-evaluated under the same gate discipline as the v12 cycle.
+The next steps on the v13 progression (`S → R1 → R2 → R3 → S`) are the RC2/RC3
+hardening milestones toward `v13S` (public `V1.3`). The Generation 2 model
+line continues as the research track under `generation_2/` — the 2M verifier
+line and the 2MC creation track, `generation_2/2MC/README.md` — trained and
+evaluated under the same gate discipline.
 
 ### Stable Release
 
@@ -66,11 +67,11 @@ cycle completes its hardening gate.
 
 ## Security
 
-Lancius `v12R2` is a development milestone, not a hardened release.
+Lancius `v13R1` is a release candidate, not a hardened stable release.
 Report issues privately before public disclosure; treat untrusted model
 files as untrusted input (CRC is integrity, not trust). The policy lives
 in **`SECURITY.md`** — stated there, not repeated here. The current release
-is `V1.2-Stable`; development continues on `v13R1` (Generation 2 Models).
+is `V1.3-RC1`; the stable baseline is `V1.2-Stable`.
 
 ## License
 

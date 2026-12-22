@@ -58,15 +58,15 @@ the authority; this section is the prose version.
     A branch that falls through is re-dispatched to the router, which rejects
     it — so the op computes the right answer and then reports failure
 -   **A successful op must leave `lancius_get_error()` at `OK`.** Sticky errors
-    are the contract that makes a later failure honest; a success that leaves
+    are the contract that makes a later failure detectable; a success that leaves
     one behind poisons everything downstream in the same thread
 -   **Fail loud, never plausible.** Out of scope means `NULL` plus an error
     code, not zeros, not a plausible number, not a best-effort approximation
 
 ## Proving a Change Is Real
 
-Passing gates are necessary and not sufficient — a gate nobody checked for its
-own ability to fail is decoration. Before claiming a fix or a new primitive:
+Passing gates are necessary and not sufficient — a gate whose ability to fail
+has never been demonstrated adds no evidence. Before claiming a fix or a new primitive:
 
 ```bash
 make check           # standing gate

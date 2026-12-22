@@ -25,7 +25,7 @@ and its integration:
 - **Consistency signal**: for any candidate, 2M5 additionally asks
   "does the creation model, shown this row with answer predicates
   hidden, recreate the candidate's own predicates?" This is reported
-  as an advisory trace. Measured honestly: the sparse schema carries
+  as an advisory trace. Measured: the sparse schema carries
   no problem parameters, so masked recreation is largely
   prior-driven (family-level masked-MSE 0.09–0.17, oracle agreement
   0.79–0.93, but per-candidate ranking is unreliable — gcd(48,18):
@@ -117,8 +117,8 @@ heuristics were approximating:
   short random-walk endpoints) replacing the ±1/±2 neighbour crawl.
 - **Spectral x-axis** (`spectral/spectral_<family>.json`,
   `scripts/spectral_axis_2m5.py`): Laplacian-eigenmap Nyström weights
-  override the predicate-bit x in graph memory coordinates. Measured
-  honestly: spectral 2D label purity (0.66–1.00) is *below* predicate
+  override the predicate-bit x in graph memory coordinates. Measured:
+  spectral 2D label purity (0.66–1.00) is *below* predicate
   bits (0.91–0.96) — bits remain the stronger label signal; spectral
   is retained for traversal geometry, not discrimination.
 - **Diagnostics** (`tools/audit/sheaf_coherence_2m5.py`,
@@ -134,7 +134,7 @@ judge distributions and an irregular graph), tensor-network ensemble
 contraction (needs genuinely independent clones), sheaf-gated
 acceptance (needs a non-degenerate incoherence signal).
 
-## Honest limits
+## Limits
 
 - Creation operates in the sparse feature space: it recreates
   derivation *predicate patterns*, not answer values. Answer values

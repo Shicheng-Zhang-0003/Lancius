@@ -19,8 +19,8 @@ numeric types and execution order. It is not a tensor library and not a Python
 framework. There is no autograd tape, no reference counting, no allocator
 hiding in the background.
 
-Roughly 8,774 lines of implementation, 1,292 of headers, 17,180 of examples and
-audits, 3,071 of external-oracle and mutation infrastructure.
+Roughly 18,900 lines of implementation, 3,600 of headers, 34,200 of examples
+and audits, 6,600 of external-oracle and mutation infrastructure (V1.3-RC1 tree).
 
 Design commitments, in priority order:
 
@@ -200,17 +200,19 @@ Node outputs live in `node->runtime_data`. They are valid after
 
 ## 3. The operation set
 
-72 opcodes in `include/lancius/lancius_ir.h`. They fall into these families:
+79 opcodes in `include/lancius/lancius_ir.h`, with one X-macro metadata row per
+opcode in `include/lancius/lancius_op_table.def` (`lancius_op_registry.h`).
+They fall into these families:
 
 | family | ops |
 |---|---|
 | **structure** | `INPUT`, `CONST`, `RESHAPE`, `PERMUTE`, `FLATTEN`, `TRANSPOSE`, `BROADCAST`, `NOP`, `SUM`, `SUM_AXIS0`, `SUM_AXIS1`, `SUM_AXIS_ND`, `CONCAT`, `SLICE` |
-| **arithmetic** | `ADD`, `SUB`, `MUL`, `DIV`, `MATMUL`, `MATMUL_BATCHED`, `TRANSPOSE_BATCHED`, `EMBEDDING`, `EXP`, `LOG`, `SIGMOID`, `DROPOUT` |
+| **arithmetic** | `ADD`, `SUB`, `MUL`, `DIV`, `MATMUL`, `MATMUL_BATCHED`, `TRANSPOSE_BATCHED`, `EMBEDDING`, `EXP`, `LOG`, `SIGMOID`, `DROPOUT`, `WHERE` (select), `LINEAR_TANH`, `LINEAR_GELU` (fused linear+activation) |
 | **activations** | `RELU`, `TANH`, `GELU`, `SWIGLU`, `SOFTMAX` |
 | **normalisation / attention** | `LAYERNORM`, `RMSNORM`, `ATTENTION`, `GQA`, `ROPE`, `KV_CACHE_READ`, `KV_CACHE_WRITE` |
 | **vision** | `CONV2D`, `CONV2D_RELU_FUSED`, `MAXPOOL2D` |
-| **loss** | `MSE`, `CROSS_ENTROPY` |
-| **backward** | `RELU_BWD`, `TANH_BWD`, `GELU_BWD`, `SOFTMAX_BWD`, `LAYERNORM_BWD`, `LAYERNORM_BWD_GAMMA`, `LAYERNORM_BWD_BETA`, `RMSNORM_BWD`, `RMSNORM_BWD_GAMMA`, `MSE_BWD`, `CROSS_ENTROPY_BWD`, `CONV2D_BWD`, `CONV2D_BWD_W`, `MAXPOOL2D_BWD`, `EXP_BWD`, `LOG_BWD`, `SIGMOID_BWD`, `SLICE_BWD`, `DROPOUT_BWD`, `SWIGLU_BWD_GATE/UP`, `ROPE_BWD`, `ATTENTION_BWD_Q/K/V`, `GQA_BWD_Q/K/V`, `EMBEDDING_BWD` |
+| **loss** | `MSE`, `CROSS_ENTROPY`, `CE_TOKENS`, `CE_TOKENS_ROWS` (integer targets) |
+| **backward** | `RELU_BWD`, `TANH_BWD`, `GELU_BWD`, `SOFTMAX_BWD`, `LAYERNORM_BWD`, `LAYERNORM_BWD_GAMMA`, `LAYERNORM_BWD_BETA`, `RMSNORM_BWD`, `RMSNORM_BWD_GAMMA`, `MSE_BWD`, `CROSS_ENTROPY_BWD`, `CONV2D_BWD`, `CONV2D_BWD_W`, `MAXPOOL2D_BWD`, `EXP_BWD`, `LOG_BWD`, `SIGMOID_BWD`, `SLICE_BWD`, `DROPOUT_BWD`, `SWIGLU_BWD_GATE/UP`, `ROPE_BWD`, `ATTENTION_BWD_Q/K/V`, `GQA_BWD_Q/K/V`, `EMBEDDING_BWD`, `CE_TOKENS_BWD`, `CE_TOKENS_ROWS_BWD` |
 
 **conv2d semantics**, because they are the most commonly wrong:
 
@@ -291,11 +293,13 @@ This is the part that makes the rest trustworthy, and it is layered on purpose.
 | `make check-ubstrict` | signed overflow and float-cast overflow **abort** rather than warn (`-fno-sanitize-recover=all`) | correctness |
 | `make check-mutation` | the gates can **fail**: real defects are injected and the gate must go red | that every defect is covered |
 
-Current standing state: **284 external comparisons, 0 skipped**, plus **56
-physics checks, 0 failures.** Individually: external oracle 46/46, graph-level
+Current standing state (V1.3-RC1 tree, re-run 2026-12-14): **290 external
+comparisons, 0 skipped**, plus **56
+physics checks, 0 failures.** Individually: external oracle 52/52, graph-level
 45/45 (including softmax backward against torch autograd on ordinary and
 saturated rows), train-lib 169/169, conv2d vs torch 11/11, reductions+softmax
-vs torch 13/13. Mutation gate: 18 caught, 0 holes.
+vs torch 13/13. Mutation gate (latest recorded run, the V1.3-RC1 release
+notes): 15 caught, 0 survived, 1 behaviourally neutral, 4 skipped coverage gaps.
 
 Note what `check-physics` is for. `check-oracle` compares Lancius against
 NumPy and torch — two *other floating-point programs*, which can share a
@@ -310,8 +314,8 @@ Throughput is a different question and is measured, not gated, by
 `make bench_kernels`: median of 7 timed calls after a warm-up that absorbs
 first-touch and libgomp team creation, with the FLOP formula and the thread
 environment printed beside every rate. It is deliberately not a gate, because
-timing is machine-dependent and must never be able to turn the suite red —
-and because a benchmark that beats a strawman is a lie in the making.
+timing is machine-dependent and must never be able to turn the suite red — and because a throughput number is only meaningful against a stated
+baseline and workload.
 
 ### The failure mode this discipline exists to catch
 
@@ -324,7 +328,7 @@ level; a bare `import torch`; and an assumption about what a dump filename
 meant. Every one of them would have been filed as a library defect had the
 harness not been fixed first.
 
-So the operating rule, and it is a rule rather than a slogan:
+So the operating rule:
 
 > **When an oracle fires, establish which side is wrong before believing
 > either.** And when a dump's name implies a quantity, confirm what the probe
@@ -356,7 +360,7 @@ The order matters, because each step is cheap and the reverse is not.
 
 ---
 
-## 7. Where the honest limits are
+## 7. Where the limits are
 
 Not everything is supported, and the boundaries are as load-bearing as the
 features.
@@ -380,9 +384,11 @@ features.
   `conv_oracle`, and `math_oracle` use torch *as* the independent engine and have
   no non-circular fallback — a NumPy reimplementation of SGD checked against a
   NumPy reimplementation of SGD would agree with itself. The other oracle layers
-  do degrade to NumPy plus closed form, and they say so loudly when they skip.
-  `check-physics` is the exception that proves the rule is a choice: it needs
-  only python3's standard library, because its reference is the standard.
+  do degrade to NumPy plus closed form, and report the skip explicitly when
+  they do.
+  `check-physics` is a deliberate exception: it needs
+  only python3's standard library, because its reference is the standard
+  itself.
 - **`data_vec/` and `temp/`** are generated and gitignored. Trained models in
   `data_vec/` are therefore not in the tree; model lineage artifacts are
   distributed through the GitHub release pages where attached (see

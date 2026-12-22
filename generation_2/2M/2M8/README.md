@@ -76,7 +76,7 @@ Chat commands: `/help`, `/quit`, `/verify <fam> <ans>` (diagnostic),
 `/rounds`. Judge-verified answers append to `chat_verified.jsonl`
 (2M3 self-improvement store, as in 2M6).
 
-## Honest limits
+## Limits
 
 - Forced verification cannot create decidability: problems outside
   the verifier cover stay UNVERIFIABLE (fail closed, by contract;
