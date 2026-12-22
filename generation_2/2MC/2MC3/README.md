@@ -524,3 +524,27 @@ mathematically equivalent terms share a class. That is the concrete case for
 e-graph-structured memory over a token KV cache: dedup is not a heuristic,
 it is congruence closure. It is a prototype (no learned rewrite order and no
 extraction policy yet).
+
+## M10 semantic loss / t-norm decoder (2026-12-22)
+
+`scripts/semantic_loss_2mc2_pred.py` derives the class formula of the exact
+I6 label rule by enumerating the 2^7 bit assignments, relaxes the model's
+predicate outputs with a t-norm (product or Łukasiewicz) while context bits
+stay exact, and compares the circuit decoder with the current pipeline
+(threshold 0.5 -> exact oracle rule). No training.
+
+Algebra, pooled-small v2 model:
+
+| decoder | bacc | false-valid | label-1 recall | semantic logloss |
+|---|---:|---:|---:|---:|
+| threshold + oracle | 0.9975 | 0.0049 | 0.9761 | — |
+| product t-norm | 0.9973 | 0.0053 | 0.9785 | 0.0235 (BCE 0.0231) |
+| Łukasiewicz | **0.9981** | **0.0038** | 0.9761 | 0.0805 |
+
+Calculus/linear_algebra/number_theory under the product t-norm are a wash or
+slightly worse (e.g. calculus bacc 0.9948 vs 0.9962, false-valid 0.0104 vs
+0.0076). On the weak scratch algebra model the circuit decoder is also worse
+(0.9749 vs 0.9817 bacc). So the t-norm decoder is not the unlock when the
+predicates are already accurate; Łukasiewicz slightly improves gate metrics
+on algebra but has much worse log-loss. Training *with* semantic loss (rather
+than decoding with it) remains untested and would need a new loss op.
