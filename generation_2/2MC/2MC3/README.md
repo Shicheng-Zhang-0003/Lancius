@@ -548,3 +548,22 @@ slightly worse (e.g. calculus bacc 0.9948 vs 0.9962, false-valid 0.0104 vs
 predicates are already accurate; Łukasiewicz slightly improves gate metrics
 on algebra but has much worse log-loss. Training *with* semantic loss (rather
 than decoding with it) remains untested and would need a new loss op.
+
+### Semantic loss as a training objective (A/B)
+
+`scripts/train_semantic_ab.py` trains the same `65->128->128->3` MLP on the
+same data, seed and optimizer with either predicate BCE or the product
+t-norm semantic loss over the exact label rule (context bits exact). Test
+metrics from thresholded predicates:
+
+| family | BCE bacc / fv / l1 | semantic bacc / fv / l1 |
+|---|---|---|
+| algebra | **0.9972 / 0.0042 / 0.988** | 0.9967 / 0.0046 / 0.978 |
+| calculus | **0.9714 / 0.0151 / 0.908** | 0.9550 / 0.0165 / 0.901 |
+| linear_algebra | **0.9879 / 0.0212 / 0.919** | 0.9834 / 0.0233 / 0.863 |
+| number_theory | **0.9838 / 0.0112 / 0.985** | 0.9674 / **0.0056** / 0.981 |
+
+The circuit objective does not beat plain BCE (it is worse on 3 of 4 families;
+number_theory trades bacc for false-valid). Combined with the decoder study,
+semantic loss is a no-go for this task in both forms: t-norm structure does
+not add information the three predicate targets don't already carry.
