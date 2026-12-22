@@ -1,9 +1,30 @@
 # Release history
 
-What V1.2-Stable contained and what changed since V1.1-Stable.
+What V1.3-RC1 ships, what V1.2-Stable contained, and what changed since
+V1.1-Stable.
 
 > Part of the V1.3-RC1 documentation set. The hub is the repository [README](../../README.md);
 > the binding contract remains [KNOWN_LIMITATIONS.md](../../KNOWN_LIMITATIONS.md).
+
+## V1.3-RC1 (2026-12-14)
+
+The training-framework release candidate. Everything is **additive**: the v2
+model format and the stable C ABI are unchanged from V1.2-Stable, and the only
+compatibility edge is that models using the new opcodes (74-78:
+`CE_TOKENS`, `CE_TOKENS_BWD`, `WHERE`, `CE_TOKENS_ROWS`, `CE_TOKENS_ROWS_BWD`)
+need this release or later.
+
+Highlights: sparse-target cross-entropy (`CE_TOKENS`, 1.2 KiB of ids instead
+of 40 MiB of one-hot rows at V=32768), KV-cache execution with batched and
+paged caches, decode sessions that introspect a saved graph, the sampling
+stack (top-k/top-p/min-p, penalties, grammar filtering, beam/MCTS/majority),
+GRPO/PPO/DPO policy trainers, gradient checkpointing (0.52x planned peak),
+higher-order and per-sample gradients, mixed-precision storage, native FP32
+compute subsets, dynamic shapes (first slice), the TCP ring with ZeRO-1 and
+tensor-parallel matmul, HTTP serving with continuous batching, safetensors
+interop, and the profiler/metrics/layer-library subsystems. Full record and
+per-gate tallies:
+[release notes](../releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md).
 
 ## V1.2-Stable Highlights
 
@@ -17,7 +38,7 @@ flag subset. The sources also build and run on aarch64 (43 binaries cross-built,
 matrix are in the
 [stable release notes](docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md).
 
-`v12R2` keeps v12R1 numerical honesty and proves Lancius can learn: every kernel, executor, gradient,
+`v12R2` preserves the v12R1 fail-loud numerical contracts and proves Lancius can learn: every kernel, executor, gradient,
 shape formula, serializer field, and converter mapping was independently
 re-derived and re-executed. Plausible outputs were not accepted as proof.
 
@@ -77,7 +98,7 @@ trainer now measures expected-level MAE and true per-row MSE. The RC3.4
 replacement model and its evaluation are described next. See
 `generation_1/I6/README.md` and `I6_TRAINING_STATUS.md` for the release audit.
 
-### I6 Flagship Verifiers (V1.2-RC3.4)
+### I6 verifiers (V1.2-RC3.4)
 
 RC3.4 publishes four fresh 65 → 128 → 64 → 5 family experts (17,029
 parameters each; 68,116 across the four exports). The 233,381-row corpus
@@ -90,7 +111,7 @@ verdict task, not free-form math solving. Full metrics, source, checkpoints,
 corpus, and case-level audit outputs are linked in `generation_1/I6/README.md`
 and the RC3.4 release.
 
-### API and Harness Honesty
+### API and harness error propagation
 
 Widened FFI error codes (`GRAPH_CYCLE`/`OVERFLOW`/`NUMERICAL`/
 `INVALID_HANDLE`), failure-propagating audit exit codes, loud
@@ -128,7 +149,7 @@ hardening batches V4/V5, despot audit V6); the machine-checked proofs are
 `docs/DESPOT_TRUTH_V2.md` and `make check`.
 In short: N-dim broadcast, softmax guards, mandatory CRC integrity,
 validated attention, `int64` INT8, OOM errors, abort-free hot paths,
-strict ONNX, training alignment, widened API codes, honest audit exits,
+strict ONNX, training alignment, widened API codes, failure-propagating audit exits,
 despot truth V2/V3 gradient and loader truth, hardening batches V4/V5
 (race conditions, memory safety, quantization, portability, CLI injection,
 queue use-before-init, IR NULLs, optimizer, planner align),
@@ -147,19 +168,24 @@ refuse, quantizer/optimizer/vision checks, capped fetches, tar-slip).
 
 ### Deferred
 
-The following remain intentionally deferred:
+The following remain intentionally deferred (state as of V1.3-RC1):
 
 - ~~per-axis N-dim broadcast grad reduction~~ — **closed in R3-1 and verified in
   V7**: `SUM_AXIS_ND` is trainable, its VJP is exact against central differences
   at ~1e-9, and it runs through every rank (see `docs/DESPOT_TRUTH_V2.md` §16)
-- full FP32 operator coverage (transformer math ops and decode are FP64-only)
-- FP32 KV-cache storage
+- full FP32 operator coverage (V1.3-RC1 shipped native FP32 subsets, forward
+  and backward; everything outside the subsets still computes in FP64)
+- ~~FP32 KV-cache storage~~ — delivered for contiguous caches in V1.3-RC1;
+  the paged cache remains FP64-only
 - general ONNX converter usability beyond LeNet-class graphs
-- dynamic shape execution
+- dynamic shape execution beyond the V1.3-RC1 first slice (INPUT
+  respecialization, symbolic dims, per-shape plan cache; literal-attribute ops
+  and backward-graph propagation remain boundaries)
 - GPU acceleration
-- production serving / streaming / batched generation (single-sequence token
-  generation exists and is gated through `lancius generate`; see
-  `train_generate` and `lancius_sampling.h`)
+- production-grade serving / streaming / batched generation (V1.3-RC1 ships
+  `serve_lancius` with continuous batching over the paged session, callback
+  streaming, and batched/paged decode; still no TLS/auth and no eviction of a
+  running sequence)
 - final binary compatibility guarantees
 
 ### New in Hardening Batches V4/V5 + Despot V6

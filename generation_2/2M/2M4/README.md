@@ -36,7 +36,7 @@ generation_2/2M/2M4/models/
 returns the **median** (mean of the two middle verdicts) fluid verdict,
 matching the 2M2 CPU instruction.
 
-**Honest clone status:** the shipped tree currently has **8 distinct trained
+**Clone status:** the shipped tree currently has **8 distinct trained
 payloads**, one per family, symlinked into 8 clone slots each — the clones
 are aliases, not independently trained models. The runtime detects aliasing
 (`clones_are_aliases` in `solve.py`) and shares one loaded graph per family
@@ -141,7 +141,7 @@ self-improvement loop. `graph3d_train.py` records
 `coord_family_mismatches` in its stats so a family-order regression in
 encode is caught at training time.
 
-**Honest limit:** `graph3d_decode()` reconstructs a z-scored predicate
+**Limit:** `graph3d_decode()` reconstructs a z-scored predicate
 pattern whose label-oracle class equals the coordinate's z level — nothing
 more. The sparse features contain no answer value, so no coordinate can be
 decoded back into a candidate answer; traversal is a navigation/memory

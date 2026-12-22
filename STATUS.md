@@ -5,11 +5,10 @@ Internal line: **v13R1** - Training Framework
 The V1.2-Stable notes below are the inherited baseline; the training framework
 line is summarized in `docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`.
 
-Current release: **V1.2-Stable** (public tag `V1.2-Stable`, version `v1.2.0`)
-Internal line: **v12R2** (V1.2 cycle, R2 phase — closed by this release)
-Previous stable baseline: **V1.1-Stable**
-Release date: **2026-12-02**
-Canonical notes: `docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`
+Previous stable baseline: **V1.2-Stable** (public tag `V1.2-Stable`, version
+`v1.2.0`, internal line `v12R2`, released **2026-12-02**; its own baseline was
+V1.1-Stable). Canonical notes:
+`docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`.
 
 V1.2-Stable consolidates the `V1.2-RC3.x` model line and closes the v12R2
 milestone. It publishes the compact four-family I6 verifier set (RC3.4), the
@@ -20,26 +19,42 @@ stable C ABI are unchanged since V1.1-Stable.
 
 ## Phase
 
+The current phase is **v13R1**, shipped as the release candidate **V1.3-RC1**
+(2026-12-14): the training-framework line — sparse-target LM training and
+generation, the decode/sampling stack, policy optimization (GRPO/PPO/DPO),
+dynamic shapes, distributed execution, serving, and the
+interop/precision/observability subsystems — built additively on the
+V1.2-Stable baseline. Its gate standing is recorded in
+`docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`. The v13 progression
+(`S → R1 → R2 → R3 → S`) continues from here; V1.2-Stable is the stable
+endpoint of the v12 cycle, the inherited baseline, all gates green.
+
 V1.2-Stable is the **stable** endpoint of the v12 cycle
 (progression `S → R1 → R2 → R3 → S`; v12R2 was the R2 phase).
 The cycle proved Lancius can learn and that the sources are portable across
 compilers and architectures. v12R1 / V1.2RC1 (hardening plus numerical
 correctness) and V1.1-Stable are the inherited baselines, all gates green.
 
-## Next development milestone: v13R1 — Lancius Generation 2 Models
+## Current milestone: v13R1 — shipped as V1.3-RC1
 
-The v13 series is dedicated to **Lancius Generation 2 Models**. v13R1 is the
-first development milestone of that series and opens right after the
-V1.2-Stable release. Its scope is fixed in `docs/v13R1_SCOPE.md`; anything
-listed for v13R1 elsewhere is stale unless that document says so.
+The v13 series is dedicated to **Lancius Generation 2 Models**. v13R1, its
+first development milestone, shipped as **V1.3-RC1** (2026-12-14) carrying the
+training-framework line; the canonical record of what shipped is
+`docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`. The v2 model format and the
+stable C ABI are unchanged from V1.2-Stable; the only compatibility edge is
+that models using the new opcodes (74-78) need V1.3-RC1 or later.
 
-Generation 2 Models is a new model line: larger, multi-expert verifier
-architectures trained and evaluated under the same gate discipline as the v12
-cycle (strict compile, sanitizers, oracle, physics, mutation). It does not
-change the v2 model format or stable C ABI contract of V1.2-Stable; Gen 2
-weights are distributed as release assets, never committed to the tree.
+The original v13R1 plan (`docs/v13R1_SCOPE.md`, written at the V1.2-Stable
+cut) scoped the milestone as the Generation 2 model line itself. That model
+line grew instead as the research track under `generation_2/` — the 2M
+verifier line (2M1-2M8) and the 2MC creation track, whose first trained
+creation-only model is 2MC1 — see `generation_2/2MC/README.md`. The scope
+document is retained with a status banner; this release's notes are the
+binding record of what actually shipped.
 
-Status: not started. No code, no gate, no scope freeze yet.
+Next on the v13 progression: RC2/RC3 hardening toward the `v13S` stable
+candidate. Generation 2 model work continues in `generation_2/` under the
+same gate discipline (strict compile, sanitizers, oracle, physics, mutation).
 
 Historical baseline (v11A3 gate, complete):
 - `make check` green
@@ -73,7 +88,7 @@ assets. Verified per fix in `CHANGELOG.md`; `make check` RC=0 with the batch
 in tree. The I3 verifier and the I4 export are the RC3.1 assets; provenance
 blocks in `docs/releases/v12R2/GITHUB_RELEASE_V1.2-RC3.1.md`.
 
-### V1.2RC3.2 (2026-11-06): I6 flagship verifier lands; I5 rules engine
+### V1.2RC3.2 (2026-11-06): I6 verifier lands; I5 rules engine
 
 RC3.2 brings the I6 lineage into the tree — `examples/train_i6.c`
 (65→4096→2560→5, fused cross-entropy, warm start from the I3 ALU pool, pinned
@@ -96,7 +111,7 @@ All four family experts are trained and exported; see the table below. Full
 enumeration in `CHANGELOG.md`; release notes in
 `docs/releases/v12R2/GITHUB_RELEASE_V1.2-RC3.3.md`.
 
-### V1.2-RC3.4 (2026-11-25): compact I6 flagship + complete audit bundle
+### V1.2-RC3.4 (2026-11-25): compact I6 experts + complete audit bundle
 
 RC3.4 uses four fresh 65→128→64→5 experts (17,029 parameters each), seven
 checker-derived features, algorithm-held-out splits, and independent
@@ -141,14 +156,14 @@ README for condition-level continuous metrics and the I3 baseline comparison.
 
 ## v12R2 theme: mute mathematician learns (R2-1..R2-6, completed in V1.2-Stable)
 
-v12R1 honesty kept; R2 proves learning: R2-1 train-lib (SGD/SGDM/AdamW-decoupled/clip/cosine),
+v12R1 fail-loud numerics kept; R2 proves learning: R2-1 train-lib (SGD/SGDM/AdamW-decoupled/clip/cosine),
 R2-2 char-v1 encoder + manifests, R2-3 micromodel bridge (0.291094->0.000010),
 R2-4 eval_verifier harness, R2-5 sandbox caps + replay, R2-6 CLI eval + ABI/binding + FP32 parity.
 Generation scrapped (mute scores, never speaks). See `CHANGELOG.md` R2-1..R2-6 and `docs/v12R2_SCOPE.md`.
 
 ## v12R1 theme: hardening plus numerical correctness (inherited baseline)
 
-Bottom-up correctness pass over all layers, then a hostile,
+Bottom-up correctness pass over all layers, then an adversarial,
 formula-by-formula audit of every numeric path. Each confirmed
 defect fixed and re-proven by independent execution.
 Full per-batch record lives in `CHANGELOG.md`; essence only here
@@ -179,7 +194,7 @@ Full per-batch record lives in `CHANGELOG.md`; essence only here
   attention/KV/GQA NaN→NUMERICAL; GELU tanh-approx documented;
   `LANCIUS_NORM_EPS` pinned; vision `NUMERICAL` scale + checked pool-bwd;
   `u64→size_t` checked; ONNX dilation/group/pads/ceil rejected; trainers
-  raw-abort + chance-gate; `test_ffi_error` honest; see
+  raw-abort + chance-gate; `test_ffi_error` exits 1 on unexpected success; see
   `docs/DESPOT_TRUTH_V2.md` and `probe_v2` (`/tmp/opencode/lancius-despot-logs`)
 - Hardening batch V4 (2026-09-28): BROADCAST backward race-condition fixes
   (thread-local accumulators in conv2d bwd_in + MaxPool2D bwd); autodiff
@@ -246,6 +261,12 @@ wrong:
 | `make check-sanitizers` | ASan + UBSan + LSan over the **instrumented library** and every audit (the old gate ran 3 binaries against an uninstrumented archive) | 28/28 clean (V9: +diamond +verifier_head; distill standalone) |
 | `make check-ubstrict` | UBSan alone, `-fno-sanitize-recover=all`, so signed overflow / shift / float-cast abort instead of warn | 28/28 clean (V9: +fuzz/path_bg/diamond; the 29 in the V9 tally was 25+3 rounded up, and the sweep list is the source of truth) |
 | `make check-mutation` | real defects injected; the gate must go red | **17 caught, 1 verified-neutral, 0 holes, 2 skipped coverage gaps (20 tries)** (first run: 8 caught, 7 holes) |
+
+Tallies in this table are as measured in the V7 batch. The standing oracle
+count as of V1.3-RC1 is **290** (kernels grew 46→52 with the
+creation-training ops; graph 45, train-lib 169, conv2d 11, reductions 13
+unchanged), and the latest recorded mutation run is **15 caught / 0 survived /
+1 neutral / 4 skipped** — `docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`.
 
 Six gates run on every push (`check`, `check-long`, `check-sanitizers`,
 `check-oracle`, `check-physics`, `check-ubstrict`); only `check-mutation` is
@@ -341,7 +362,8 @@ V6 fixes verified by the same gates (all green from clean tree) plus
 `test_grad_check` still `8.6e-10`, `5.8e-8`.
 V9 fixes verified by the same gates (all green from clean tree) plus
 `temp/despot-v9/` reproducers (CE-NaN NUMERICAL, pool NULL_PTR, VM LIMIT +
-trailing-HALT exactness) and oracle 276/276 0 skipped (torch present).
+trailing-HALT exactness) and oracle 276/276 0 skipped (torch present; the
+V9-era count — the standing tally is 290/290 as of V1.3-RC1).
 
 ### Cross-compiler / cross-architecture matrix
 
@@ -362,7 +384,7 @@ that derives `-mavx2 -mfma` from `$(CC) -dumpmachine` rather than the host.
 
 ## Despot V9 (2026-10-09): the gate audited against physics truth
 
-Three parallel hostile sweeps (math / programming / operational) + NumPy 2.5.1
+Three parallel adversarial sweeps (math / programming / operational) + NumPy 2.5.1
 + torch 2.13 CPU + closed-form re-execution. 13 defects fixed: CE corrupt-label
 NUMERICAL, INT8-matmul scale NUMERICAL, v2-only saves, v1 trunc-leak + LIMIT,
 handle cookies + owner, pool_submit NULL_PTR, VM checked + HALT, planner
@@ -373,7 +395,9 @@ fail-closed, Python TOCTOU + inflate caps, CLI topk 1..100. Full record
 
 `./lancius` (`examples/lancius_cli.c`) is the ordinary-user operator:
 `quickstart`/`doctor`/`status`/`models [--check]`/`demo`/`help`, per-verb `--help`,
-`datasets`/`train`/`run`/`info`/`convert`/`export`/`eval`/`generate (fails loud -> eval)`, and a `tui`
+`datasets`/`train`/`run`/`info`/`convert`/`export`/`eval`/`generate`
+(single-sequence decode over a saved 1-token graph; fails loud if the model is
+not a decode graph), and a `tui`
 that calls verbs directly (no re-exec), validates inputs, confirms long
 trains, and pauses on ttys. User paths exec without a shell. `demo`
 proves an install in one command; `make check` covers `info`/`run`/`eval`. `train_mnist/cifar10` stay manual-only
@@ -385,5 +409,6 @@ parity runners, not gate members.
 `docs/INDEX.md` is the consolidated documentation map. `docs/HOW_IT_WORKS.md`
 is the canonical guide to how a model is defined, processed, executed, trained,
 and proved correct. `docs/ARCHITECTURE.md` is the shape of the system; that
-document is the mechanics. The stable release notes are
+document is the mechanics. The current release notes are
+`docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`; the stable baseline's are
 `docs/releases/v12R2/GITHUB_RELEASE_V1.2-Stable.md`.

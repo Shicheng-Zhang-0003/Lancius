@@ -231,7 +231,7 @@ Output is bytes, so it doubles as the reference for `lancius generate
 
 ## Worked example: `train_create_judge` (create and judge in one model)
 
-`train_create_judge` is the two-headed mathematician:
+`train_create_judge` is one model with two heads:
 
 - The body is a normal transformer stack with a causal mask. Two heads sit
   on top: a **creation head** (`[D,V]`, next-token logits at every position,
@@ -239,8 +239,8 @@ Output is bytes, so it doubles as the reference for `lancius generate
   position, `lancius_bce_with_logits` loss). Both losses are summed into one
   root, so one autodiff pass trains both abilities and the shared body.
 - Rows are equations `[a, '+', b, '=', c, EOS]`, 80% valid and 20%
-  corrupted, labelled valid/invalid. The creator is deliberately imperfect;
-  the judge has something to judge.
+  corrupted, labelled valid/invalid. The creator is deliberately imperfect
+  so that the judgement head sees invalid examples during training.
 - After training, a 1-token decode graph is saved and reloaded. It contains
   both heads: the creation logits are the unique `[1,V]` root the session
   uses for sampling, and the judgement logit is read after each step.
@@ -264,7 +264,7 @@ saved, and the forward graph exported to `.lancius`. Held-out
 next-token accuracy 1.0000 (chance 0.0625) at the default
 30-epoch setting.
 
-## Remaining boundaries (honest list)
+## Remaining boundaries
 
 - CPU only; no GPU backend, no distributed training.
 - Static shapes and fixed batch in serialized models (unchanged).

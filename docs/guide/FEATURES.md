@@ -7,11 +7,11 @@ What is available, experimental or not supported, and the exact boundaries.
 
 ## Feature Status
 
-Lancius `V1.2-Stable` is the stable release of the 1.2 cycle. "Stable" here
-means the v2 model format and stable C ABI are frozen and the gate suite is
-green across the compiler/architecture matrix above; it does not mean every
-subsystem below is production-complete. The status column is the honest
-per-area state.
+Lancius `V1.3-RC1` is the release candidate of the 1.3 training-framework
+line, built additively on `V1.2-Stable`, the stable release of the 1.2 cycle.
+"Stable" refers to the frozen v2 model format and stable C ABI inherited from
+V1.2-Stable; it does not mean every subsystem below is production-complete.
+The status column is the per-area state.
 
 The following table describes the current status of major subsystems.
 
@@ -28,9 +28,9 @@ The following table describes the current status of major subsystems.
 | Training ops | Development | N-dim broadcast reduction (`SUM_AXIS_ND`) with an exact VJP proven against central differences, batched-matmul/GELU/LayerNorm/RMSNorm backward incl. gamma/beta (finite-diff ~1e-9..1e-11), sparse token cross-entropy (`CE_TOKENS`, integer targets, ignore-index, exact VJP) and per-row NLL with advantage-weighted CE, KL-to-reference rows and GRPO/PPO/DPO objective builders plus GAE and clipped value loss, rejection sampling, weight tying, cross-attention from primitives, gradient checkpointing (bit-exact grads, 0.52x planned peak with ordered scheduling), higher-order gradients through the backward graph, per-sample gradients via seeded backward, gradient hooks, global-norm clip, XOR convergence + checkpoint-resume gates; attention/GQA/SwiGLU/RoPE backward staged (fail loud) |
 | Transformer kernels | Experimental | LayerNorm, RMSNorm, GELU, RoPE, Attention (fused causal with an optional additive padding mask), composed cross-attention, KV-cache attention, SwiGLU, GQA (validated shapes; audited KV-cache prefill/decode) |
 | KV-cache runtime | Experimental | Stateful cache object, FP64 or FP32 storage (contiguous; paged is FP64-only); single-sequence, batched (`[batch,max_seq,H,D]` with per-sequence lengths) and paged (on-demand block pool + block tables); one cache per attention layer; prefill/decode parity audited (attention, GQA, RoPE positions); cached-attention backward is not defined |
-| Language generation | Experimental | Host-side greedy/temperature/top-k/top-p/min-p sampling with repetition/presence/frequency penalties, streaming, grammar-filtered (constrained) and judge-and-select (best-of-N), beam-search and self-consistency (majority-vote) generation loops, a decode session that introspects a saved 1-token graph and binds per-layer KV caches (attention, GQA, RoPE positions), byte-level, vocab-file and trained-BPE tokenizers, and the `lancius generate` CLI verb (ids or text); `train_generate` and `train_text_lm` train with sparse CE and generate through it. No serving or batched decode |
-| Weight interop | Experimental | safetensors read/write (`lancius_safetensors.h`): F64/F32/F16/BF16 and integer/bool tensors convert to FP64, named tensors bind into graph INPUT nodes, hostile headers fail loud; cross-checked against NumPy in `make check` |
-| Distributed execution | Experimental | Hand-written TCP ring (`lancius_distributed.h`): all-reduce (sum/max/min), broadcast, barrier; trainer gradient averaging and ZeRO-1 optimizer-state sharding with a parameter gather; loopback-audited with real forked ranks. Data parallel only (no pipeline/tensor parallel), no fault tolerance |
+| Language generation | Experimental | Host-side greedy/temperature/top-k/top-p/min-p sampling with repetition/presence/frequency penalties, streaming, grammar-filtered (constrained) and judge-and-select (best-of-N), beam-search and self-consistency (majority-vote) generation loops, a decode session that introspects a saved 1-token graph and binds per-layer KV caches (attention, GQA, RoPE positions), byte-level, vocab-file and trained-BPE tokenizers, and the `lancius generate` CLI verb (ids or text); `train_generate` and `train_text_lm` train with sparse CE and generate through it. Serving and batched/paged decode are separate rows below |
+| Weight interop | Experimental | safetensors read/write (`lancius_safetensors.h`): F64/F32/F16/BF16 and integer/bool tensors convert to FP64, named tensors bind into graph INPUT nodes, malformed headers fail loud; cross-checked against NumPy in `make check` |
+| Distributed execution | Experimental | Hand-written TCP ring (`lancius_distributed.h`): all-reduce (sum/max/min), broadcast, barrier; trainer gradient averaging and ZeRO-1 optimizer-state sharding with a parameter gather; tensor-parallel matmul (`lancius_parallel_matmul`: output columns partitioned across ranks, slices all-gathered over the ring, exact vs the serial kernel in `audit_distributed`); loopback-audited with real forked ranks. No pipeline parallelism, no fault tolerance |
 | Observability | Development | Per-op profiler (`lancius_profiler.h`, bit-identical timed execution) and a metrics recorder with JSONL and homemade TensorBoard event output (protobuf + TFRecord + CRC32C) |
 | HTTP serving | Experimental | `serve_lancius`: POSIX-socket JSON server over a saved decode graph (`GET /health`, `POST /generate`, `POST /score`); hand-written HTTP/JSON; mutex-serialized session reset per request, or `--batch B [--paged BLOCK]` continuous-batching engine with per-request samplers; no auth/TLS/multi-model |
 | FP32 execution | Experimental | Native FP32 forward kernels (matmul with FP64 accumulation, exact-shape add/mul, GELU, softmax, RMSNorm, fused attention) with scheduler dispatch, plus mixed-precision storage: FP32-stored activations without a native kernel still compute in FP64 (`lancius_graph_set_activation_dtype`, `lancius_ir_autodiff_mixed`), with weights/gradients/loss in FP64; backward is FP64 |
@@ -48,18 +48,21 @@ The historical RC3.3 I6 verifier used 65 → 4096 → 2560 → 5. RC3.4 publishe
 four 65 → 128 → 64 → 5 experts and the held-out continuous MAE/MSE and
 expanded stress results described above.
 
-> v12R2 targets a mute mathematician (<100M, scores never speaks), not fluency.
+> The v12R2 target was a mute mathematician (<100M, scores, never speaks); the
+> v13 line adds creation/generation and policy optimization on top of it.
 
 ## Known Limitations
 
-Lancius `V1.2-Stable` inherits the v12R2 boundaries; they are intentional and
-unchanged by the stable release.
+Lancius `V1.3-RC1` inherits the V1.2-Stable boundaries and narrows some: the
+training framework, language generation, distributed primitives and HTTP
+serving are now shipped within documented experimental scope.
 
 Its limitations are intentional boundaries. They define what this release is
 not claiming to be.
 
-> `V1.2-Stable` is a stable release of the runtime, model format and ABI. The
-> limitations below define its supported scope.
+> `V1.2-Stable` remains the stable release of the runtime, model format and
+> ABI; `V1.3-RC1` is additive on it. The limitations below define the
+> supported scope.
 
 The binding contract lives in one place: **`KNOWN_LIMITATIONS.md`**. It is
 restated here only as essence, so the two can never drift apart:
@@ -67,15 +70,16 @@ restated here only as essence, so the two can never drift apart:
 - Edge/bare-metal inference within documented scope; stable C API covers
   the core inference workflow; v2 binary compatibility guaranteed for
   models written by v11S+; internal APIs may change.
-- CPU-only, static graphs, no dynamic shapes; Linux/POSIX is the target
+- CPU-only, static graphs; Linux/POSIX is the target
   (verified on x86-64, aarch64 and 32-bit x86; Windows/MSVC is not a target).
   On x86-64 the default build targets AVX2/FMA with no runtime dispatch.
-- Transformers, FP32-beyond-matmul, training, and broad ONNX are
-  experimental or deferred — each fails loud outside its scope.
+- The training framework, language generation, dynamic shapes, distributed
+  execution and serving are experimental or development-status — each fails
+  loud outside its scope; broad ONNX remains LeNet-class.
 - v2 integrity required by default (`checksum == 0` rejected unless
   `LANCIUS_ALLOW_LEGACY_UNVERIFIED=1`).
 
-The `v12R2` scope that this stable release completes is recorded in
+The `v12R2` scope that the stable baseline completes is recorded in
 `docs/v12R2_SCOPE.md` (historical, completed). The binding boundaries are in
 `KNOWN_LIMITATIONS.md`.
 

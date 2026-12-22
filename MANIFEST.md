@@ -1,5 +1,16 @@
 # Lancius Compatibility Manifest
 
+## V1.3-RC1 compatibility and assets (2026-12-14, release candidate)
+
+V1.3-RC1 (tag `V1.3-RC1`, version `v1.3.0-rc1`) keeps the v2 model-file
+format and the stable C ABI from V1.2-Stable: existing `.lancius` files load
+unchanged. The training-framework work is additive — opcodes are appended
+(74-78: CE_TOKENS, CE_TOKENS_BWD, WHERE, CE_TOKENS_ROWS,
+CE_TOKENS_ROWS_BWD), so the only compatibility edge is that models
+containing the new opcodes require V1.3-RC1 or later. Canonical release
+notes: `docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`. V1.2-Stable remains
+the stable baseline; its contract below is unchanged.
+
 ## V1.2-Stable compatibility and assets (2026-12-02)
 
 V1.2-Stable keeps the v2 model-file format and stable C ABI from V1.1-Stable
@@ -52,7 +63,7 @@ the V1.2-Stable release. Public GitHub tag: `V1.2-Stable` (CMake/pkg-config
 `1.2.0` remains the same development line). V1.2-Stable inherits the v11S
 contract and the v12R1/V1.2RC1 additions below, plus R2-1..R2-6
 (train-lib, char-v1, micromodel, eval_verifier, sandbox, CLI eval) and despot
-audit V7 error-channel + grad-shape + per-channel honesty fixes + V9
+audit V7 error-channel + grad-shape + per-channel-refuse fixes + V9
 math/programming/operational truth (13 defects) + V10 substrate truth
 (physics gate, FP32 matmul loop order, pool thread budget, softmax-bwd
 oracle). Enumeration in `CHANGELOG.md`; proofs in `docs/HOW_IT_WORKS.md`

@@ -28,10 +28,10 @@ The following areas are intentionally not considered stable:
 
 ## Training Status
 
-Lancius V1.2-Stable is inference-first, mute-mathematician-first (<100M, scores never speaks).
-
-Training-related components may exist in the codebase but should be
-considered experimental development preview, not production-grade.
+Lancius V1.3-RC1 ships the training-framework line — sparse-target LM
+training, KV-cache generation, and policy optimization — as this release's
+centerpiece, with the reference trainers running inside `make check`. It
+remains a development preview, not production-grade training infrastructure.
 
 ### Trainer step size divided by `pe` twice (fixed; effect recorded)
 
@@ -134,7 +134,7 @@ All user-reachable errors (unsupported ops, shape mismatches,
 malformed models) return error codes via `lancius_set_error()`
 and do NOT abort.
 
-## Narrow-but-honest components
+## Narrow-scope components
 
 -   Bytecode VM: 2D MLP ops only (`MATMUL/ADD/SUB/MUL/RELU/
     BROADCAST/SOFTMAX/SUM`); anything else fails `compile` with NULL.
@@ -246,10 +246,11 @@ assumptions.
 ## Gate scope (V7, V9 deltas)
 
 These are the boundaries of the *evidence*, not of the code. A property not
-listed as proven here is not proven; the honest default is "unchecked".
+listed as proven here is not proven; the default assumption is "unchecked".
 
 Proven by `make check-oracle` against NumPy / torch autograd / hand-derived
-closed form / central differences (284 total, 0 skipped with torch present;
+closed form / central differences (290 total on the V1.3-RC1 tree, 0 skipped
+with torch present;
 `oracle_gate.sh` fails if torch present but skips>0):
 
 - Every pure kernel: matmul, FP32 matmul, conv2d (two stride/pad settings),
@@ -285,10 +286,11 @@ Proven by `make check-ubstrict` (UBSan alone, `-fno-sanitize-recover=all`):
 
 Proven by `make check-mutation`:
 
-- The gate catches 17 of the 18 located injected defects (20 tries); 2 targets
-  cannot be located in the current tree (recorded coverage gaps, not holes), 1
-  further mutation was verified behaviourally equivalent and is reported as
-  neutral, not as a pass
+- The latest recorded run (V1.3-RC1 release notes) injected 20 attempts:
+  15 caught, 0 survived, 1 verified behaviourally neutral, and 4 skipped
+  pre-existing coverage gaps. Tallies move with the tree as mutation targets
+  do; the per-run and per-mutation record is `docs/DESPOT_TRUTH_V2.md`
+  §16/§20 and the release notes.
 
 **V9 contract tightenings (no format break, additive API only):**
 
@@ -313,8 +315,8 @@ Proven by `make check-mutation`:
   (`examples/bench_kernels.c`, median of 7 after a warm-up, FLOP formula and
   thread environment printed beside every rate) and the numbers are recorded
   in `docs/DESPOT_TRUTH_V2.md` §21. It is not a gate and it makes no claim
-  about any other framework: a benchmark that beats a strawman is a lie in
-  the making. Still unchecked: end-to-end training throughput at model scale,
+  about any other framework; a kernel rate supports comparison only against
+  a stated baseline and workload. Still unchecked: end-to-end training throughput at model scale,
   and any comparison against torch/TF on the same hardware.
 
 ## Softmax backward had no external oracle (closed, V10)
@@ -337,7 +339,7 @@ PyTorch and have no NumPy fallback, because torch is the independent engine for
 those layers; a NumPy reimplementation of SGD checked against a NumPy
 reimplementation of SGD would agree with itself.
 
-## Creation/generation line (post-v13R1)
+## Creation/generation line (landed in V1.3-RC1)
 
 The training system can train a token LM with sparse targets and generate
 from it through audited KV-cache decode. The exact boundary:
@@ -409,8 +411,10 @@ from it through audited KV-cache decode. The exact boundary:
     one token per step. The paged cache (`lancius_kv_cache_create_paged`)
     allocates blocks on demand and returns them on slot reset, and
     `serve_lancius --batch B [--paged BLOCK]` runs continuous batching over
-    it. There is no eviction of a *running* sequence, no beam search, no FP32
-    cache, and a finished row keeps its slot until the engine reuses it.
+    it. There is no eviction of a *running* sequence, no beam search in the
+    batched engine (beam search is host-side, `lancius_generate_beam` in
+    `lancius_decode.h`), no FP32 *paged* cache (contiguous caches are FP64 or
+    FP32), and a finished row keeps its slot until the engine reuses it.
 -   `lancius_decode_session_create` inspects the graph rather than reading
     names: it needs one unconsumed rank-2 `[1,V]` output, a token-id operand
     of an EMBEDDING whose weight has `V` rows, and either a second
@@ -420,8 +424,13 @@ from it through audited KV-cache decode. The exact boundary:
 -   Backward through cached attention is not defined. KV-cache
     `READ`/`WRITE` opcodes still fail loud in autodiff; training uses the
     ordinary attention VJPs.
--   No FP32 cache, GPU cache, paged cache, continuous batching, serving,
-    streaming API, or batched decode. `lancius generate` is a single-sequence
+-   Cache boundaries: the paged cache is FP64-only (contiguous caches are
+    FP64 or FP32) and there is no GPU cache. Batched decode, the paged cache,
+    continuous batching (`serve_lancius --batch`), and callback streaming
+    (`lancius_generate_stream`) exist as described above; what remains absent
+    is eviction of a *running* sequence and any streaming transport beyond
+    the callback (the HTTP server answers per request, Content-Length only).
+    `lancius generate` is a single-sequence
     CLI over the decode session; it prints token ids unless `--vocab` or
     `--bytes` is given. The tokenizer only encodes/decodes (byte level or a
     static vocabulary file, or a trained byte-level BPE with rank-ordered
@@ -459,11 +468,14 @@ from it through audited KV-cache decode. The exact boundary:
     forward ops; a VJP that uses a backward artifact (tanh, gelu, relu,
     softmax, norms, attention) is refused with INVALID_MODEL. Third order is
     not audited.
--   Distributed execution is data-parallel only (with ZeRO-1 optimizer-state
-    sharding), over a blocking TCP ring
+-   Distributed execution is data-parallel (with ZeRO-1 optimizer-state
+    sharding) plus a tensor-parallel matmul primitive, over a blocking TCP ring
     (`lancius_distributed.h`): all-reduce is a ring reduction plus broadcast
-    (O(world) hops, not tree-optimal), there is no fault tolerance,
-    elasticity, checkpoint sharding, or pipeline/tensor parallelism, and the
+    (O(world) hops, not tree-optimal). The tensor-parallel matmul
+    (`lancius_parallel_matmul`) partitions output columns across ranks and
+    all-gathers the slices over the ring; `audit_distributed` proves it exact
+    against the serial kernel. There is no fault tolerance,
+    elasticity, checkpoint sharding, or pipeline parallelism, and the
     gate runs on loopback (multi-host is supported by the API but not
     exercised in CI). After averaging every rank holds identical weights, so
     only rank 0 needs to save a checkpoint.

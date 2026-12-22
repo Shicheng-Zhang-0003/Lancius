@@ -102,7 +102,7 @@ Enabling fix during this run: `kernel_matmul` gained column-panel
 blocking + 8-row register blocking (`src/math/lancius_kernels.c`) —
 per-element k-ascending accumulation order is unchanged, probe-verified
 bit-identical across shapes and thread counts; also fixed a stale
-transpose-cache bug in the three flagship trainers' `load_state`
+transpose-cache bug in the three reference trainers' `load_state`
 (found via the export verify gate, maxrel 7e-3 → 5.3e-15).
 
 Per-family held-out evaluation (`scripts/eval_creation_2mc1.py`,
@@ -119,7 +119,7 @@ I7 test splits; masked MSE over coords 53/57/61 in raw units):
 | geometry | 0.0817 | 0.00377 | 0.951 | 0.949 | 0.033 | 0.523 |
 | logic | 0.1159 | 0.00535 | 0.923 | 0.941 | 0.066 | 0.433 |
 
-Honest reading: a single 30.1M creation-only model matches the
+Interpretation: a single 30.1M creation-only model matches the
 per-family 19.4M creation fleet's masked-MSE range at a quarter of
 the total parameters — but it remains context-prior driven on sparse
 rows (permutation control collapses balanced-acc to ~0.5, as the

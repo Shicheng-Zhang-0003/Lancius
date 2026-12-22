@@ -13,7 +13,7 @@ Companion documents: `docs/HOW_IT_WORKS.md` (mechanics),
 
 ---
 
-## 1. Arithmetic substrate: exactness below everything
+## 1. Arithmetic substrate: exact rationals and checked integer arithmetic
 
 Two number systems coexist, deliberately:
 
@@ -28,7 +28,8 @@ Two number systems coexist, deliberately:
   counts. Every size computation in the runtime goes through these;
   a wrap is an error return, never a small allocation.
 
-Floating point discipline (each item a measured scar):
+Floating-point discipline (each item carries a measured error bound or a
+documented divergence):
 
 - **Softmax/CE**: max-subtraction before exp; all-`-inf` rows are
   `NUMERICAL`, not silent zeros (all-masked attention rows are the
@@ -48,7 +49,7 @@ Floating point discipline (each item a measured scar):
 
 ## 2. Graph calculus: scheduling and memory as static analysis
 
-The IR is a static SSA DAG (72 opcodes, rank ≤ 4, shapes frozen in
+The IR is a static SSA DAG (79 opcodes, rank ≤ 4, shapes frozen in
 serialized models). Execution is planned, not interpreted:
 
 - **Waves**: nodes whose inputs are ready form execution waves
@@ -78,8 +79,8 @@ op. Its theorems, all finite-difference proven:
 - **Embedding adjoint** is scatter-add (the only sparse-gradient op).
 - **Norm backwards** are exact incl. gamma/beta gradients (~1e-9..1e-11).
 - **Fail-loud completeness**: if any VJP can't be written, autodiff
-  returns NULL for the whole graph (a partial graph that silently
-  trains as zero is the one unforgivable outcome). Coverage as of
+  returns NULL for the whole graph (a partial graph would silently train
+  some gradients as zero — the failure this rule prevents). Coverage as of
   the training-framework landing: all ops except KV-cache read/write
   differentiate (attention/GQA/SwiGLU/RoPE backwards were completed
   then; gradient-checked in `audit_train_framework`).
@@ -135,10 +136,9 @@ stored as checkpoint *metadata* and applied at export only
 serving transform, not training state). Audited consequence worth
 remembering: corpus MAE $\sim 5\times10^{-7}$ is a softmax clamp
 artifact, and 1.0000 accuracy is *label-rule reproduction* on
-generated checker features, not open-ended proof ability. The
-system's honesty about this is itself a designed property.
+generated checker features, not open-ended proof ability.
 
-## 6. Exact symbolic semantics (the moat)
+## 6. Exact symbolic semantics
 
 - **Step derivations as exact rational sequences.** Each algorithm
   defines canonical steps with exact values; a candidate is executed
@@ -189,7 +189,7 @@ Where the system's original mathematics lives:
   calibration — explicitly arbitrary units, now documented as policy).
 - **Conformal thresholds**: split-conformal style per-family
   thresholds with empirical false-accept ≤ α on calibration rows
-  (`calibrate_conformal_2m5.py`). Measured honesty note: thresholds
+  (`calibrate_conformal_2m5.py`). Measured caveat: thresholds
   land at +0.5+ε because verdicts saturate at discrete levels, so
   the conformal guarantee is nearly vacuous on saturated outputs —
   it bites exactly when verdicts stop saturating.
@@ -250,7 +250,7 @@ Where the system's original mathematics lives:
 - **Inpainting as conditional expectation.** Masked-predicate MSE
   training fits $E[x_{53},x_{57},x_{61}\mid\text{context}]$ under a
   Gaussian model. With sparse context (5 effective bits), the model
-  is a prior machine: masked MSE 0.09–0.17, oracle agreement
+  can only express a family-level prior: masked MSE 0.09–0.17, oracle agreement
   0.80–0.92, balanced accuracy 0.907 — mostly reading coords 50/55.
   The MSE-separation inversion (correct rows recreate *worse*,
   0.16–0.18 vs 0.05–0.10) is a theorem about hard targets vs soft
@@ -285,13 +285,13 @@ Where the system's original mathematics lives:
   generator's defect algebra (§6) — synthetic labels, injected
   defects, no human derivations.
 - **Clone aliasing**: 8 clones/ family are symlinks to one payload;
-  ensembles are single observations wearing eight hats. Every
+  each aliased ensemble is one observation counted eight times. Every
   evidence formula in §7 is shaped by this fact.
 
-## 12. Frontier invention program
+## 12. Research problem register
 
 Numbered research problems, each with its falsification experiment.
-These are the lab's candidate contributions beyond commodity
+These are candidate contributions beyond commodity
 training machinery:
 
 - **R1 — Verify-while-generating evidence processes.** Generalize
@@ -339,7 +339,7 @@ training machinery:
   current scale (negative result); revisit only if coordinate
   dimension grows by an order of magnitude.
 
-## Appendix A: constants worth remembering
+## Appendix A: reference constants
 
 | Constant | Value | Meaning |
 |---|---|---|
@@ -354,7 +354,7 @@ training machinery:
 | Norm ε | 1e-5 | LayerNorm/RMSNorm epsilon (pinned, torch-matching) |
 | GELU deviation | ≤4.74e-4 | tanh-approx vs erf-exact (measured) |
 
-## Appendix B: measured numbers worth remembering
+## Appendix B: reference measurements
 
 - Creation: masked MSE 0.080–0.136/family, oracle agreement
   0.80–0.92, balanced-acc 0.907, label-1 never recreated,
@@ -382,7 +382,7 @@ training machinery:
 | Creation | `examples/train_create.c`, `generation_2/2MC/` (track plan) |
 | Proof discipline | `docs/DESPOT_TRUTH_V2.md`, `make check*` gates |
 
-## Appendix D: frontier program implementation status (2026-12-07)
+## Appendix D: research program implementation status (2026-12-07)
 
 - **R1 verify-while-generating**: LANDED (partial) — sequential SPRT
   ledger over claimed values in 2M8's generative FDE (first-occurrence

@@ -22,6 +22,7 @@ runtime control - with a complete small-model training framework on top.
 | Understand the release history | [`docs/guide/RELEASE_HISTORY.md`](docs/guide/RELEASE_HISTORY.md) |
 | Roadmap, security policy, license | [`docs/guide/PROJECT.md`](docs/guide/PROJECT.md) |
 | **Train** a model (SFT, GRPO, PPO, DPO) | [`docs/TRAINING_FRAMEWORK.md`](docs/TRAINING_FRAMEWORK.md) |
+| Follow the Generation 2 research line (verifier + creation models) | [`generation_2/2MC/README.md`](generation_2/2MC/README.md) |
 | Understand the pipeline end to end | [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) |
 | Check the binding boundaries | [`KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md) |
 | Read the release notes | [`docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`](docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md) |
@@ -79,9 +80,11 @@ Each document owns one thing; the consolidated map is
 - `generation_1/I6/README.md` — I6 model card, architecture, corpus,
   training and evaluation instructions
 - `generation_1/I7/README.md` — I7 wide verifier configuration
+- `generation_2/2MC/README.md` — the Generation 2 creation track (the 2M
+  verifier line and the 2MC creation models; research status, corpora, gates)
 - `docs/DESPOT_TRUTH_V2.md` — audit proofs incl. V3/V4/V5/V6/V7 addenda
 - `docs/ARCHITECTURE.md` — subsystem contracts, invariants, portability
-- `docs/HOW_IT_WORKS.md` — honest end-to-end pipeline guide
+- `docs/HOW_IT_WORKS.md` — end-to-end pipeline guide
 - `docs/v12R2_SCOPE.md` — completed R2 scope (delivered as V1.2-Stable)
 - `docs/releases/v12R1/GITHUB_RELEASE_v12R1.md` — v12R1 release notes
 - `docs/releases/v11S/GITHUB_RELEASE_v11S.md` — V1.1-Stable release notes
