@@ -131,6 +131,9 @@ static int MASK_INPUT = 0;   /* conditional mode, hidden input coords folded */
 static int EXPORT_ONLY = 0;  /* load best.bin, export, do not train */
 static int OBJECTIVE_BCE = 0;/* BCE-with-logits over raw 0/1 targets */
 static int USE_SKIP = 0;    /* linear skip from input to output */
+static int ACT_KIND = 0;   /* 0 tanh, 1 relu, 2 gelu (tanh-approx) */
+static double act_f(double x);
+static lancius_node* act_node(lancius_graph* g, lancius_node* x);
 static int MASKC[64];
 static int NMASK = 0;
 static int is_masked(size_t k){ for(int i=0;i<NMASK;i++) if(MASKC[i]==(int)k) return 1; return 0; }
@@ -293,9 +296,9 @@ static void tgraph_build(model* m){
     if (USE_SKIP) { lancius_node_bind_external(NWs, m->Ws);
                     lancius_node_bind_external(NBs, m->bs); }
     lancius_node_bind_external(NT, m->Tb);
-    lancius_node* h1=lancius_tanh(TG_FWD,lancius_add(TG_FWD,
+    lancius_node* h1=act_node(TG_FWD,lancius_add(TG_FWD,
         lancius_matmul(TG_FWD,NX,NW1),NB1));
-    lancius_node* h2=lancius_tanh(TG_FWD,lancius_add(TG_FWD,
+    lancius_node* h2=act_node(TG_FWD,lancius_add(TG_FWD,
         lancius_matmul(TG_FWD,h1,NW2),NB2));
     lancius_node* z3=lancius_add(TG_FWD,lancius_matmul(TG_FWD,h2,NW3),NB3);
     if (USE_SKIP && z3)
@@ -401,21 +404,21 @@ static void fwd_norm(const model* m, const double* X, size_t n, double* Y){
         for(size_t i=0;i<n;i++){
             if (W1T) {
                 for(size_t j=0;j<H1;j++)
-                    hid1[j]=tanh(m->b1[j] + lancius_dot(X+i*IN, W1T+j*IN, IN));
+                    hid1[j]=act_f(m->b1[j] + lancius_dot(X+i*IN, W1T+j*IN, IN));
                 for(size_t j=0;j<H2;j++)
-                    hid2[j]=tanh(m->b2[j] + lancius_dot(hid1, W2T+j*H1, H1));
+                    hid2[j]=act_f(m->b2[j] + lancius_dot(hid1, W2T+j*H1, H1));
                 for(size_t c=0;c<OUT;c++)
                     Y[i*OUT+c]=m->b3[c] + lancius_dot(hid2, W3T+c*H2, H2);
             } else {
                 for(size_t j=0;j<H1;j++){
                     double s=m->b1[j];
                     for(size_t k=0;k<IN;k++) s+=X[i*IN+k]*m->W1[k*H1+j];
-                    hid1[j]=tanh(s);
+                    hid1[j]=act_f(s);
                 }
                 for(size_t j=0;j<H2;j++){
                     double s=m->b2[j];
                     for(size_t k=0;k<H1;k++) s+=hid1[k]*m->W2[k*H2+j];
-                    hid2[j]=tanh(s);
+                    hid2[j]=act_f(s);
                 }
                 for(size_t c=0;c<OUT;c++){
                     double s=m->b3[c];
@@ -436,6 +439,22 @@ static void fwd_norm(const model* m, const double* X, size_t n, double* Y){
 }
 
 typedef struct { double mse, mae, within_tol; size_t n, elems; } cmet;
+
+static double act_f(double x){
+    if (ACT_KIND == 1) return x > 0.0 ? x : 0.0;
+    if (ACT_KIND == 2) {
+        double c = 0.7978845608028654;
+        return 0.5 * x * (1.0 + tanh(c * (x + 0.044715 * x * x * x)));
+    }
+    return tanh(x);
+}
+
+static lancius_node* act_node(lancius_graph* g, lancius_node* x){
+    if (!x) return NULL;
+    if (ACT_KIND == 1) return lancius_relu(g, x);
+    if (ACT_KIND == 2) return lancius_gelu(g, x);
+    return lancius_tanh(g, x);
+}
 
 static double sigmoid_out(double x){
     if (x >= 0.0) { double e = exp(-x); return 1.0 / (1.0 + e); }
@@ -694,8 +713,8 @@ static int export_lancius(const model* m, const char* path, size_t rows,
     lancius_node_bind_external(b3n, b3f);
     if (USE_SKIP) { lancius_node_bind_external(Wsn, Wsf);
                     lancius_node_bind_external(bsn, bsf); }
-    lancius_node* h1 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, Xuse, W1n), b1n));
-    lancius_node* h2 = lancius_tanh(g, lancius_add(g, lancius_matmul(g, h1, W2n), b2n));
+    lancius_node* h1 = act_node(g, lancius_add(g, lancius_matmul(g, Xuse, W1n), b1n));
+    lancius_node* h2 = act_node(g, lancius_add(g, lancius_matmul(g, h1, W2n), b2n));
     lancius_node* z3 = lancius_add(g, lancius_matmul(g, h2, W3n), b3n);
     if (USE_SKIP && z3)
         z3 = lancius_add(g, z3,
@@ -856,6 +875,13 @@ int main(int argc, char** argv){
         else if (!strcmp(argv[i], "--init-from") && i+1 < argc) init_from=argv[++i];
         else if (!strcmp(argv[i], "--bce")) OBJECTIVE_BCE=1;
         else if (!strcmp(argv[i], "--skip")) USE_SKIP=1;
+        else if (!strcmp(argv[i], "--act") && i+1 < argc) {
+            const char* a=argv[++i];
+            if (!strcmp(a,"tanh")) ACT_KIND=0;
+            else if (!strcmp(a,"relu")) ACT_KIND=1;
+            else if (!strcmp(a,"gelu")) ACT_KIND=2;
+            else die("--act must be tanh, relu or gelu");
+        }
         else if (!strcmp(argv[i], "--save-dir") && i+1 < argc) save_dir=argv[++i];
         else if (argv[i][0] != '-') {
             switch (nposarg++) {
@@ -881,6 +907,7 @@ int main(int argc, char** argv){
         "Creation trainer: IN -> H1 -> H2 -> OUT (linear), MSE loss by default.\n"
         "--bce switches to BCE-with-logits on raw 0/1 predicate targets.\n"
         "--skip adds a linear input->output path (exact-arithmetic aid).\n"
+        "--act tanh|relu|gelu selects the hidden activation (default tanh).\n"
         "Trains models that CREATE outputs (conditional generation or\n"
         "autoencoding), unlike the judgement (classifier) trainers.\n");
         return 2;
@@ -1027,7 +1054,7 @@ int main(int argc, char** argv){
     }
     printf("================================================================\n");
     printf("  Lancius CREATION trainer  %zu -> %zu -> %zu -> %zu (%s)\n"
-           "  (%.3fM params)  %s objective, linear creation head\n"
+           "  (%.3fM params)  %s objective, %s act, linear creation head\n"
            "  schedule: steps/epoch=%zu total=%d (partial tail batch dropped)\n"
            "================================================================\n",
            IN, H1, H2, OUT,
@@ -1036,6 +1063,7 @@ int main(int argc, char** argv){
                                  : (AUTOENCODE ? "autoencode" : "conditional")),
            (double)nparams()/1e6,
            OBJECTIVE_BCE ? "BCE-with-logits" : "MSE",
+           ACT_KIND == 1 ? "relu" : (ACT_KIND == 2 ? "gelu" : "tanh"),
            steps_per_epoch, total_steps);
 
     char path_best[1024], path_last[1024];

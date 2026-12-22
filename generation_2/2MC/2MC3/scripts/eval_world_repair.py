@@ -64,7 +64,12 @@ def proposal_pairs(grid=2):
     return pairs
 
 
-def run_task(predict, task, pairs, budget, grid):
+def newton_scale(t0: F):
+    t = float(t0)
+    return (1.0 + t * t + t ** 4) ** 0.5
+
+
+def run_task(predict, task, pairs, budget, grid, newton=False):
     t0 = F(task["t0"])
     d = task["distinct"]
     pf = W.C.features(t0.numerator, t0.denominator, d)
@@ -72,6 +77,8 @@ def run_task(predict, task, pairs, budget, grid):
     feats = np.asarray([world_features(task, c) for c in coefs],
                        dtype=np.float64)
     rhat = predict(feats)
+    if newton:
+        rhat = rhat * newton_scale(t0)
     order = np.argsort(np.abs(rhat).sum(axis=1))
     out = {}
     for tag in ("world", "exact"):
@@ -125,6 +132,8 @@ def main() -> int:
         os.path.dirname(HERE), "corpus_world_wild"))
     ap.add_argument("--budget", type=int, default=64)
     ap.add_argument("--grid", type=int, default=2)
+    ap.add_argument("--newton", action="store_true",
+                    help="checkpoint predicts r/||J||; rescale for repair")
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
     if args.ols:
@@ -150,7 +159,8 @@ def main() -> int:
            "ols": bool(args.ols),
            "budget": args.budget, "splits": {}}
     for split in ("train", "val", "test_interp", "test_wild"):
-        rows = [run_task(predict, t, pairs, args.budget, args.grid)
+        rows = [run_task(predict, t, pairs, args.budget, args.grid,
+                         args.newton)
                 for t in tasks
                 if t["split"] == split and t.get("t0")]
         s = summarize(rows)

@@ -116,6 +116,27 @@ def state_features(task, comp, need, emitted, stack, prev_comp, opcount,
 
 
 NIN = 0  # set by set_library()
+ACT_KIND = 0  # 0 tanh, 1 relu, 2 gelu (tanh approximation)
+
+
+def act_f(x):
+    if ACT_KIND == 1:
+        return np.maximum(x, 0.0)
+    if ACT_KIND == 2:
+        c = 0.7978845608028654
+        return 0.5 * x * (1.0 + np.tanh(c * (x + 0.044715 * x ** 3)))
+    return np.tanh(x)
+
+
+def dact_f(x):
+    if ACT_KIND == 1:
+        return (x > 0).astype(np.float64)
+    if ACT_KIND == 2:
+        c = 0.7978845608028654
+        t = np.tanh(c * (x + 0.044715 * x ** 3))
+        return 0.5 * (1 + t) + 0.5 * x * (1 - t * t) * c * (
+            1 + 3 * 0.044715 * x * x)
+    return 1.0 - np.tanh(x) ** 2
 
 
 class Policy:
@@ -135,18 +156,20 @@ class Policy:
 
     def forward(self, x):
         P = self.params
-        h1 = np.tanh(x @ P["W1"] + P["b1"])
-        h2 = np.tanh(h1 @ P["W2"] + P["b2"])
-        return h1, h2, h2 @ P["W3"] + P["b3"]
+        z1 = x @ P["W1"] + P["b1"]
+        h1 = act_f(z1)
+        z2 = h1 @ P["W2"] + P["b2"]
+        h2 = act_f(z2)
+        return z1, h1, z2, h2, h2 @ P["W3"] + P["b3"]
 
     def sample(self, x, mask, rng):
-        h1, h2, logits = self.forward(x)
+        z1, h1, z2, h2, logits = self.forward(x)
         logits = np.where(mask, logits, -1e30)
         z = logits - logits.max()
         pr = np.exp(z)
         pr /= pr.sum()
         a = int(rng.choice(len(pr), p=pr))
-        return a, (h1, h2, a, pr)
+        return a, (z1, h1, z2, h2, a, pr)
 
     def copy(self):
         new = Policy.__new__(Policy)
@@ -178,7 +201,7 @@ def build_trace(policy, task, rng):
             mask = np.zeros(len(VOCAB), dtype=bool)
             for tok in allowed(need, emitted):
                 mask[VIDX[tok]] = True
-            a, (h1, h2, ai, pr) = policy.sample(x, mask, rng)
+            a, (_z1, _h1, _z2, _h2, ai, pr) = policy.sample(x, mask, rng)
             logps.append(np.log(pr[ai] + 1e-20))
             states.append((x, mask, ai))
             tok = VOCAB[a]
@@ -209,6 +232,10 @@ def build_trace(policy, task, rng):
                     stack.append(apply_op(op, collected))
                 else:
                     break
+            if any(_too_big(v) for v in stack) or any(
+                    _too_big(v) for _op, _ar, args_ in pending
+                    for v in args_):
+                return 0.0, False, (logps, states, None)
         if need != 0 or pending or len(stack) != 1:
             return 0.0, False, (logps, states, None)
         comps.append(stack[0])
@@ -233,6 +260,11 @@ def build_trace(policy, task, rng):
         reward = 0.5 * float(np.exp(-pen))
     return reward, accepted, (logps, states,
                               (_norm(comps[0]), _norm(comps[1])))
+
+
+def _too_big(c, bits=256):
+    return any(max(abs(x.numerator).bit_length(), x.denominator.bit_length())
+               > bits for x in c)
 
 
 def _norm(c):
@@ -306,6 +338,10 @@ def build_forced(policy, task, tokens):
                     stack.append(apply_op(op, collected))
                 else:
                     break
+            if any(_too_big(v) for v in stack) or any(
+                    _too_big(v) for _op, _ar, args_ in pending
+                    for v in args_):
+                return None
         if need != 0 or pending or len(stack) != 1:
             return None
         comps.append(stack[0])
@@ -315,7 +351,7 @@ def build_forced(policy, task, tokens):
 def ce_grad(policy, states):
     grads = {k: np.zeros_like(v) for k, v in policy.params.items()}
     for x, mask, a in states:
-        h1, h2, logits = policy.forward(x)
+        z1, h1, z2, h2, logits = policy.forward(x)
         logits = np.where(mask, logits, -1e30)
         z = logits - logits.max()
         pr = np.exp(z)
@@ -324,10 +360,10 @@ def ce_grad(policy, states):
         dz[a] -= 1.0
         grads["W3"] += np.outer(h2, dz)
         grads["b3"] += dz
-        dh2 = (dz @ policy.params["W3"].T) * (1 - h2 * h2)
+        dh2 = (dz @ policy.params["W3"].T) * dact_f(z2)
         grads["W2"] += np.outer(h1, dh2)
         grads["b2"] += dh2
-        dh1 = (dh2 @ policy.params["W2"].T) * (1 - h1 * h1)
+        dh1 = (dh2 @ policy.params["W2"].T) * dact_f(z1)
         grads["W1"] += np.outer(x, dh1)
         grads["b1"] += dh1
     return grads
@@ -336,7 +372,7 @@ def ce_grad(policy, states):
 def policy_grad(policy, states, adv, ref=None, beta=0.0):
     grads = {k: np.zeros_like(v) for k, v in policy.params.items()}
     for (x, mask, a), ad in zip(states, adv):
-        h1, h2, logits = policy.forward(x)
+        z1, h1, z2, h2, logits = policy.forward(x)
         logits = np.where(mask, logits, -1e30)
         z = logits - logits.max()
         pr = np.exp(z)
@@ -355,10 +391,10 @@ def policy_grad(policy, states, adv, ref=None, beta=0.0):
             dz += beta * pr * (logpr - np.log(pref + 1e-20) - kl)
         grads["W3"] += np.outer(h2, dz)
         grads["b3"] += dz
-        dh2 = (dz @ policy.params["W3"].T) * (1 - h2 * h2)
+        dh2 = (dz @ policy.params["W3"].T) * dact_f(z2)
         grads["W2"] += np.outer(h1, dh2)
         grads["b2"] += dh2
-        dh1 = (dh2 @ policy.params["W2"].T) * (1 - h1 * h1)
+        dh1 = (dh2 @ policy.params["W2"].T) * dact_f(z1)
         grads["W1"] += np.outer(x, dh1)
         grads["b1"] += dh1
     return grads
@@ -387,7 +423,7 @@ class _Uni:
         a = int(rng.choice(idx))
         pr = np.zeros(len(mask))
         pr[a] = 1.0
-        return a, (None, None, a, pr)
+        return a, (None, None, None, None, a, pr)
 
 
 def _uniform_sample(task, rng):
@@ -459,6 +495,7 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=0.01)
     ap.add_argument("--pretrain-iters", type=int, default=40)
     ap.add_argument("--kl-beta", type=float, default=0.5)
+    ap.add_argument("--act", default="tanh", choices=("tanh", "relu", "gelu"))
     ap.add_argument("--library", action="store_true",
                     help="include the M5 abstractions A0/A1 in the grammar")
     ap.add_argument("--expert-iters", type=int, default=0,
@@ -467,6 +504,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
+    global ACT_KIND
+    ACT_KIND = {"tanh": 0, "relu": 1, "gelu": 2}[args.act]
     set_library(args.library)
     rng = np.random.default_rng(args.seed)
     tasks = [t for t in W.build_tasks() if t.get("t0")]
