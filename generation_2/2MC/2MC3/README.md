@@ -462,3 +462,45 @@ barely moves the library grammar (0.863 -> 0.858, within noise) while
 reducing witness diversity (unique 1.17-1.52 -> ~1.0). The library advantage
 survives a 2.5x budget increase on both sides; extra training mostly
 sharpens the policy rather than finding new witnesses.
+
+## M8 activation and Newton-loss study (2026-12-22)
+
+`train_create --act tanh|relu|gelu` and the program-policy `--act` make the
+hidden activation a controlled variable. Results (same shape, seed, lr,
+budget per task):
+
+Program policy on the library grammar (16-sample exact acceptance):
+
+| activation | val | test_interp | test_wild |
+|---|---:|---:|---:|
+| tanh | 1.000 | 1.000 | **0.863** |
+| gelu | 1.000 | 1.000 | 0.755 |
+| relu | 1.000 | 1.000 | 0.716 |
+
+World model (residual -> repair):
+
+| activation | best val MSE | wild repair |
+|---|---:|---:|
+| tanh | 1.53 | 0.000 |
+| relu | 1.02 | 0.000 |
+| gelu | 0.60 | 0.000 |
+
+Pooled predicate model on corpus v2 (default thresholds):
+
+| activation | algebra bacc/fv/l1 | calculus | linear_algebra | number_theory |
+|---|---|---|---|---|
+| tanh | **0.9975/0.005/0.976** | **0.9962/0.008/0.973** | **0.9951/0.009/0.962** | **0.9991/0.002/0.985** |
+| relu | 0.9657/0.060/0.914 | 0.9594/0.070/0.798 | 0.9522/0.079/0.803 | 0.9701/0.055/0.846 |
+| gelu | 0.9250/0.015/0.995 | 0.9225/0.020/1.000 | 0.8872/0.032/0.996 | 0.9475/0.019/0.989 |
+
+The "ReLU moment" hypothesis is **not supported**: ReLU is the worst of the
+three on false-valid for the predicate model and on wild acceptance for the
+policy. GELU trades a lot of balanced accuracy for much higher label-1
+recall and lower false-valid than ReLU, but tanh still dominates on the gate
+metrics. No activation repairs a single exact witness in the world model.
+
+**Newton-normalized loss.** Training the world model on
+`r / ||d r / d coef||` (scale-invariant distance to the solution manifold)
+lowers val MSE to **0.0065** (raw target: 1.53) with export maxrel
+`6.65e-16`, but wild repair stays **0.000**. Better conditioning, same
+exactness wall.
