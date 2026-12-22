@@ -484,6 +484,7 @@ World model (residual -> repair):
 | tanh | 1.53 | 0.000 |
 | relu | 1.02 | 0.000 |
 | gelu | 0.60 | 0.000 |
+| swish | 0.50 | 0.000 |
 
 Pooled predicate model on corpus v2 (default thresholds):
 
@@ -504,3 +505,22 @@ metrics. No activation repairs a single exact witness in the world model.
 lowers val MSE to **0.0065** (raw target: 1.53) with export maxrel
 `6.65e-16`, but wild repair stays **0.000**. Better conditioning, same
 exactness wall.
+
+## M9 e-graph memory prototype (2026-12-22)
+
+`scripts/egraph_enumerator.py` enumerates polynomial terms over leaves
+`{t,0,1}` with add/mul by node size, adds them to an e-graph with
+congruence closure under commutativity, associativity and distributivity,
+and counts equivalence classes:
+
+| K | raw terms | e-classes | compression |
+|---:|---:|---:|---:|
+| 3 | 21 | 15 | 1.40 |
+| 5 | 237 | 68 | 3.49 |
+| 7 | 3477 | 345 | **10.08** |
+
+At the same term budget the e-graph memory holds 10x fewer objects because
+mathematically equivalent terms share a class. That is the concrete case for
+e-graph-structured memory over a token KV cache: dedup is not a heuristic,
+it is congruence closure. It is a prototype (no learned rewrite order and no
+extraction policy yet).
