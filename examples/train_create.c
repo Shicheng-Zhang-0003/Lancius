@@ -442,6 +442,10 @@ typedef struct { double mse, mae, within_tol; size_t n, elems; } cmet;
 
 static double act_f(double x){
     if (ACT_KIND == 1) return x > 0.0 ? x : 0.0;
+    if (ACT_KIND == 3) {
+        if (x >= 0.0) { double e = exp(-x); return x / (1.0 + e); }
+        double e = exp(x); return x * e / (1.0 + e);
+    }
     if (ACT_KIND == 2) {
         double c = 0.7978845608028654;
         return 0.5 * x * (1.0 + tanh(c * (x + 0.044715 * x * x * x)));
@@ -453,6 +457,8 @@ static lancius_node* act_node(lancius_graph* g, lancius_node* x){
     if (!x) return NULL;
     if (ACT_KIND == 1) return lancius_relu(g, x);
     if (ACT_KIND == 2) return lancius_gelu(g, x);
+    if (ACT_KIND == 3)
+        return lancius_mul(g, x, lancius_sigmoid(g, x));
     return lancius_tanh(g, x);
 }
 
@@ -880,7 +886,8 @@ int main(int argc, char** argv){
             if (!strcmp(a,"tanh")) ACT_KIND=0;
             else if (!strcmp(a,"relu")) ACT_KIND=1;
             else if (!strcmp(a,"gelu")) ACT_KIND=2;
-            else die("--act must be tanh, relu or gelu");
+            else if (!strcmp(a,"swish")) ACT_KIND=3;
+            else die("--act must be tanh, relu, gelu or swish");
         }
         else if (!strcmp(argv[i], "--save-dir") && i+1 < argc) save_dir=argv[++i];
         else if (argv[i][0] != '-') {
@@ -907,7 +914,7 @@ int main(int argc, char** argv){
         "Creation trainer: IN -> H1 -> H2 -> OUT (linear), MSE loss by default.\n"
         "--bce switches to BCE-with-logits on raw 0/1 predicate targets.\n"
         "--skip adds a linear input->output path (exact-arithmetic aid).\n"
-        "--act tanh|relu|gelu selects the hidden activation (default tanh).\n"
+        "--act tanh|relu|gelu|swish selects the hidden activation (default tanh).\n"
         "Trains models that CREATE outputs (conditional generation or\n"
         "autoencoding), unlike the judgement (classifier) trainers.\n");
         return 2;
@@ -1063,7 +1070,8 @@ int main(int argc, char** argv){
                                  : (AUTOENCODE ? "autoencode" : "conditional")),
            (double)nparams()/1e6,
            OBJECTIVE_BCE ? "BCE-with-logits" : "MSE",
-           ACT_KIND == 1 ? "relu" : (ACT_KIND == 2 ? "gelu" : "tanh"),
+           ACT_KIND == 1 ? "relu" : (ACT_KIND == 2 ? "gelu"
+               : (ACT_KIND == 3 ? "swish" : "tanh")),
            steps_per_epoch, total_steps);
 
     char path_best[1024], path_last[1024];
