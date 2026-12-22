@@ -447,3 +447,18 @@ predictor leaves a nonzero residual. This is the same lesson as M3 from the
 other side: equivariance fixes *approximation*, but exactness has to be a
 symbolic correction step, not a learned representation. The log-polar model
 is therefore a useful proposal/ranking prior, not an acceptor.
+
+### Expanded-budget rerun (2026-12-21)
+
+Same policy, `--pretrain-iters 200 --expert-iters 20`:
+
+| grammar | val acc | test_interp | test_wild | wild unique |
+|---|---:|---:|---:|---:|
+| base tokens | 0.720 | 0.688 | 0.642 | ~1.0 |
+| library `A0/A1` | **1.000** | **1.000** | **0.858** | 0.98 |
+
+More budget raises the base grammar substantially (wild 0.49 -> 0.64) but
+barely moves the library grammar (0.863 -> 0.858, within noise) while
+reducing witness diversity (unique 1.17-1.52 -> ~1.0). The library advantage
+survives a 2.5x budget increase on both sides; extra training mostly
+sharpens the policy rather than finding new witnesses.
