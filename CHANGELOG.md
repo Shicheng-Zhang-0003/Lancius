@@ -1,5 +1,267 @@
 # Lancius Changelog
 
+## Unreleased - 2026-12-23 (post-RC1 truth and 2MC contract fixes)
+
+**Math and code**
+- New stable ops `LOG_SOFTMAX` (79, persistable, differentiable) and
+  `LOG_SOFTMAX_BWD` (80): max-subtracted log-softmax over the last axis and
+  its VJP `grad - exp(logp) * sum_last(grad)`; wired through the op table,
+  registry static asserts, shape inference, scheduler (handled before the
+  vision-op router because 79 >= CONV2D), autodiff VJP, v2 serialization,
+  and `audit_creation_ops` (op-registry flags + extreme-logit KL check; the
+  forward kernel is cross-checked by the KL-row NumPy oracle and the
+  backward by the GRPO finite-difference check).
+- `lancius_kl_rows` rebuilt from `LANCIUS_OP_LOG_SOFTMAX`: no `0 * -inf`
+  masking, finite for logit gaps of 2000 (row KL = 2000), now covered by an
+  independent NumPy oracle.
+- INT8 quantizer uses `rint` (round-half-to-even under the default rounding
+  mode) instead of `round` (half-away-from-zero) in both per-tensor and
+  per-channel paths; clamp remains [-128,127] (documented divergence). The
+  H5 oracle now pins ties-to-even.
+- `tools/audit/trainlib_dump.c` + `trainlib_oracle.py`: independent NumPy
+  references for `lancius_kl_rows`, `lancius_advantage_ce`,
+  `lancius_grpo_loss`, `lancius_ppo_loss`, `lancius_dpo_loss`, `lancius_gae`
+  and `lancius_ppo_value_loss` (+16 checks; oracle 290 -> 306).
+
+**2MC creation contract**
+- `poly_vector_create` checker now requires both component polynomials to
+  be **nonzero** and, for `distinct = 1`, **not scalar multiples** of each
+  other (projective distinctness). Implemented in Python
+  (`feature_extractor.py`: steps eval0, eval1, nonzero0, nonzero1, distinct;
+  Step 7b rep) and C (`feature_full.c` `A_POLYCREATE`, rebuilt .so). Prompts
+  in `polyvec_common.py` and `wild_common.py` state "nonzero" and "not
+  scalar multiples"; parser keywords "scalar multiple"/"proportional" added
+  on both paths, with the C `final_exact`/`any_wrong` features aligned to
+  Python for zero-component candidates (last slot = `nonzero1` for d=0;
+  "not proportional" for d=1, where zero is proportional only to zero).
+  Parity 33/33 including zero-component, zero-zero and scalar-multiple
+  candidates; live stress 35/35 pipeline (factor) and 23/35 (raw).
+- 2MC3: root candidates skip proportional pairs; world-repair proposals
+  exclude (0,0); value corpus regenerated on the 2048-candidate eval pool
+  (the old 256-candidate corpus has zero train positives under the corrected
+  contract); M1/M2/M3/M6/M7/M8 numbers recomputed and README updated. Fixed
+  `program_policy.policy_grad` inverted sign (advantage/entropy/KL
+  finite-difference checked), `ref.forward` unpacking, dense-reward distinct
+  check to projective comparison, and the base-grammar `t0 = 0` distinct
+  seed (`p0 + t^2`, not the scalar multiple `p0 + t`). Conformal K is
+  calibrated on val only and applied unchanged to every split.
+- 2MC4: `creation_roundtrip.py` removes the dead `c0` line, drops the false
+  "clamped" docstring, measures false accepts AND false rejects against an
+  independent direct oracle, and repairs zero/proportional drafts with
+  root-preserving symbolic moves; round0 = 0.000, final = 1.000 on all
+  splits with 0 oracle disagreements. README updated.
+- 2MC2 `EVAL_CONTRACT.md` balanced-acc row now states the binary
+  class-4-vs-rest definition the code computes; `eval_polyvec_rational.py
+  --mode` picks the matching default checkpoint/corpus and rejects a
+  mismatched corpus mode.
+
+**Exact-structure training primitives (central framework, 2026-12-23)**
+- New framework module `include/lancius/lancius_exact.h` +
+  `src/train/lancius_exact.c` (added to the makefile library; CMake globs
+  `src/train/*.c`). Seven additive primitives on exact rationals with
+  128-bit intermediates and fail-loud overflow: generator-first
+  sampling/verification/diversity, idempotent exact projection layers with
+  residual badness, basis/support menu with exact linear solve,
+  exact-predicate decision-tree gates (integer Gini), orbit canonical
+  form/section/conjugator, exact residual games with dense reward =
+  penalty drop + greedy expert, and unique normal forms with injective
+  Cantor rank/unrank.
+- `examples/audit_exact_train.c`: 193-check contract gate wired into
+  `make check` (and `SAN_AUDITS`); covers rational overflow, NULL/error
+  contracts, exact generators incl. large heights and zero D, projection
+  idempotence, structural support masks, gate trees on huge coefficients,
+  conjugators, game reward telescoping, rank/unrank bijection and encode
+  overflow, framework integration. Sanitizer gate: 43/43 audits clean.
+- `examples/train_exact6.c`: framework trainer (modules + AdamW + graph
+  autodiff + exact layers) wired into `make check`. Measured: 3-layer
+  projection stack valid 96/96 train + 64/64 wild, pre-projection badness
+  1.97 -> exact 0, P(P(x))=P(x) over 200 random drafts; exact gate tree
+  64/64 train, 32/32 wild huge (float MLP baseline 0.922 / 0.500); support
+  selector 8/8 regimes, 40/40 random/huge solves; 3/3 quad and 5/5 matrix
+  generators; orbit 24/24 canon+conjugator; residual policies G3 29/29,
+  G4 48/48 wild rollouts (mean 1.03 / 1.00 steps); normal form 66/66
+  pairs. Exactness is bounded by int64 storage: out-of-range results
+  report OVERFLOW (no wrap).
+
+**2MC6 expanded training pass (2026-12-26)**
+- Task families doubled to 2256 strict-split tasks: `quad_root_case`
+  (480/160/240/160), `hermite_support` (192/64/64/128), `matrix_orbit`
+  (192/64/64/128), `gen_form` (128/48/48/96); nonzero `D` draws exclude zero
+  in every split (`gen_form` classes balanced 64/64 train), wider train pools
+  for `gen_form` T and `matrix_orbit` values; 2MC5 821 tasks unchanged.
+- Residual-game registry expanded to 16 G3 + 12 G4 train specs and 10 G3 +
+  12 G4 wild specs (full specs disjoint; 90 G3 / 120 G4 wild rollouts).
+- `train6.py` retrained from scratch for seeds 1–5 (`--seeds N`; ~2.5–4.2 s
+  per seed, all pass thresholds): 4-layer projection stack (train 160, test
+  128, MSE 13.15→0.00209 / 10.49→0.00156 / 10.62→0.00120 / 11.17→0.00095,
+  raw valid 13/3/7/7 of 160 train and 0/1/2/0 of 128 wild -> 160/160 +
+  128/128 every layer; idempotence 400/400; matrix 256/256; huge-invariant
+  matrix 64/64); quad tree depth 3 exact all splits with 1040/1040
+  certificates vs 516-param MLP 0.956/0.513/0.404/0.413 and wild per-class
+  recall {0.975, 0.675, 0.0, 0.0}; all four leave-one-case-out trees have
+  wild recall 0.0; support tree valid 1.0 with by-mask 112/112, 112/112,
+  224/224 vs 226-param MLP wild 0.797; orbit tree exact with 448/448
+  certificates and sections (mean 7.973 of 8 group witnesses) vs 708-param
+  MLP wild 0.422; `gen_form` tree depth 1 valid 1.0 all splits vs 162-param
+  MLP wild 0.50 (0.7708 seed 3; all-split by regime `D==0` 112/160 with
+  wild 0/48, seed 3 wild 26/48; `D!=0` 160/160 with wild 48/48), sampler
+  2560/2560 accepted (D==0 mean 7.769 unique of 8; D!=0 exactly 1 witness); generator library 144/144 quad, 240/240 matrix, D==0
+  48/48; G3/G4 generator policy unchanged 640/640, 320/320; residual policy
+  MLP (612/483 params, 1500 steps) train action accuracy 1.0/1.0, wild G4
+  mean steps 1.00–1.05 vs random 1.73–1.77 on all 5 seeds, G3 tie 0.99–1.01
+  vs 1.00–1.06, 0 false accepts/rejects, 0 telescoping; normal form 24-value
+  grid 300/300 pairs, 9/9 encode, 500/500 canonical round-trip vs naive
+  434/500 distinct seed 1 (443, 445, 449, 443 seeds 2–5).
+- Gate `test_2mc6_contract.py` updated (174 checks on a clean tree, 172 with
+  the ignored seed-1..5 files): new checks for huge-invariant matrix
+  projection, by-mask support coverage, by-regime `gen_form` sampler,
+  quad/orbit wild confusion coverage, 4 held-out root cases, residual
+  rollout totals (90/120) and train action accuracy, and seeds 2–5
+  threshold/determinism runs. 2MC6 README, 2MC roster row, STATUS,
+  HOW_IT_WORKS (1476 clean-tree checks = 1201 + 113 + 162) and
+  TRAINING_FRAMEWORK updated.
+
+**2MC6 models over the exact primitives (2026-12-26)**
+- New `generation_2/2MC/2MC6/`: Python mirror (`scripts/exact6.py`) of the
+  seven `lancius_exact.h` contracts over unbounded `Fraction` (explicitly
+  documenting the descending projective `(A,B,C)` vs ascending Hermite/G3
+  `(c0,c1,c2)` conventions), plus four new procedural task families with
+  strict group splits and huge-value wild: `quad_root_case` (240/80/120/80),
+  `hermite_support` (96/32/32/64), `matrix_orbit` (96/32/32/64), `gen_form`
+  (64/24/24/48); 1128 tasks, every label oracle-checked, no spec crosses
+  splits.
+- `scripts/train6.py` (numpy MLPs, seeds 1–3 pass all thresholds, seed 1
+  deterministic except `wall_s`, ~0.8 s): quad predicate tree depth 3 exact
+  1.0 on all splits with 520/520 certificates vs float MLP 0.925/0.500/
+  0.392/0.438 (train/val/interp/wild); held-out root-case recall 0.0;
+  support tree depth 1 valid 1.0 all splits vs MLP wild 0.797; generator-first
+  library 72/72 quad (3/3 kinds) and 120/120 matrix (5/5 forms), `gen_form`
+  tree 1.0 all splits vs two-class MLP (122 params) wild 0.8125 (0.50 on seeds
+  2/3), G3/G4 wild generator policy 640/640 and 320/320 accepted at first try
+  (mean unique 16.0 and 15.65; validity by construction, G3 target MSE wild
+  1.2e5); 3-layer exact projection stack raw valid 0–4/96 train and 0/64 wild
+  -> 96/96 + 64/64 every layer, pre-badness ~1.9, MSE 15.73/12.96/13.21 ->
+  0.0050/0.0024/0.0026, idempotence 200/200 with residual check, matrix
+  64/64; orbit tree depth 3 exact 1.0 all splits vs MLP wild 0.328,
+  certificates 224/224, section 224/224, distinct-witness rate 0.75;
+  residual-game specs moved into the exact6 registry with disjoint train/wild
+  full specs; move policies use state-only features (no expert reward
+  shown): G3 460 params, G4 363 params; G3 45/45 wild rollouts solved in 1.00
+  mean steps vs random 0.98 (shallow game, no gain claimed); G4 60/60 solved
+  in 1.12–1.35 steps vs random 1.67–1.78 across seeds (seed 1 1.13 vs 1.72);
+  0 false accepts/rejects, 0 telescoping mismatches; normal form 136/136 grid
+  pairs, 0 duplicate ranks, canonical rank round-trip 200/200 (by
+  construction) vs naive raw coefficients 181/200 distinct canonical forms
+  (seeds 2/3: 176, 171).
+- `exact6.py` also mirrors `quad_section`/`quad_same_orbit`,
+  `projection_check_idempotent` enforces the residual-0 clause, and the gate
+  exercises a bad fixed point plus quadratic section/orbit equality.
+- New gate `tools/audit/test_2mc6_contract.py` (153 checks on a clean tree,
+  159 with all three ignored seed artifacts, 8 sections) wired
+  into `make check-2mc` and `make check`; passes on a clean tree without the
+  ignored `corpus_6/`, and when ignored artifacts exist checks seed-1 key
+  metrics plus seed-2/3 threshold/determinism runs. 2MC6 README records
+  methods, per-seed numbers and the honest caveats (generator by
+  construction, held-out case impossible, shallow residual game, small
+  untuned float baselines).
+
+**2MC5 start (2026-12-23)**
+- New `generation_2/2MC/2MC5/`: shared exact prefix expression language
+  (exact `Fraction` semantics for `add sub mul pow2 div sqrt` plus the
+  learned library macros `A0/A1`), task registry and four exact-checker
+  grammars: `poly_vector_create` and `poly_vector_zero` (the real 2MC
+  checkers) plus new `poly_vector_value` (create two nonzero polynomials
+  with `p(t0)=u`, `q(t0)=v`, non-proportional when distinct) and
+  `matrix_spectrum` (create a 2x2 rational matrix with given trace and
+  determinant, nonzero off-diagonal entries). 821 tasks, all prompts
+  re-parsed (0 failures), 722 declared expert programs accepted. G3/G4
+  splits are strict (each parameter group in one split; wild = unseen
+  templates on the held-out extrap group; each spec used once); G1/G2
+  keep the 2MC3 template x parameter-group split (prompt-text disjoint,
+  some parameter groups shared; the 2MC3 README split wording was
+  corrected to match `wild_common.py`). G3/G4 parsers reject
+  negative/contradictory prompts ("may be scalar multiples", "need not",
+  "entry must be zero", "may be zero").
+- N0 error analysis of the 2MC3 library policy (`analyze_policy_misses.py`,
+  now possible via new `program_policy.py --save-ckpt/--load-ckpt`):
+  wild solved 0.838 on a fresh sampling seed; sample categories accepted
+  0.732, wrong_value 0.260, proportional 0.004, zero 0.004, invalid 0.0003;
+  solved by group: zero 1.000, interp 1.000, extrap 0.875, huge 0.000.
+  All 33 misses are large-magnitude prompts (24 huge-prompt tasks, 6 at
+  `t0=-60`, 2 at `41`, 1 at `-31`); 6 recover with 64 extra samples (2 at
+  `-60`, 2 at `41`, 1 at `-31`, 1 huge), 27 never. The remaining gap is
+  magnitude extrapolation of the token choice, not search or zero-vector
+  cheating.
+- N2 state-MLP baselines (`policy5.py`, tanh `NIN->64->64->VOCAB`, BC
+  40 iters + expert iteration 40 iters, 16 samples/prompt, 3 seeds):
+  `poly_vector_value` 10,575 params gives val/interp 1.000 and strict
+  wild (unseen templates, held-out extrap group) 0.400/0.325/0.475
+  (mean 0.400; uniform 0.025–0.075), failing at huge `t0`
+  (`999983/1000`, `-12345/17`: 0/4 each in seed 1) while solving `-60`
+  and `31/7`; `matrix_spectrum` 9,291 params gives val/interp 1.000 and
+  strict wild 0.850/1.000/0.900 (mean 0.917; uniform 0.000). An earlier
+  0.980/1.000 wild figure came from wild reusing seen/val/interp specs
+  and is withdrawn; it is not in the tree. Unique witnesses are ~1.0 per
+  prompt: diversity needs a richer seed set (see N4).
+- N3 program transformer (`transformer5.py`, 4 layers, d=128, 4 heads,
+  ffn=256; 539,023 params G3, 542,091 G4; same 40+40 iteration budget and
+  seeds as N2; `--threads 1` for bit-reproducible runs): input context is
+  one grammar/flag token plus prefix tokens, with no numeric prompt
+  features (the interpreter binds exact leaves). Wild 1.000 on all 3 seeds
+  for both grammars (uniform 0.000–0.050); train/val/interp also 1.000.
+  Unique witnesses 1.00–1.82 (G3) and 1.00 (G4).
+- N4 library transfer (`library_transfer5.py`, symbolic term language,
+  same MDL learner as 2MC3 M5): G1 -> G3 learns A0(a,b)=a*t+b and
+  A1=A0*(1+t) (plus two constant overfit abstractions) and cuts held-out
+  G3 description length 37.5% (1024 -> 640; A0 96 uses, A1 32); G1 -> G4
+  is an explicit negative (0 uses, 0.0%); G3 -> G1 gives 16.7% only via a
+  generic add-mul pattern; self g1 -> g1 51.4%, g3 -> g3 50.0%.
+- N4 diversity (`transformer5.py --two-seeds`, two declared
+  checker-verified expert forms per task: G3 (A0, A0/A1) and (A1, A0);
+  G4 companion and transpose): wild 1.000 all seeds; wild unique 2.12,
+  1.30, 2.85 (G3) and 2.00, 2.00, 1.45 (G4). The >= 2 distinct witnesses
+  on >= 50% of wild prompts gate is met in 4 of 6 runs (G3 0.85/0.25/1.00,
+  G4 1.00/1.00/0.45); it comes from the richer seed set, not novelty
+  search.
+- N5 round trip (`roundtrip5.py`, same propose-verify-revise shape as
+  2MC4 P0, n0=16): grid round 0 0.000 on all G3 splits and 3 of 4 G4
+  splits (G4 train 0.050) -> final 1.000 in 1 declared exact repair round;
+  state-MLP proposer round 0 0.375 (G3 wild) and 0.900 (G4 wild) -> final
+  1.000; transformer proposer round 0 1.000, no revision; 0 false accepts
+  and 0 false rejects against independent oracles (Cayley-Hamilton for G4)
+  in every run. 2M8 bridge integration is not started.
+- Gate: `tools/audit/test_2mc5_contract.py` (113 checks, new [6/6]
+  section for transformer/library/round-trip, including sampler
+  accepted-implies-checker/key, mask/step legality, `lang5.check_residual`,
+  proportional-distinct and G4 K=0 repair branches, D=-1/D=-2 expert-form
+  fallback) runs in both `make check-2mc` and `make check`; 2MC5 README
+  holds the plan, sizes, gates, N0–N5 results and open items (novelty term,
+  top-k ranker, 2M8 bridge blocked by Ollama).
+
+**Gates and docs**
+- New `make check-2mc` (`tools/audit/test_2mc_contract.py`, 1201 checks):
+  checker semantics, wild prompt audit, expert seeds in both grammars, GRPO
+  gradient sign vs finite differences (advantage + entropy + KL), conformal
+  calibration, 2MC4 filters/oracle/repair/round-trip, and C `feature_full.c`
+  vs Python feature parity (compiles `feature_full.c` into a temp dir).
+  Wired into `make check` and `.github/workflows/gate.yml`; the target and
+  `make check` now also run `tools/audit/test_2mc5_contract.py` (113
+  checks, series total 1314).
+- `src/runtime/lancius_profiler.c`: `PROF_MAX` raised to `LOG_SOFTMAX_BWD + 1`
+  so per-op counts no longer drop ops 79/80; `audit_profiler` now runs a
+  `LOG_SOFTMAX` node (19 checks). `check_parser_parity.py` gained 9
+  zero-component/scalar-multiple cases (33/33, maxdiff 0.0).
+- `tools/audit/mutation_test.sh`: repaired 4 stale mutation targets (matmul
+  column index, forward RoPE theta base, global-clip threshold, L4-norm
+  clip). `make check-mutation` measured 2026-12-23: 19 caught, 0 survived,
+  1 verified-neutral, 0 skipped (20 attempts).
+- Docs updated: MANIFEST / HOW_IT_WORKS / DESPOT_TRUTH_V2 op tables and
+  quantizer row, STATUS/CHANGELOG tallies, 2MC2/2MC3/2MC4 READMEs.
+- Tag anomaly documented in STATUS: annotated tag `V1.3-RC2` points at
+  `ddfe5a8` (2026-12-05, 2M3 bridge commit, version headers still
+  v1.2.0/V1.2-Stable) and is an ancestor of `V1.3-RC1` (`efd87b9`,
+  2026-12-14); it is not a released RC2 and was not rewritten.
+
 ## V1.3-RC1 - Training Framework (2026-12-14)
 
 Release candidate for the training framework line: sparse-target LM training and

@@ -249,8 +249,9 @@ These are the boundaries of the *evidence*, not of the code. A property not
 listed as proven here is not proven; the default assumption is "unchecked".
 
 Proven by `make check-oracle` against NumPy / torch autograd / hand-derived
-closed form / central differences (290 total on the V1.3-RC1 tree, 0 skipped
-with torch present;
+closed form / central differences (306 total on the 2026-12-23 post-RC1
+tree: 52 kernels + 45 graph + 185 train-lib + 11 conv2d + 13 reductions/softmax;
+290 total on the V1.3-RC1 tree, 0 skipped with torch present;
 `oracle_gate.sh` fails if torch present but skips>0):
 
 - Every pure kernel: matmul, FP32 matmul, conv2d (two stride/pad settings),
@@ -275,19 +276,23 @@ Proven by `make check-sanitizers` (ASan + UBSan + LeakSanitizer over the
 
 - No heap or stack error, no undefined behaviour, no leak in any gate binary
 - V9: 28/28 (`test_diamond_memory`, `train_verifier_head` added; `distill`
-  standalone documented, not omitted silently)
+  standalone documented, not omitted silently); 2026-12-23 tree: 42/42
+  (`SAN_AUDITS` list is the source of truth)
 
 Proven by `make check-ubstrict` (UBSan alone, `-fno-sanitize-recover=all`):
 
 - No signed-integer overflow, shift error, bad float-to-int conversion,
   misaligned or out-of-bounds access in any gate binary
 - V9: 28/28 (`fuzz_lancius`, `test_path_bg`, diamond added; the V9 note
-  said 29 -- the sweep's own AUDITS list has 28 members and is the truth)
+  said 29 -- the sweep's own AUDITS list has 28 members and is the truth);
+  2026-12-23 tree: 33/33 clean (`ubstrict_sweep.sh` AUDITS list is the truth)
 
 Proven by `make check-mutation`:
 
-- The latest recorded run (V1.3-RC1 release notes) injected 20 attempts:
-  15 caught, 0 survived, 1 verified behaviourally neutral, and 4 skipped
+- The 2026-12-23 run injected 20 attempts: **19 caught, 0 survived, 1
+  verified behaviourally neutral, 0 skipped** (four stale targets were
+  repaired in `tools/audit/mutation_test.sh`). The V1.3-RC1 recorded run
+  made 20 attempts: 15 caught, 0 survived, 1 neutral, and 4 skipped
   pre-existing coverage gaps. Tallies move with the tree as mutation targets
   do; the per-run and per-mutation record is `docs/DESPOT_TRUTH_V2.md`
   §16/§20 and the release notes.

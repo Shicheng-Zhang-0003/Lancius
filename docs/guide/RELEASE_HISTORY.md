@@ -12,7 +12,9 @@ The training-framework release candidate. Everything is **additive**: the v2
 model format and the stable C ABI are unchanged from V1.2-Stable, and the only
 compatibility edge is that models using the new opcodes (74-78:
 `CE_TOKENS`, `CE_TOKENS_BWD`, `WHERE`, `CE_TOKENS_ROWS`, `CE_TOKENS_ROWS_BWD`)
-need this release or later.
+need this release or later. The post-RC1 working tree (2026-12-23) appends
+opcodes 79 (`LOG_SOFTMAX`) and 80 (`LOG_SOFTMAX_BWD`); see
+`CHANGELOG.md` `Unreleased - 2026-12-23`.
 
 Highlights: sparse-target cross-entropy (`CE_TOKENS`, 1.2 KiB of ids instead
 of 40 MiB of one-hot rows at V=32768), KV-cache execution with batched and

@@ -42,13 +42,24 @@ first development milestone, shipped as **V1.3-RC1** (2026-12-14) carrying the
 training-framework line; the canonical record of what shipped is
 `docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`. The v2 model format and the
 stable C ABI are unchanged from V1.2-Stable; the only compatibility edge is
-that models using the new opcodes (74-78) need V1.3-RC1 or later.
+that models using the new opcodes (74-78) need V1.3-RC1 or later. The
+post-RC1 working tree (unreleased, 2026-12-23) appends opcodes 79-80
+(`LOG_SOFTMAX`, `LOG_SOFTMAX_BWD`).
 
 The original v13R1 plan (`docs/v13R1_SCOPE.md`, written at the V1.2-Stable
 cut) scoped the milestone as the Generation 2 model line itself. That model
 line grew instead as the research track under `generation_2/` — the 2M
 verifier line (2M1-2M8) and the 2MC creation track, whose first trained
-creation-only model is 2MC1 — see `generation_2/2MC/README.md`. The scope
+creation-only model is 2MC1 — see `generation_2/2MC/README.md`. 2MC5
+landed N0–N5 on 2026-12-23 (`generation_2/2MC/2MC5/README.md`), and 2MC6
+landed on 2026-12-26 (`generation_2/2MC/2MC6/README.md`): the Python mirror
+of the exact-structure primitives, four new procedural task families (2256
+tasks), seven trained component experiments (5 seeds) and a 162-check gate
+(174 with the ignored seed-1..5 result artifacts present).
+The post-RC1 tree also added the central training framework's exact-structure
+primitives (`include/lancius/lancius_exact.h`, `src/train/lancius_exact.c`);
+their 193-check audit `audit_exact_train` and trainer `train_exact6` run in
+`make check`. The scope
 document is retained with a status banner; this release's notes are the
 binding record of what actually shipped.
 
@@ -256,22 +267,30 @@ wrong:
 | Gate | What it proves | Tally |
 |---|---|---|
 | `make check` | the whole gate: every audit, every example, every known-answer | see `docs/DESPOT_TRUTH_V2.md` §16 |
-| `make check-oracle` | every kernel, graph op, and train-lib entry point recomputed in NumPy / PyTorch autograd / closed form / central differences | **284 comparisons, 0 skipped (torch present)**: 46/46 kernels + 45/45 graph ops + 169/169 train-lib + 11/11 conv2d-vs-torch + 13/13 reductions+softmax-vs-torch |
+| `make check-oracle` | every kernel, graph op, and train-lib entry point recomputed in NumPy / PyTorch autograd / closed form / central differences | **306 comparisons, 0 skipped (torch present)**: 52/52 kernels + 45/45 graph ops + 185/185 train-lib + 11/11 conv2d-vs-torch + 13/13 reductions+softmax-vs-torch |
+| `make check-2mc` | 2MC series gate: contract semantics (nonzero components, projective distinctness), wild prompt audit, expert seeds, GRPO gradient sign vs finite differences, conformal calibration, 2MC4 oracle/repair, C `feature_full.c` vs Python feature parity; plus 2MC5 shared exact language, 4 checkers, 821-task audit, strict G3/G4 splits, 722 expert programs, policy5 plumbing, N3 transformer, N4 library transfer and N5 round-trip checks; plus 2MC6 Python mirror of the seven exact primitives, 2256-task registry (4 new families), generator library/policies, projection idempotence (400/400 + matrix 256/256 + huge 64/64), orbit certificates/section, expanded residual-game rollouts (90 G3 / 120 G4), normal-form rank/unrank (300 grid pairs, 500/500), confusion/by-mask/by-regime coverage, 4 held-out root cases and 5-seed model results | **1476 checks, 0 failures on a clean tree** (`test_2mc_contract.py` 1201 + `test_2mc5_contract.py` 113 + `test_2mc6_contract.py` 162; the 2MC6 gate prints 172 in a working tree with the ignored seed-1..5 result files) |
 | `make check-physics` | the physics/numerics substrate -- IEEE 754 constants, libm accuracy, the GELU/attention/RoPE constants, FMA contraction, kernel and scheduler determinism, the pool thread budget and the v2 model CRC -- against an independent reference that never executes Lancius | **56 checks, 0 failures** (ISO decimal arithmetic + zlib + the source papers; python3 stdlib only, no torch, no network) |
-| `make check-sanitizers` | ASan + UBSan + LSan over the **instrumented library** and every audit (the old gate ran 3 binaries against an uninstrumented archive) | 28/28 clean (V9: +diamond +verifier_head; distill standalone) |
-| `make check-ubstrict` | UBSan alone, `-fno-sanitize-recover=all`, so signed overflow / shift / float-cast abort instead of warn | 28/28 clean (V9: +fuzz/path_bg/diamond; the 29 in the V9 tally was 25+3 rounded up, and the sweep list is the source of truth) |
-| `make check-mutation` | real defects injected; the gate must go red | **17 caught, 1 verified-neutral, 0 holes, 2 skipped coverage gaps (20 tries)** (first run: 8 caught, 7 holes) |
+| `make check-sanitizers` | ASan + UBSan + LSan over the **instrumented library** and every audit (the old gate ran 3 binaries against an uninstrumented archive) | **43/43 clean** (the `SAN_AUDITS` list is the source of truth) |
+| `make check-ubstrict` | UBSan alone, `-fno-sanitize-recover=all`, so signed overflow / shift / float-cast abort instead of warn | **33/33 clean** (the `ubstrict_sweep.sh` `AUDITS` list is the source of truth) |
+| `make check-mutation` | real defects injected; the gate must go red | **19 caught, 1 verified-neutral, 0 holes, 0 skipped (20 tries)**, measured 2026-12-23 after repairing 4 stale mutation targets in `tools/audit/mutation_test.sh` (matmul index, forward RoPE base, global-clip threshold, L4-norm clip) |
 
-Tallies in this table are as measured in the V7 batch. The standing oracle
-count as of V1.3-RC1 is **290** (kernels grew 46→52 with the
-creation-training ops; graph 45, train-lib 169, conv2d 11, reductions 13
-unchanged), and the latest recorded mutation run is **15 caught / 0 survived /
-1 neutral / 4 skipped** — `docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`.
+Tallies in this table were re-measured on 2026-12-23. The standing oracle
+count is **306** (52 kernels + 45 graph + 185 train-lib including the RL
+losses and the log-softmax KL rows + 11 conv2d + 13 reductions/softmax);
+V1.3-RC1 recorded 290 (52 + 45 + 169 + 11 + 13) and V1.2-Stable 284.
 
-Six gates run on every push (`check`, `check-long`, `check-sanitizers`,
-`check-oracle`, `check-physics`, `check-ubstrict`); only `check-mutation` is
-sampled to `main` + dispatch, because it rebuilds the library once per
-mutation. Full record: `docs/DESPOT_TRUTH_V2.md` §16 (V9 §20, V10 §21).
+Seven gates run on every push (`check`, `check-long`, `check-sanitizers`,
+`check-oracle`, `check-2mc`, `check-physics`, `check-ubstrict`); only
+`check-mutation` is sampled to `main` + dispatch, because it rebuilds the
+library once per mutation. Full record: `docs/DESPOT_TRUTH_V2.md` §16
+(V9 §20, V10 §21).
+
+**Tag note (`V1.3-RC2`).** An annotated tag `V1.3-RC2` exists on `ddfe5a8`
+(2026-12-05, a 2M3 bridge commit whose version headers still say
+v1.2.0/V1.2-Stable) and is an ancestor of `V1.3-RC1` (`efd87b9`,
+2026-12-14). It predates RC1 and is not a released RC2; the tags were not
+rewritten. Treat `V1.3-RC1` as the latest tagged release candidate and the
+current working tree as post-RC1 unreleased.
 
 Throughput is measured, not claimed, by `make bench_kernels`
 (`examples/bench_kernels.c`): median of 7 timed calls after a warm-up, on
@@ -363,7 +382,8 @@ V6 fixes verified by the same gates (all green from clean tree) plus
 V9 fixes verified by the same gates (all green from clean tree) plus
 `temp/despot-v9/` reproducers (CE-NaN NUMERICAL, pool NULL_PTR, VM LIMIT +
 trailing-HALT exactness) and oracle 276/276 0 skipped (torch present; the
-V9-era count — the standing tally is 290/290 as of V1.3-RC1).
+V9-era count — the standing tally is 306/306 as of 2026-12-23; 290/290 at
+V1.3-RC1).
 
 ### Cross-compiler / cross-architecture matrix
 

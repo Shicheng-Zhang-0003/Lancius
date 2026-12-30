@@ -264,6 +264,24 @@ saved, and the forward graph exported to `.lancius`. Held-out
 next-token accuracy 1.0000 (chance 0.0625) at the default
 30-epoch setting.
 
+## Exact-structure primitives
+
+`include/lancius/lancius_exact.h` (`src/train/lancius_exact.c`) adds seven
+exact-rational primitives beside the FP64 training path: generator-first
+sampling/verification, idempotent exact projection layers, basis/support
+prediction with exact linear solve, exact-predicate decision-tree gates,
+orbit canonical form/section/conjugator, exact residual games (dense
+reward = exact badness drop), and unique normal forms with injective
+Cantor rank/unrank. Rationals are reduced int64 numerator/denominator
+pairs with 128-bit intermediates; out-of-range results report
+`LANCIUS_ERROR_OVERFLOW` and never wrap. The neural side still proposes,
+ranks, and chooses through the normal module/optimizer/graph path; exact
+code accepts, solves, repairs, or rejects. `examples/train_exact6.c` trains
+all seven and `examples/audit_exact_train.c` (193 checks) gates their
+contracts in `make check`. The 2MC6 research phase mirrors the seven
+contracts in Python (`generation_2/2MC/2MC6/`, 2256 tasks, 5 seeds,
+162-check gate on a clean tree).
+
 ## Remaining boundaries
 
 - CPU only; no GPU backend, no distributed training.

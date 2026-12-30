@@ -19,8 +19,9 @@ numeric types and execution order. It is not a tensor library and not a Python
 framework. There is no autograd tape, no reference counting, no allocator
 hiding in the background.
 
-Roughly 18,900 lines of implementation, 3,600 of headers, 34,200 of examples
-and audits, 6,600 of external-oracle and mutation infrastructure (V1.3-RC1 tree).
+Roughly 21,300 lines of implementation, 4,100 of headers, 36,400 of examples
+and audits, 9,600 of external-oracle and mutation infrastructure (tree on
+2026-12-29; line counts include comments and blank lines).
 
 Design commitments, in priority order:
 
@@ -200,19 +201,19 @@ Node outputs live in `node->runtime_data`. They are valid after
 
 ## 3. The operation set
 
-79 opcodes in `include/lancius/lancius_ir.h`, with one X-macro metadata row per
+81 opcodes in `include/lancius/lancius_ir.h`, with one X-macro metadata row per
 opcode in `include/lancius/lancius_op_table.def` (`lancius_op_registry.h`).
 They fall into these families:
 
 | family | ops |
 |---|---|
 | **structure** | `INPUT`, `CONST`, `RESHAPE`, `PERMUTE`, `FLATTEN`, `TRANSPOSE`, `BROADCAST`, `NOP`, `SUM`, `SUM_AXIS0`, `SUM_AXIS1`, `SUM_AXIS_ND`, `CONCAT`, `SLICE` |
-| **arithmetic** | `ADD`, `SUB`, `MUL`, `DIV`, `MATMUL`, `MATMUL_BATCHED`, `TRANSPOSE_BATCHED`, `EMBEDDING`, `EXP`, `LOG`, `SIGMOID`, `DROPOUT`, `WHERE` (select), `LINEAR_TANH`, `LINEAR_GELU` (fused linear+activation) |
+| **arithmetic** | `ADD`, `SUB`, `MUL`, `DIV`, `MATMUL`, `MATMUL_BATCHED`, `TRANSPOSE_BATCHED`, `EMBEDDING`, `EXP`, `LOG`, `SIGMOID`, `LOG_SOFTMAX`, `DROPOUT`, `WHERE` (select), `LINEAR_TANH`, `LINEAR_GELU` (fused linear+activation) |
 | **activations** | `RELU`, `TANH`, `GELU`, `SWIGLU`, `SOFTMAX` |
 | **normalisation / attention** | `LAYERNORM`, `RMSNORM`, `ATTENTION`, `GQA`, `ROPE`, `KV_CACHE_READ`, `KV_CACHE_WRITE` |
 | **vision** | `CONV2D`, `CONV2D_RELU_FUSED`, `MAXPOOL2D` |
 | **loss** | `MSE`, `CROSS_ENTROPY`, `CE_TOKENS`, `CE_TOKENS_ROWS` (integer targets) |
-| **backward** | `RELU_BWD`, `TANH_BWD`, `GELU_BWD`, `SOFTMAX_BWD`, `LAYERNORM_BWD`, `LAYERNORM_BWD_GAMMA`, `LAYERNORM_BWD_BETA`, `RMSNORM_BWD`, `RMSNORM_BWD_GAMMA`, `MSE_BWD`, `CROSS_ENTROPY_BWD`, `CONV2D_BWD`, `CONV2D_BWD_W`, `MAXPOOL2D_BWD`, `EXP_BWD`, `LOG_BWD`, `SIGMOID_BWD`, `SLICE_BWD`, `DROPOUT_BWD`, `SWIGLU_BWD_GATE/UP`, `ROPE_BWD`, `ATTENTION_BWD_Q/K/V`, `GQA_BWD_Q/K/V`, `EMBEDDING_BWD`, `CE_TOKENS_BWD`, `CE_TOKENS_ROWS_BWD` |
+| **backward** | `RELU_BWD`, `TANH_BWD`, `GELU_BWD`, `SOFTMAX_BWD`, `LOG_SOFTMAX_BWD`, `LAYERNORM_BWD`, `LAYERNORM_BWD_GAMMA`, `LAYERNORM_BWD_BETA`, `RMSNORM_BWD`, `RMSNORM_BWD_GAMMA`, `MSE_BWD`, `CROSS_ENTROPY_BWD`, `CONV2D_BWD`, `CONV2D_BWD_W`, `MAXPOOL2D_BWD`, `EXP_BWD`, `LOG_BWD`, `SIGMOID_BWD`, `SLICE_BWD`, `DROPOUT_BWD`, `SWIGLU_BWD_GATE/UP`, `ROPE_BWD`, `ATTENTION_BWD_Q/K/V`, `GQA_BWD_Q/K/V`, `EMBEDDING_BWD`, `CE_TOKENS_BWD`, `CE_TOKENS_ROWS_BWD` |
 
 **conv2d semantics**, because they are the most commonly wrong:
 
@@ -266,6 +267,20 @@ Three things to know:
   see `docs/TRAINING_FRAMEWORK.md`. The framework owns cadence and
   state; the model still supplies forward/backward execution via a
   step callback.
+- **Exact structure sits beside the float net.**
+  `include/lancius/lancius_exact.h` (`src/train/lancius_exact.c`) adds seven
+  exact-rational training primitives: generator-first outputs, idempotent
+  exact projection layers, basis/support prediction with an exact linear
+  solve, exact-predicate decision-tree gates, orbit canonical
+  form/section/conjugator, exact residual games (dense reward = badness
+  drop), and unique normal forms with injective rank/unrank. The float path
+  proposes or ranks; exact code accepts, solves, repairs, or rejects.
+  `train_exact6` trains these components through the framework and
+  `audit_exact_train` (193 checks) gates the contracts in `make check`.
+  On the 2MC research track, `generation_2/2MC/2MC6/` mirrors the seven
+  contracts in Python over four new exact task families (2256 tasks),
+  trains the seven component experiments over 5 seeds and gates them with
+  `test_2mc6_contract.py` (162 checks on a clean tree).
 
 `MSE_BWD` emits `(2/pe) * g * (p - t)`. For logits `z`, target row `y`,
 batch size `B`, and class count `C`, mean squared error has gradient
@@ -289,17 +304,24 @@ This is the part that makes the rest trustworthy, and it is layered on purpose.
 | `make check-long` | the slower audits | same |
 | `make check-sanitizers` | no leaks, no UB, no OOB — over the **library**, not just the audits | correctness |
 | `make check-oracle` | results recomputed by NumPy / PyTorch / closed form, sharing no code and no author with the implementation | that the oracle is itself right |
+| `make check-2mc` | the 2MC series contract: checker semantics (nonzero components, projective distinctness), wild prompt audit, expert seeds, GRPO gradient sign vs finite differences, conformal calibration, 2MC4 oracle/repair/round-trip, C `feature_full.c` vs Python feature parity; 2MC5 shared exact language, 4 exact checkers, 821-task audit, strict G3/G4 splits, 722 expert programs, policy5 plumbing, N3 transformer, N4 library transfer and N5 round-trip checks; 2MC6 Python mirror of the seven exact primitives, 4 new task families (2256 tasks), projections/orbits/games/normal forms, by-mask/by-regime coverage, confusion matrices, 4 held-out root cases and 5-seed model results | model quality or eval numbers |
 | `make check-physics` | the substrate the above stands on — IEEE 754 constants, libm accuracy, the GELU/attention/RoPE constants, FMA contraction, kernel/scheduler determinism, the pool thread budget, the model CRC — recomputed from ISO decimal arithmetic, zlib and the source papers by an engine that **never executes Lancius** | performance, and anything above the kernel layer |
 | `make check-ubstrict` | signed overflow and float-cast overflow **abort** rather than warn (`-fno-sanitize-recover=all`) | correctness |
 | `make check-mutation` | the gates can **fail**: real defects are injected and the gate must go red | that every defect is covered |
 
-Current standing state (V1.3-RC1 tree, re-run 2026-12-14): **290 external
-comparisons, 0 skipped**, plus **56
-physics checks, 0 failures.** Individually: external oracle 52/52, graph-level
-45/45 (including softmax backward against torch autograd on ordinary and
-saturated rows), train-lib 169/169, conv2d vs torch 11/11, reductions+softmax
-vs torch 13/13. Mutation gate (latest recorded run, the V1.3-RC1 release
-notes): 15 caught, 0 survived, 1 behaviourally neutral, 4 skipped coverage gaps.
+Current standing state (post-RC1 tree, 2MC6 updated 2026-12-26): **306
+external comparisons, 0 skipped**, plus **56 physics checks, 0 failures**,
+**1476 `check-2mc` series checks on a clean tree** (1201 2MC contract + 113
+2MC5 + 162 2MC6 checks; the 2MC6 gate adds 10 more when the ignored seed-1..5
+artifacts exist),
+sanitizer gate **43/43** clean and strict UBSan
+**33/33** clean. Individually: external oracle 52/52, graph-level 45/45
+(including softmax backward against torch autograd on ordinary and saturated
+rows), train-lib 185/185 (including the RL losses and log-softmax KL rows vs
+NumPy), conv2d vs torch 11/11, reductions+softmax vs torch 13/13. Mutation
+gate (2026-12-23 run): 19 caught, 0 survived, 1 behaviourally neutral,
+0 skipped (20 attempts); the V1.3-RC1 release notes recorded 15 caught,
+0 survived, 1 neutral, 4 skipped.
 
 Note what `check-physics` is for. `check-oracle` compares Lancius against
 NumPy and torch — two *other floating-point programs*, which can share a

@@ -49,7 +49,7 @@ documented divergence):
 
 ## 2. Graph calculus: scheduling and memory as static analysis
 
-The IR is a static SSA DAG (79 opcodes, rank ≤ 4, shapes frozen in
+The IR is a static SSA DAG (81 opcodes, rank ≤ 4, shapes frozen in
 serialized models). Execution is planned, not interpreted:
 
 - **Waves**: nodes whose inputs are ready form execution waves

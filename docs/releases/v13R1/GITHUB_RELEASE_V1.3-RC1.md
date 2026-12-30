@@ -113,6 +113,10 @@ need this release or later.
 | 77 | `CE_TOKENS_ROWS` | Per-row NLL `[R,1]`, persistable |
 | 78 | `CE_TOKENS_ROWS_BWD` | Training artifact |
 
+Post-RC1 working tree (unreleased, 2026-12-23): appends 79 `LOG_SOFTMAX`
+(persistable) and 80 `LOG_SOFTMAX_BWD`; models containing them need that
+tree or a later release.
+
 ---
 
 ## Gates

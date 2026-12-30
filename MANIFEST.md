@@ -11,6 +11,15 @@ containing the new opcodes require V1.3-RC1 or later. Canonical release
 notes: `docs/releases/v13R1/GITHUB_RELEASE_V1.3-RC1.md`. V1.2-Stable remains
 the stable baseline; its contract below is unchanged.
 
+**Post-RC1 working tree (unreleased, 2026-12-23).** Appends persistable
+opcode 79 (`LOG_SOFTMAX`) and training-only opcode 80 (`LOG_SOFTMAX_BWD`);
+models containing them require this tree or a later release, and the loader
+rejects op > 79. The INT8 quantizer now rounds with `rint` (ties-to-even)
+instead of half-away-from-zero; only exact half-way values are affected.
+The clamp stays [-128,127]. The `poly_vector_create` creation contract now
+requires nonzero components and non-proportional components when distinct
+(see `CHANGELOG.md`, `Unreleased - 2026-12-23`).
+
 ## V1.2-Stable compatibility and assets (2026-12-02)
 
 V1.2-Stable keeps the v2 model-file format and stable C ABI from V1.1-Stable
