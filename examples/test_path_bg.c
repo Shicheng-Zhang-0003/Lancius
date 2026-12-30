@@ -39,13 +39,13 @@ int main(void) {
         }
     }
 
-    in4d->runtime_data = dummy_in;
+    in4d->rt->buffer = dummy_in;
 
     lancius_schedule_execute(sched_perm, scratch);
 
     /* v11A1 Task 5: verify permute values, not just allocation */
     int perm_pass = 0;
-    if (perm->runtime_data != NULL) {
+    if (perm->rt->buffer != NULL) {
         perm_pass = 1;
 
         for (size_t pn = 0; pn < 2 && perm_pass; pn++) {
@@ -55,7 +55,7 @@ int main(void) {
                         size_t out_idx = ((pn * 4 + ph) * 5 + pw) * 3 + pc;
                         size_t in_idx = ((pn * 3 + pc) * 4 + ph) * 5 + pw;
 
-                        if (perm->runtime_data[out_idx] != dummy_in[in_idx]) {
+                        if (perm->rt->buffer[out_idx] != dummy_in[in_idx]) {
                             perm_pass = 0;
                         }
                     }
@@ -72,7 +72,7 @@ int main(void) {
         printf("  ❌ Permute Failed (NULL output)!\n");
     }
 
-    if (perm->runtime_data != NULL) {
+    if (perm->rt->buffer != NULL) {
         printf("  ✅ Permute Executed! Output shape: [%zu, %zu, %zu, %zu]\n",
                perm->shape[0], perm->shape[1], perm->shape[2], perm->shape[3]);
         if (perm->shape[0] == 2 && perm->shape[1] == 4 && perm->shape[2] == 5 && perm->shape[3] == 3) {
@@ -95,14 +95,14 @@ int main(void) {
     (void)Y;
 
     // Assign dummy weights to W
-    W->runtime_data = (double*)calloc(20*5, sizeof(double));
-    if (!W->runtime_data) { fprintf(stderr, "FATAL: OOM W weights\n"); lancius_graph_destroy(g_save); free(dummy_in); lancius_schedule_destroy(sched_perm); lancius_graph_destroy(g_perm); lancius_arena_destroy(scratch); return 1; }
-    for(int i=0; i<100; i++) W->runtime_data[i] = 0.42;
+    W->rt->buffer = (double*)calloc(20*5, sizeof(double));
+    if (!W->rt->buffer) { fprintf(stderr, "FATAL: OOM W weights\n"); lancius_graph_destroy(g_save); free(dummy_in); lancius_schedule_destroy(sched_perm); lancius_graph_destroy(g_perm); lancius_arena_destroy(scratch); return 1; }
+    for(int i=0; i<100; i++) W->rt->buffer[i] = 0.42;
 
     printf("  Saving graph to 'test_model.lancius'...\n");
     if (lancius_graph_save(g_save, "test_model.lancius") != 0) {
         fprintf(stderr, "FATAL: graph save failed\n");
-        free(W->runtime_data);
+        free(W->rt->buffer);
         lancius_graph_destroy(g_save);
         free(dummy_in);
         lancius_schedule_destroy(sched_perm);
@@ -112,7 +112,7 @@ int main(void) {
     }
 
     printf("  Destroying original graph from RAM...\n");
-    free(W->runtime_data); // Free the heap memory before destroying the graph
+    free(W->rt->buffer); // Free the heap memory before destroying the graph
     lancius_graph_destroy(g_save);
 
     printf("  Loading graph from 'test_model.lancius'...\n");
@@ -124,8 +124,8 @@ int main(void) {
 
         // Verify weights survived
         lancius_node* loaded_W = g_load->nodes[1]; // Should be W
-        if (loaded_W && loaded_W->runtime_data && loaded_W->runtime_data[0] == 0.42) {
-            printf("  ✅ Weights perfectly preserved! (W[0] = %f)\n", loaded_W->runtime_data[0]);
+        if (loaded_W && loaded_W->rt->buffer && loaded_W->rt->buffer[0] == 0.42) {
+            printf("  ✅ Weights perfectly preserved! (W[0] = %f)\n", loaded_W->rt->buffer[0]);
             serial_pass = 1;
         } else {
             printf("  ❌ Weights corrupted or missing!\n");

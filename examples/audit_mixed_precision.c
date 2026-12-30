@@ -66,8 +66,8 @@ static int exec(lancius_schedule* s, lancius_arena* ar) {
         for (uint32_t k = 0; k < s->waves[w].node_count; k++) {
             lancius_node* n = s->waves[w].nodes[k];
             if (n->op == LANCIUS_OP_INPUT || n->op == LANCIUS_OP_CONST || n->op == LANCIUS_OP_NOP) continue;
-            n->runtime_data = NULL;
-            n->runtime_data_f32 = NULL;
+            n->rt->buffer = NULL;
+            n->rt->buffer_f32 = NULL;
         }
     lancius_clear_error();
     lancius_schedule_execute(s, ar);
@@ -162,9 +162,9 @@ static void audit_forward_equiv(void) {
     }
     for (int k = 0; k < 2; k++) {
         fwd_fixture* f = k ? &f32 : &f64;
-        f->A->runtime_data = a;
-        f->B->runtime_data = b;
-        f->G->runtime_data = gam;
+        f->A->rt->buffer = a;
+        f->B->rt->buffer = b;
+        f->G->rt->buffer = gam;
     }
     int ok1 = exec(f64.s, f64.ar) == 0;
     int ok2 = exec(f32.s, f32.ar) == 0;
@@ -173,13 +173,13 @@ static void audit_forward_equiv(void) {
         size_t n = nelems(f64.out);
         double worst = 0.0;
         for (size_t i = 0; i < n; i++) {
-            double d = fabs(f64.out->runtime_data[i] - (double)f32.out->runtime_data_f32[i]);
+            double d = fabs(f64.out->rt->buffer[i] - (double)f32.out->rt->buffer_f32[i]);
             if (d > worst) worst = d;
         }
         /* Four FP32 roundings, values O(1): 1e-5 is a generous, honest budget. */
         check(worst < 1e-5, "FP32-storage output matches FP64 within rounding");
         if (worst >= 1e-5) printf("        max abs diff %.3e\n", worst);
-        check(f32.out->runtime_data_f32 != NULL && f32.out->runtime_data == NULL,
+        check(f32.out->rt->buffer_f32 != NULL && f32.out->rt->buffer == NULL,
               "FP32-stored node keeps its result in runtime_data_f32");
     }
     destroy_fwd(&f64);
@@ -204,7 +204,7 @@ static void audit_exact_rounding(void) {
     lancius_node* Y = X ? lancius_gelu(g, X) : NULL;
     check(Y != NULL, "exactness graph builds");
     if (!Y) { lancius_graph_destroy(g); return; }
-    X->runtime_data = in64;
+    X->rt->buffer = in64;
     Y->dtype = LANCIUS_DTYPE_FP32;
     if (Y->rt) Y->rt->dtype = LANCIUS_DTYPE_FP32;
     lancius_schedule* s = lancius_ir_schedule(g);
@@ -214,7 +214,7 @@ static void audit_exact_rounding(void) {
         kernel_gelu(out64, in64, N);
         int exact = 1;
         for (int i = 0; i < N; i++)
-            if (Y->runtime_data_f32[i] != (float)out64[i]) exact = 0;
+            if (Y->rt->buffer_f32[i] != (float)out64[i]) exact = 0;
         check(exact, "FP32-stored GELU is the FP64 result rounded to float");
     } else {
         check(0, "exactness graph executes");
@@ -268,9 +268,9 @@ static void audit_mixed_autodiff(void) {
 
     reg_fixture f;
     if (build_reg(&f) != 0) { check(0, "regression fixture builds"); destroy_reg(&f); return; }
-    f.X->runtime_data = xd;
-    f.W->runtime_data = wd;
-    f.Y->runtime_data = yd;
+    f.X->rt->buffer = xd;
+    f.W->rt->buffer = wd;
+    f.Y->rt->buffer = yd;
 
     lancius_training_graph* tg64 = lancius_ir_autodiff(f.g, f.loss);
     lancius_training_graph* tg32 = lancius_ir_autodiff_mixed(f.g, f.loss, LANCIUS_DTYPE_FP32);
@@ -297,13 +297,13 @@ static void audit_mixed_autodiff(void) {
         check(b64 && b32, "both backward schedules build");
         if (b64 && b32) {
             int ok1 = exec(b64, f.ar) == 0;
-            double l64 = ok1 && tg64->loss_node->runtime_data ? tg64->loss_node->runtime_data[0] : NAN;
-            double g64v = ok1 && tg64->grad_nodes[f.W->id] && tg64->grad_nodes[f.W->id]->runtime_data
-                        ? tg64->grad_nodes[f.W->id]->runtime_data[0] : NAN;
+            double l64 = ok1 && tg64->loss_node->rt->buffer ? tg64->loss_node->rt->buffer[0] : NAN;
+            double g64v = ok1 && tg64->grad_nodes[f.W->id] && tg64->grad_nodes[f.W->id]->rt->buffer
+                        ? tg64->grad_nodes[f.W->id]->rt->buffer[0] : NAN;
             int ok2 = exec(b32, f.ar) == 0;
-            double l32 = ok2 && tg32->loss_node->runtime_data ? tg32->loss_node->runtime_data[0] : NAN;
-            double g32v = ok2 && tg32->grad_nodes[f.W->id] && tg32->grad_nodes[f.W->id]->runtime_data
-                        ? tg32->grad_nodes[f.W->id]->runtime_data[0] : NAN;
+            double l32 = ok2 && tg32->loss_node->rt->buffer ? tg32->loss_node->rt->buffer[0] : NAN;
+            double g32v = ok2 && tg32->grad_nodes[f.W->id] && tg32->grad_nodes[f.W->id]->rt->buffer
+                        ? tg32->grad_nodes[f.W->id]->rt->buffer[0] : NAN;
             check(ok1 && ok2, "both backward graphs execute");
             check_close(l32, l64, 1e-5, "mixed loss matches FP64");
             check_close(g32v, g64v, 1e-5, "mixed dW matches FP64");
@@ -340,9 +340,9 @@ static void audit_training_equiv(void) {
 
     reg_fixture f;
     if (build_reg(&f) != 0) { check(0, "training fixture builds"); destroy_reg(&f); return; }
-    f.X->runtime_data = xd;
-    f.Y->runtime_data = yd;
-    f.W->runtime_data = w64;
+    f.X->rt->buffer = xd;
+    f.Y->rt->buffer = yd;
+    f.W->rt->buffer = w64;
 
     lancius_training_graph* tg64 = lancius_ir_autodiff(f.g, f.loss);
     lancius_training_graph* tg32 = lancius_ir_autodiff_mixed(f.g, f.loss, LANCIUS_DTYPE_FP32);
@@ -353,21 +353,21 @@ static void audit_training_equiv(void) {
         const double lr = 0.05;
         int ok = 1;
         for (int step = 0; step < STEPS && ok; step++) {
-            f.W->runtime_data = w64;
+            f.W->rt->buffer = w64;
             lancius_arena_reset(f.ar);
             if (exec(b64, f.ar) != 0) { ok = 0; break; }
             double g64[4];
             lancius_node* gn64 = tg64->grad_nodes[f.W->id];
-            if (!gn64 || !gn64->runtime_data) { ok = 0; break; }
-            memcpy(g64, gn64->runtime_data, sizeof(g64));
+            if (!gn64 || !gn64->rt->buffer) { ok = 0; break; }
+            memcpy(g64, gn64->rt->buffer, sizeof(g64));
 
-            f.W->runtime_data = w32;
+            f.W->rt->buffer = w32;
             lancius_arena_reset(f.ar);
             if (exec(b32, f.ar) != 0) { ok = 0; break; }
             double g32[4];
             lancius_node* gn32 = tg32->grad_nodes[f.W->id];
-            if (!gn32 || !gn32->runtime_data) { ok = 0; break; }
-            memcpy(g32, gn32->runtime_data, sizeof(g32));
+            if (!gn32 || !gn32->rt->buffer) { ok = 0; break; }
+            memcpy(g32, gn32->rt->buffer, sizeof(g32));
 
             for (int i = 0; i < 4; i++) {
                 w64[i] -= lr * g64[i];
@@ -385,13 +385,13 @@ static void audit_training_equiv(void) {
             if (worst >= 1e-3) printf("        max |dW| %.3e\n", worst);
 
             /* And the loss really went down. */
-            f.W->runtime_data = w64;
+            f.W->rt->buffer = w64;
             lancius_arena_reset(f.ar);
             double l1 = NAN, l0 = NAN;
-            if (exec(f.fwd, f.ar) == 0 && f.loss->runtime_data) l1 = f.loss->runtime_data[0];
+            if (exec(f.fwd, f.ar) == 0 && f.loss->rt->buffer) l1 = f.loss->rt->buffer[0];
             memcpy(w64, w_init, sizeof(w64));
             lancius_arena_reset(f.ar);
-            if (exec(f.fwd, f.ar) == 0 && f.loss->runtime_data) l0 = f.loss->runtime_data[0];
+            if (exec(f.fwd, f.ar) == 0 && f.loss->rt->buffer) l0 = f.loss->rt->buffer[0];
             check(isfinite(l0) && isfinite(l1) && l1 < l0, "training reduces the loss");
         }
     }
@@ -419,9 +419,9 @@ static void audit_parallel_parity(void) {
     }
     for (int k = 0; k < 2; k++) {
         fwd_fixture* f = k ? &ser : &par;
-        f->A->runtime_data = a;
-        f->B->runtime_data = b;
-        f->G->runtime_data = gam;
+        f->A->rt->buffer = a;
+        f->B->rt->buffer = b;
+        f->G->rt->buffer = gam;
     }
     lancius_pool* pool = lancius_pool_create(4);
     check(pool != NULL, "thread pool creates");
@@ -435,7 +435,7 @@ static void audit_parallel_parity(void) {
             size_t n = nelems(ser.out);
             int identical = 1;
             for (size_t i = 0; i < n; i++)
-                if (ser.out->runtime_data_f32[i] != par.out->runtime_data_f32[i]) identical = 0;
+                if (ser.out->rt->buffer_f32[i] != par.out->rt->buffer_f32[i]) identical = 0;
             check(identical, "parallel mixed execution is bit-identical to serial");
         }
         lancius_pool_destroy(pool);

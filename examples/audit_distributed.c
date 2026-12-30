@@ -135,11 +135,11 @@ static int tb_step(void* ctx, const void* batch_rows, size_t nrows,
     lancius_arena_reset(f->ar);
     lancius_schedule_execute(f->bwd, f->ar);
     if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); return -3; }
-    if (!f->tg->loss_node || !f->tg->loss_node->runtime_data) return -4;
-    *loss_out = f->tg->loss_node->runtime_data[0];
+    if (!f->tg->loss_node || !f->tg->loss_node->rt->buffer) return -4;
+    *loss_out = f->tg->loss_node->rt->buffer[0];
     lancius_node* gw = f->tg->grad_nodes[f->W->id];
-    if (!gw || !gw->runtime_data) return -5;
-    memcpy(g_Wparam->grad, gw->runtime_data, 4 * sizeof(double));
+    if (!gw || !gw->rt->buffer) return -5;
+    memcpy(g_Wparam->grad, gw->rt->buffer, 4 * sizeof(double));
     return 0;
 }
 

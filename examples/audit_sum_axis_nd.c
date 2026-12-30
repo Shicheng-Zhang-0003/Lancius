@@ -65,39 +65,39 @@ static void test_values_1d(void) {
     lancius_graph* g = lancius_graph_create();
     lancius_node* X = lancius_input(g, 1, 4);
     double xd[4] = {1.0, 2.0, 3.0, 4.0};
-    X->runtime_data = malloc(sizeof(xd)); memcpy(X->runtime_data, xd, sizeof(xd));
+    X->rt->buffer = malloc(sizeof(xd)); memcpy(X->rt->buffer, xd, sizeof(xd));
     lancius_node* S = lancius_sum_axis_nd(g, X, 1);
     CHECK(S && S->ndim == 2 && S->shape[0] == 1 && S->shape[1] == 1, "1D(sum over only axis) shape");
     lancius_schedule* s = lancius_ir_schedule(g);
     lancius_schedule_execute(s, scratch);
     lancius_arena_reset(scratch);
-    CHECK(S && S->runtime_data && close_d(S->runtime_data[0], 10.0, 1e-12), "1D axis1 value 10");
+    CHECK(S && S->rt->buffer && close_d(S->rt->buffer[0], 10.0, 1e-12), "1D axis1 value 10");
     lancius_schedule_destroy(s);
-    free(X->runtime_data); lancius_graph_destroy(g);
+    free(X->rt->buffer); lancius_graph_destroy(g);
 }
 
 static void test_values_4d(void) {
     lancius_graph* g = lancius_graph_create();
     lancius_node* X = lancius_input_4d(g, 2, 1, 2, 2);
     double xd[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    X->runtime_data = malloc(sizeof(xd)); memcpy(X->runtime_data, xd, sizeof(xd));
+    X->rt->buffer = malloc(sizeof(xd)); memcpy(X->rt->buffer, xd, sizeof(xd));
     lancius_node* S = lancius_sum_axis_nd(g, X, 0);
     CHECK(S && S->ndim == 4 && S->shape[0] == 1 && S->shape[3] == 2, "4D axis0 shape");
     lancius_schedule* s = lancius_ir_schedule(g);
     lancius_schedule_execute(s, scratch);
     lancius_arena_reset(scratch);
     /* out[0,c,h,w] = in[0,c,h,w] + in[1,c,h,w] */
-    CHECK(S && S->runtime_data && close_d(S->runtime_data[0], 6.0, 1e-12), "4D axis0 value [0]=1+5");
-    CHECK(S && S->runtime_data && close_d(S->runtime_data[3], 12.0, 1e-12), "4D axis0 value [3]=4+8");
+    CHECK(S && S->rt->buffer && close_d(S->rt->buffer[0], 6.0, 1e-12), "4D axis0 value [0]=1+5");
+    CHECK(S && S->rt->buffer && close_d(S->rt->buffer[3], 12.0, 1e-12), "4D axis0 value [3]=4+8");
     lancius_schedule_destroy(s);
-    free(X->runtime_data); lancius_graph_destroy(g);
+    free(X->rt->buffer); lancius_graph_destroy(g);
 }
 
 static void test_equiv_2d(void) {
     lancius_graph* g = lancius_graph_create();
     lancius_node* X = lancius_input(g, 2, 3);
     double xd[6] = {1, 2, 3, 4, 5, 6};
-    X->runtime_data = malloc(sizeof(xd)); memcpy(X->runtime_data, xd, sizeof(xd));
+    X->rt->buffer = malloc(sizeof(xd)); memcpy(X->rt->buffer, xd, sizeof(xd));
     lancius_node* A = lancius_sum_axis0(g, X);
     lancius_node* B = lancius_sum_axis_nd(g, X, 0);
     lancius_node* C = lancius_sum_axis1(g, X);
@@ -105,14 +105,14 @@ static void test_equiv_2d(void) {
     lancius_schedule* s = lancius_ir_schedule(g);
     lancius_schedule_execute(s, scratch);
     lancius_arena_reset(scratch);
-    int ok = A && B && A->runtime_data && B->runtime_data;
-    for (int i = 0; ok && i < 3; i++) ok = close_d(A->runtime_data[i], B->runtime_data[i], 1e-12);
+    int ok = A && B && A->rt->buffer && B->rt->buffer;
+    for (int i = 0; ok && i < 3; i++) ok = close_d(A->rt->buffer[i], B->rt->buffer[i], 1e-12);
     CHECK(ok, "axis_nd(0) == axis0 on 2D");
-    ok = C && D && C->runtime_data && D->runtime_data;
-    for (int i = 0; ok && i < 2; i++) ok = close_d(C->runtime_data[i], D->runtime_data[i], 1e-12);
+    ok = C && D && C->rt->buffer && D->rt->buffer;
+    for (int i = 0; ok && i < 2; i++) ok = close_d(C->rt->buffer[i], D->rt->buffer[i], 1e-12);
     CHECK(ok, "axis_nd(1) == axis1 on 2D");
     lancius_schedule_destroy(s);
-    free(X->runtime_data); lancius_graph_destroy(g);
+    free(X->rt->buffer); lancius_graph_destroy(g);
 }
 
 static void test_bad_axis(void) {
@@ -137,9 +137,9 @@ static void test_broadcast_3d_exact(void) {
     double ad[8], bd[24], yd[24];
     for (int i = 0; i < 8; i++) ad[i] = 0.5;
     for (int i = 0; i < 24; i++) { bd[i] = 0.25; yd[i] = 1.0; }
-    A->runtime_data = malloc(sizeof(ad)); memcpy(A->runtime_data, ad, sizeof(ad));
-    B->runtime_data = malloc(sizeof(bd)); memcpy(B->runtime_data, bd, sizeof(bd));
-    Y->runtime_data = malloc(sizeof(yd)); memcpy(Y->runtime_data, yd, sizeof(yd));
+    A->rt->buffer = malloc(sizeof(ad)); memcpy(A->rt->buffer, ad, sizeof(ad));
+    B->rt->buffer = malloc(sizeof(bd)); memcpy(B->rt->buffer, bd, sizeof(bd));
+    Y->rt->buffer = malloc(sizeof(yd)); memcpy(Y->rt->buffer, yd, sizeof(yd));
     lancius_node* Z = lancius_add(g, A, B);
     lancius_node* L = lancius_mse(g, Z, Y);
     CHECK(Z && L, "3D broadcast graph builds");
@@ -154,13 +154,13 @@ static void test_broadcast_3d_exact(void) {
             lancius_node* gA = tg->grad_nodes[A->id];
             lancius_node* gB = tg->grad_nodes[B->id];
             /* dL/dA[i] = 2*(0.75-1)/24 summed over 3 = -0.0625; dL/dB = -0.020833.. */
-            CHECK(gA && gA->runtime_data && close_d(gA->runtime_data[0], -0.0625, 1e-9), "3D broadcast dA exact");
-            CHECK(gB && gB->runtime_data && close_d(gB->runtime_data[0], 2.0 * (0.75 - 1.0) / 24.0, 1e-9), "3D broadcast dB exact");
+            CHECK(gA && gA->rt->buffer && close_d(gA->rt->buffer[0], -0.0625, 1e-9), "3D broadcast dA exact");
+            CHECK(gB && gB->rt->buffer && close_d(gB->rt->buffer[0], 2.0 * (0.75 - 1.0) / 24.0, 1e-9), "3D broadcast dB exact");
             lancius_schedule_destroy(bs);
         }
         lancius_training_graph_destroy(tg);
     }
-    free(A->runtime_data); free(B->runtime_data); free(Y->runtime_data);
+    free(A->rt->buffer); free(B->rt->buffer); free(Y->rt->buffer);
     lancius_graph_destroy(g);
 }
 
@@ -173,9 +173,9 @@ static void test_finite_diff(void) {
     double ad[3] = {0.3, -0.7, 1.1};
     double bd[6] = {0.1, 0.2, 0.3, -0.4, 0.5, -0.6};
     double yd[6] = {1.0, 0.0, 1.0, 0.0, 1.0, 0.0};
-    A->runtime_data = malloc(sizeof(ad)); memcpy(A->runtime_data, ad, sizeof(ad));
-    B->runtime_data = malloc(sizeof(bd)); memcpy(B->runtime_data, bd, sizeof(bd));
-    Y->runtime_data = malloc(sizeof(yd)); memcpy(Y->runtime_data, yd, sizeof(yd));
+    A->rt->buffer = malloc(sizeof(ad)); memcpy(A->rt->buffer, ad, sizeof(ad));
+    B->rt->buffer = malloc(sizeof(bd)); memcpy(B->rt->buffer, bd, sizeof(bd));
+    Y->rt->buffer = malloc(sizeof(yd)); memcpy(Y->rt->buffer, yd, sizeof(yd));
     lancius_node* Z = lancius_add(g, A, B);
     lancius_node* L = lancius_mse(g, Z, Y);
     lancius_schedule* fs = lancius_ir_schedule(g);
@@ -186,8 +186,8 @@ static void test_finite_diff(void) {
         lancius_schedule* bs = lancius_ir_schedule(tg->graph);
         lancius_schedule_execute(bs, scratch);
         lancius_node* gA = tg->grad_nodes[A->id];
-        CHECK(gA && gA->runtime_data, "analytic grad exists");
-        if (gA && gA->runtime_data) memcpy(analytic, gA->runtime_data, sizeof(analytic));
+        CHECK(gA && gA->rt->buffer, "analytic grad exists");
+        if (gA && gA->rt->buffer) memcpy(analytic, gA->rt->buffer, sizeof(analytic));
         lancius_arena_reset(scratch);
         lancius_schedule_destroy(bs);
         lancius_training_graph_destroy(tg);
@@ -197,25 +197,25 @@ static void test_finite_diff(void) {
     double maxrel = 0.0;
     for (int i = 0; i < 3; i++) {
         double lp, lm;
-        A->runtime_data[i] += eps;
+        A->rt->buffer[i] += eps;
         for (uint32_t w = 0; w < fs->wave_count; w++)
             for (uint32_t k = 0; k < fs->waves[w].node_count; k++) {
                 lancius_node* n = fs->waves[w].nodes[k];
-                if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
             }
         lancius_schedule_execute(fs, scratch);
-        lp = L->runtime_data[0];
+        lp = L->rt->buffer[0];
         lancius_arena_reset(scratch);
-        A->runtime_data[i] -= 2 * eps;
+        A->rt->buffer[i] -= 2 * eps;
         for (uint32_t w = 0; w < fs->wave_count; w++)
             for (uint32_t k = 0; k < fs->waves[w].node_count; k++) {
                 lancius_node* n = fs->waves[w].nodes[k];
-                if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
             }
         lancius_schedule_execute(fs, scratch);
-        lm = L->runtime_data[0];
+        lm = L->rt->buffer[0];
         lancius_arena_reset(scratch);
-        A->runtime_data[i] += eps;
+        A->rt->buffer[i] += eps;
         double fd = (lp - lm) / (2 * eps);
         double rel = fabs(analytic[i] - fd) / (fabs(analytic[i]) + fabs(fd) + 1e-8);
         if (rel > maxrel) maxrel = rel;
@@ -223,7 +223,7 @@ static void test_finite_diff(void) {
     printf("  max finite-diff rel err: %e\n", maxrel);
     CHECK(maxrel < 1e-4, "analytic matches finite-diff");
     lancius_schedule_destroy(fs);
-    free(A->runtime_data); free(B->runtime_data); free(Y->runtime_data);
+    free(A->rt->buffer); free(B->rt->buffer); free(Y->rt->buffer);
     lancius_graph_destroy(g);
 }
 

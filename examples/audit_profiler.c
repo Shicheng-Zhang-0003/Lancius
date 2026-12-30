@@ -50,12 +50,13 @@ int main(void) {
     lancius_node* rn = (mm && G) ? lancius_rmsnorm(g, mm, G) : NULL;
     lancius_node* ge = rn ? lancius_gelu(g, rn) : NULL;
     lancius_node* sm = ge ? lancius_softmax(g, ge) : NULL;
-    lancius_node* out = (sm && mm) ? lancius_add(g, sm, mm) : NULL;
+    lancius_node* lg = sm ? lancius_log_softmax(g, sm) : NULL;
+    lancius_node* out = (lg && mm) ? lancius_add(g, lg, mm) : NULL;
     check(out != NULL, "profiled graph builds");
     if (!out) { lancius_graph_destroy(g); return 1; }
-    A->runtime_data = a;
-    B->runtime_data = b;
-    G->runtime_data = gam;
+    A->rt->buffer = a;
+    B->rt->buffer = b;
+    G->rt->buffer = gam;
 
     lancius_schedule* s = lancius_ir_schedule(g);
     lancius_arena* ar = lancius_arena_create(16 * 1024 * 1024);
@@ -67,12 +68,12 @@ int main(void) {
             for (uint32_t w = 0; w < s->wave_count; w++)
                 for (uint32_t i = 0; i < s->waves[w].node_count; i++) {
                     lancius_node* n = s->waves[w].nodes[i];
-                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->runtime_data = NULL; n->runtime_data_f32 = NULL; }
+                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->rt->buffer = NULL; n->rt->buffer_f32 = NULL; }
                 }
             lancius_clear_error();
             lancius_schedule_execute(s, ar);
             check(lancius_get_error() == LANCIUS_ERROR_OK, "execution succeeds");
-            memcpy(run ? ref2 : ref1, out->runtime_data, sizeof(ref1));
+            memcpy(run ? ref2 : ref1, out->rt->buffer, sizeof(ref1));
         }
 
         lancius_profiler* p = lancius_profiler_create();
@@ -81,18 +82,18 @@ int main(void) {
             for (uint32_t w = 0; w < s->wave_count; w++)
                 for (uint32_t i = 0; i < s->waves[w].node_count; i++) {
                     lancius_node* n = s->waves[w].nodes[i];
-                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->runtime_data = NULL; n->runtime_data_f32 = NULL; }
+                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->rt->buffer = NULL; n->rt->buffer_f32 = NULL; }
                 }
             lancius_clear_error();
             lancius_schedule_execute_profiled(s, ar, p);
             check(lancius_get_error() == LANCIUS_ERROR_OK, "profiled execution succeeds");
-            check(memcmp(ref2, out->runtime_data, sizeof(ref2)) == 0,
+            check(memcmp(ref2, out->rt->buffer, sizeof(ref2)) == 0,
                   "profiled execution is bit-identical to the unprofiled run");
 
             /* Counts equal the scheduled node counts per op. */
             /* Only nodes that reach execute_node_math are timed: INPUT,
              * CONST and NOP are handled (or skipped) before it. */
-            size_t expected[(size_t)LANCIUS_OP_CE_TOKENS_ROWS_BWD + 1] = {0};
+            size_t expected[(size_t)LANCIUS_OP_LOG_SOFTMAX_BWD + 1] = {0};
             for (uint32_t w = 0; w < s->wave_count; w++)
                 for (uint32_t i = 0; i < s->waves[w].node_count; i++) {
                     lancius_node* n = s->waves[w].nodes[i];
@@ -101,20 +102,20 @@ int main(void) {
                 }
             int counts_ok = 1;
             uint64_t sum = 0;
-            for (uint32_t op = 0; op <= (uint32_t)LANCIUS_OP_CE_TOKENS_ROWS_BWD; op++) {
+            for (uint32_t op = 0; op <= (uint32_t)LANCIUS_OP_LOG_SOFTMAX_BWD; op++) {
                 if (lancius_profiler_count(p, (lancius_opcode)op) != expected[op]) counts_ok = 0;
                 sum += lancius_profiler_ns(p, (lancius_opcode)op);
             }
             check(counts_ok, "per-op counts equal the scheduled node counts");
             check(sum == lancius_profiler_total_ns(p), "op times sum to the total");
             check(lancius_profiler_total_ns(p) > 0, "the clock advanced");
-            check(lancius_profiler_ops_seen(p) == 5, "exactly the five distinct ops were seen");
+            check(lancius_profiler_ops_seen(p) == 6, "exactly the six distinct ops were seen");
 
             FILE* f = tmpfile();
             check(f != NULL, "report stream opens");
             if (f) {
                 int rows = lancius_profiler_report(p, f);
-                check(rows == 5, "report has one row per op");
+                check(rows == 6, "report has one row per op");
                 rewind(f);
                 char buf[4096];
                 size_t got = fread(buf, 1, sizeof(buf) - 1, f);
@@ -161,7 +162,7 @@ int main(void) {
                 for (uint32_t w = 0; w < as->wave_count; w++)
                     for (uint32_t i = 0; i < as->waves[w].node_count; i++) {
                         lancius_node* n = as->waves[w].nodes[i];
-                        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
                     }
                 lancius_clear_error();
                 lancius_schedule_execute(as, aar);

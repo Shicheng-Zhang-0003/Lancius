@@ -66,12 +66,12 @@ static void gc_free(gc_t* c) {
 static double gc_fwd_loss(gc_t* c) {
     for (uint32_t i = 0; i < c->g->node_count; i++) {
         lancius_node* n = c->g->nodes[i];
-        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
     }
     lancius_arena_reset(c->ar);
     lancius_schedule_execute(c->fs, c->ar);
     if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); return NAN; }
-    return c->loss->runtime_data ? c->loss->runtime_data[0] : NAN;
+    return c->loss->rt->buffer ? c->loss->rt->buffer[0] : NAN;
 }
 
 static int gc_check(gc_t* c, lancius_node* node, double* buf, size_t n, const char* label) {
@@ -81,8 +81,8 @@ static int gc_check(gc_t* c, lancius_node* node, double* buf, size_t n, const ch
     lancius_schedule_execute(c->bs, c->ar);
     if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); free(analytic); printf("    %s: backward exec error\n", label); return -1; }
     lancius_node* gn = c->tg->grad_nodes[node->id];
-    if (!gn || !gn->runtime_data) { free(analytic); printf("    %s: missing grad node\n", label); return -1; }
-    memcpy(analytic, gn->runtime_data, n * sizeof(double));
+    if (!gn || !gn->rt->buffer) { free(analytic); printf("    %s: missing grad node\n", label); return -1; }
+    memcpy(analytic, gn->rt->buffer, n * sizeof(double));
     const double eps = 1e-6;
     double worst = 0.0;
     for (size_t i = 0; i < n; i++) {
@@ -279,7 +279,7 @@ static void test_attention(void) {
                 lancius_schedule_execute(sc, ar);
                 if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); ok = 0; }
             }
-            if (ok) memcpy(trial == 0 ? out1 : out2, O->runtime_data, 12 * sizeof(double));
+            if (ok) memcpy(trial == 0 ? out1 : out2, O->rt->buffer, 12 * sizeof(double));
             CHECK(trial == 0 ? "fused attention executes" : "sdpa decomposed executes", ok);
             if (sc) lancius_schedule_destroy(sc);
             if (ar) lancius_arena_destroy(ar);
@@ -325,7 +325,7 @@ static void test_fusion(void) {
         if (ok) {
             lancius_schedule_execute(sc, ar);
             if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); ok = 0; }
-            else memcpy(trial == 0 ? out_ref : out_fused, out->runtime_data, 8 * sizeof(double));
+            else memcpy(trial == 0 ? out_ref : out_fused, out->rt->buffer, 8 * sizeof(double));
         }
         CHECK(trial == 0 ? "unfused executes" : "optimizer fuses linear+act patterns", ok && (trial == 0 || has_fused));
         if (sc) lancius_schedule_destroy(sc);
@@ -383,7 +383,7 @@ static void test_serialization(void) {
     if (ok) {
         lancius_schedule_execute(sc, ar);
         if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); ok = 0; }
-        else memcpy(before, out->runtime_data, 16 * sizeof(double));
+        else memcpy(before, out->rt->buffer, 16 * sizeof(double));
     }
     CHECK("build+exec new-ops graph", ok);
     if (sc) lancius_schedule_destroy(sc);
@@ -411,7 +411,7 @@ static void test_serialization(void) {
             if (lsc && lar) {
                 lancius_schedule_execute(lsc, lar);
                 if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); ok2 = 0; }
-                else memcpy(after, lout->runtime_data, 16 * sizeof(double));
+                else memcpy(after, lout->rt->buffer, 16 * sizeof(double));
             } else ok2 = 0;
             if (lsc) lancius_schedule_destroy(lsc);
             if (lar) lancius_arena_destroy(lar);

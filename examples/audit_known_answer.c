@@ -50,12 +50,12 @@ static void test_matmul(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(C && C->runtime_data, "matmul output allocated");
-    if (C && C->runtime_data) {
-        CHECK(close_d(C->runtime_data[0], 4.0, 1e-12), "matmul [0] == 4");
-        CHECK(close_d(C->runtime_data[1], 4.0, 1e-12), "matmul [1] == 4");
-        CHECK(close_d(C->runtime_data[2], 5.0, 1e-12), "matmul [2] == 5");
-        CHECK(close_d(C->runtime_data[3], 5.0, 1e-12), "matmul [3] == 5");
+    CHECK(C && C->rt->buffer, "matmul output allocated");
+    if (C && C->rt->buffer) {
+        CHECK(close_d(C->rt->buffer[0], 4.0, 1e-12), "matmul [0] == 4");
+        CHECK(close_d(C->rt->buffer[1], 4.0, 1e-12), "matmul [1] == 4");
+        CHECK(close_d(C->rt->buffer[2], 5.0, 1e-12), "matmul [2] == 5");
+        CHECK(close_d(C->rt->buffer[3], 5.0, 1e-12), "matmul [3] == 5");
     }
 
     finish(s, g);
@@ -79,37 +79,37 @@ static void test_elementwise(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(add && add->runtime_data, "add output allocated");
-    CHECK(sub && sub->runtime_data, "sub output allocated");
-    CHECK(mul && mul->runtime_data, "mul output allocated");
-    CHECK(rel && rel->runtime_data, "relu output allocated");
+    CHECK(add && add->rt->buffer, "add output allocated");
+    CHECK(sub && sub->rt->buffer, "sub output allocated");
+    CHECK(mul && mul->rt->buffer, "mul output allocated");
+    CHECK(rel && rel->rt->buffer, "relu output allocated");
 
-    if (add && add->runtime_data) {
-        CHECK(close_d(add->runtime_data[0], 11.0, 1e-12), "add [0]");
-        CHECK(close_d(add->runtime_data[1], 18.0, 1e-12), "add [1]");
-        CHECK(close_d(add->runtime_data[2], 33.0, 1e-12), "add [2]");
-        CHECK(close_d(add->runtime_data[3], 36.0, 1e-12), "add [3]");
+    if (add && add->rt->buffer) {
+        CHECK(close_d(add->rt->buffer[0], 11.0, 1e-12), "add [0]");
+        CHECK(close_d(add->rt->buffer[1], 18.0, 1e-12), "add [1]");
+        CHECK(close_d(add->rt->buffer[2], 33.0, 1e-12), "add [2]");
+        CHECK(close_d(add->rt->buffer[3], 36.0, 1e-12), "add [3]");
     }
 
-    if (sub && sub->runtime_data) {
-        CHECK(close_d(sub->runtime_data[0], -9.0, 1e-12), "sub [0]");
-        CHECK(close_d(sub->runtime_data[1], -22.0, 1e-12), "sub [1]");
-        CHECK(close_d(sub->runtime_data[2], -27.0, 1e-12), "sub [2]");
-        CHECK(close_d(sub->runtime_data[3], -44.0, 1e-12), "sub [3]");
+    if (sub && sub->rt->buffer) {
+        CHECK(close_d(sub->rt->buffer[0], -9.0, 1e-12), "sub [0]");
+        CHECK(close_d(sub->rt->buffer[1], -22.0, 1e-12), "sub [1]");
+        CHECK(close_d(sub->rt->buffer[2], -27.0, 1e-12), "sub [2]");
+        CHECK(close_d(sub->rt->buffer[3], -44.0, 1e-12), "sub [3]");
     }
 
-    if (mul && mul->runtime_data) {
-        CHECK(close_d(mul->runtime_data[0], 10.0, 1e-12), "mul [0]");
-        CHECK(close_d(mul->runtime_data[1], -40.0, 1e-12), "mul [1]");
-        CHECK(close_d(mul->runtime_data[2], 90.0, 1e-12), "mul [2]");
-        CHECK(close_d(mul->runtime_data[3], -160.0, 1e-12), "mul [3]");
+    if (mul && mul->rt->buffer) {
+        CHECK(close_d(mul->rt->buffer[0], 10.0, 1e-12), "mul [0]");
+        CHECK(close_d(mul->rt->buffer[1], -40.0, 1e-12), "mul [1]");
+        CHECK(close_d(mul->rt->buffer[2], 90.0, 1e-12), "mul [2]");
+        CHECK(close_d(mul->rt->buffer[3], -160.0, 1e-12), "mul [3]");
     }
 
-    if (rel && rel->runtime_data) {
-        CHECK(close_d(rel->runtime_data[0], 1.0, 1e-12), "relu [0]");
-        CHECK(close_d(rel->runtime_data[1], 0.0, 1e-12), "relu [1]");
-        CHECK(close_d(rel->runtime_data[2], 3.0, 1e-12), "relu [2]");
-        CHECK(close_d(rel->runtime_data[3], 0.0, 1e-12), "relu [3]");
+    if (rel && rel->rt->buffer) {
+        CHECK(close_d(rel->rt->buffer[0], 1.0, 1e-12), "relu [0]");
+        CHECK(close_d(rel->rt->buffer[1], 0.0, 1e-12), "relu [1]");
+        CHECK(close_d(rel->rt->buffer[2], 3.0, 1e-12), "relu [2]");
+        CHECK(close_d(rel->rt->buffer[3], 0.0, 1e-12), "relu [3]");
     }
 
     finish(s, g);
@@ -130,12 +130,12 @@ static void test_broadcast(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(out && out->runtime_data, "broadcast output allocated");
-    if (out && out->runtime_data) {
-        CHECK(close_d(out->runtime_data[0], 101.0, 1e-12), "broadcast [0]");
-        CHECK(close_d(out->runtime_data[1], 202.0, 1e-12), "broadcast [1]");
-        CHECK(close_d(out->runtime_data[2], 103.0, 1e-12), "broadcast [2]");
-        CHECK(close_d(out->runtime_data[3], 204.0, 1e-12), "broadcast [3]");
+    CHECK(out && out->rt->buffer, "broadcast output allocated");
+    if (out && out->rt->buffer) {
+        CHECK(close_d(out->rt->buffer[0], 101.0, 1e-12), "broadcast [0]");
+        CHECK(close_d(out->rt->buffer[1], 202.0, 1e-12), "broadcast [1]");
+        CHECK(close_d(out->rt->buffer[2], 103.0, 1e-12), "broadcast [2]");
+        CHECK(close_d(out->rt->buffer[3], 204.0, 1e-12), "broadcast [3]");
     }
 
     finish(s, g);
@@ -151,11 +151,11 @@ static void test_softmax(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(S && S->runtime_data, "softmax output allocated");
-    if (S && S->runtime_data) {
-        double sum = S->runtime_data[0] + S->runtime_data[1];
-        CHECK(close_d(S->runtime_data[0], 0.5, 1e-12), "softmax [0] == 0.5");
-        CHECK(close_d(S->runtime_data[1], 0.5, 1e-12), "softmax [1] == 0.5");
+    CHECK(S && S->rt->buffer, "softmax output allocated");
+    if (S && S->rt->buffer) {
+        double sum = S->rt->buffer[0] + S->rt->buffer[1];
+        CHECK(close_d(S->rt->buffer[0], 0.5, 1e-12), "softmax [0] == 0.5");
+        CHECK(close_d(S->rt->buffer[1], 0.5, 1e-12), "softmax [1] == 0.5");
         CHECK(close_d(sum, 1.0, 1e-12), "softmax sum == 1");
     }
 
@@ -172,15 +172,15 @@ static void test_transpose(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(T && T->runtime_data, "transpose output allocated");
-    if (T && T->runtime_data) {
+    CHECK(T && T->rt->buffer, "transpose output allocated");
+    if (T && T->rt->buffer) {
         CHECK(T->shape[0] == 3 && T->shape[1] == 2, "transpose shape == [3,2]");
-        CHECK(close_d(T->runtime_data[0], 1.0, 1e-12), "transpose [0]");
-        CHECK(close_d(T->runtime_data[1], 4.0, 1e-12), "transpose [1]");
-        CHECK(close_d(T->runtime_data[2], 2.0, 1e-12), "transpose [2]");
-        CHECK(close_d(T->runtime_data[3], 5.0, 1e-12), "transpose [3]");
-        CHECK(close_d(T->runtime_data[4], 3.0, 1e-12), "transpose [4]");
-        CHECK(close_d(T->runtime_data[5], 6.0, 1e-12), "transpose [5]");
+        CHECK(close_d(T->rt->buffer[0], 1.0, 1e-12), "transpose [0]");
+        CHECK(close_d(T->rt->buffer[1], 4.0, 1e-12), "transpose [1]");
+        CHECK(close_d(T->rt->buffer[2], 2.0, 1e-12), "transpose [2]");
+        CHECK(close_d(T->rt->buffer[3], 5.0, 1e-12), "transpose [3]");
+        CHECK(close_d(T->rt->buffer[4], 3.0, 1e-12), "transpose [4]");
+        CHECK(close_d(T->rt->buffer[5], 6.0, 1e-12), "transpose [5]");
     }
 
     finish(s, g);
@@ -196,14 +196,14 @@ static void test_permute(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(P && P->runtime_data, "permute output allocated");
-    if (P && P->runtime_data) {
+    CHECK(P && P->rt->buffer, "permute output allocated");
+    if (P && P->rt->buffer) {
         CHECK(P->shape[0] == 1 && P->shape[1] == 2 && P->shape[2] == 2 && P->shape[3] == 1,
               "permute shape == [1,2,2,1]");
-        CHECK(close_d(P->runtime_data[0], 1.0, 1e-12), "permute [0]");
-        CHECK(close_d(P->runtime_data[1], 3.0, 1e-12), "permute [1]");
-        CHECK(close_d(P->runtime_data[2], 2.0, 1e-12), "permute [2]");
-        CHECK(close_d(P->runtime_data[3], 4.0, 1e-12), "permute [3]");
+        CHECK(close_d(P->rt->buffer[0], 1.0, 1e-12), "permute [0]");
+        CHECK(close_d(P->rt->buffer[1], 3.0, 1e-12), "permute [1]");
+        CHECK(close_d(P->rt->buffer[2], 2.0, 1e-12), "permute [2]");
+        CHECK(close_d(P->rt->buffer[3], 4.0, 1e-12), "permute [3]");
     }
 
     finish(s, g);
@@ -237,7 +237,7 @@ static void test_all_permutations(void) {
                     lancius_node_bind_external(X, x);
                     lancius_schedule* s = run(g);
 
-                    int shape_ok = P && P->runtime_data;
+                    int shape_ok = P && P->rt->buffer;
                     for (int d = 0; d < 4 && shape_ok; d++) shape_ok = (P->shape[d] == O[d]);
                     int vals_ok = shape_ok;
                     if (shape_ok) {
@@ -247,7 +247,7 @@ static void test_all_permutations(void) {
                             size_t ic[4] = {0, 0, 0, 0};
                             for (int d = 0; d < 4; d++) ic[axes[d]] = oc[d];
                             size_t ii = ((ic[0] * S[1] + ic[1]) * S[2] + ic[2]) * S[3] + ic[3];
-                            if (!close_d(P->runtime_data[p], x[ii], 1e-12)) vals_ok = 0;
+                            if (!close_d(P->rt->buffer[p], x[ii], 1e-12)) vals_ok = 0;
                         }
                     }
                     CHECK(shape_ok, msg);
@@ -272,12 +272,12 @@ static void test_reshape(void) {
     lancius_node_bind_external(X, x);
     lancius_schedule* s = run(g);
 
-    CHECK(R && R->runtime_data, "reshape output allocated");
-    if (R && R->runtime_data) {
+    CHECK(R && R->rt->buffer, "reshape output allocated");
+    if (R && R->rt->buffer) {
         CHECK(R->shape[0] == 1 && R->shape[1] == 4 && R->shape[2] == 3 && R->shape[3] == 2,
               "reshape shape == [1,4,3,2]");
         for (int i = 0; i < 24; i++) {
-            CHECK(close_d(R->runtime_data[i], x[i], 1e-12), "reshape preserves flat values");
+            CHECK(close_d(R->rt->buffer[i], x[i], 1e-12), "reshape preserves flat values");
         }
     }
     finish(s, g);
@@ -308,10 +308,10 @@ static void test_matmul_batched(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(C && C->runtime_data, "matmul_batched output allocated");
-    if (C && C->runtime_data) {
-        CHECK(close_d(C->runtime_data[0], 17.0, 1e-12), "batched matmul [0] == 17");
-        CHECK(close_d(C->runtime_data[1], 53.0, 1e-12), "batched matmul [1] == 53");
+    CHECK(C && C->rt->buffer, "matmul_batched output allocated");
+    if (C && C->rt->buffer) {
+        CHECK(close_d(C->rt->buffer[0], 17.0, 1e-12), "batched matmul [0] == 17");
+        CHECK(close_d(C->rt->buffer[1], 53.0, 1e-12), "batched matmul [1] == 53");
     }
 
     finish(s, g);
@@ -331,9 +331,9 @@ static void test_conv2d(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(C && C->runtime_data, "conv2d output allocated");
-    if (C && C->runtime_data) {
-        CHECK(close_d(C->runtime_data[0], 10.0, 1e-12), "conv2d sum == 10");
+    CHECK(C && C->rt->buffer, "conv2d output allocated");
+    if (C && C->rt->buffer) {
+        CHECK(close_d(C->rt->buffer[0], 10.0, 1e-12), "conv2d sum == 10");
     }
 
     finish(s, g);
@@ -349,9 +349,9 @@ static void test_maxpool2d(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(P && P->runtime_data, "maxpool output allocated");
-    if (P && P->runtime_data) {
-        CHECK(close_d(P->runtime_data[0], 4.0, 1e-12), "maxpool == 4");
+    CHECK(P && P->rt->buffer, "maxpool output allocated");
+    if (P && P->rt->buffer) {
+        CHECK(close_d(P->rt->buffer[0], 4.0, 1e-12), "maxpool == 4");
     }
 
     finish(s, g);
@@ -367,11 +367,11 @@ static void test_flatten(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(F && F->runtime_data, "flatten output allocated");
-    if (F && F->runtime_data) {
+    CHECK(F && F->rt->buffer, "flatten output allocated");
+    if (F && F->rt->buffer) {
         CHECK(F->shape[0] == 1 && F->shape[1] == 8, "flatten shape == [1,8]");
         for (int i = 0; i < 8; i++) {
-            CHECK(close_d(F->runtime_data[i], (double)(i + 1), 1e-12), "flatten value");
+            CHECK(close_d(F->rt->buffer[i], (double)(i + 1), 1e-12), "flatten value");
         }
     }
 
@@ -394,8 +394,8 @@ static void test_cross_entropy_bwd(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(dx && dx->runtime_data, "cross_entropy_bwd output allocated");
-    if (dx && dx->runtime_data) {
+    CHECK(dx && dx->rt->buffer, "cross_entropy_bwd output allocated");
+    if (dx && dx->rt->buffer) {
         CHECK(dx->shape[0] == 2 && dx->shape[1] == 3, "cross_entropy_bwd shape == [2,3]");
         for (int r = 0; r < 2; r++) {
             double max_val = l[r * 3];
@@ -405,7 +405,7 @@ static void test_cross_entropy_bwd(void) {
             for (int c = 0; c < 3; c++) {
                 double sm = exp(l[r * 3 + c] - max_val) / sum_exp;
                 double want = (sm - t[r * 3 + c]) * (go[0] / 2.0);
-                CHECK(close_d(dx->runtime_data[r * 3 + c], want, 1e-12),
+                CHECK(close_d(dx->rt->buffer[r * 3 + c], want, 1e-12),
                       "cross_entropy_bwd matches (softmax - target) * scale");
             }
         }
@@ -449,12 +449,12 @@ static void test_mse_bwd(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(dx && dx->runtime_data, "mse_bwd output allocated");
-    if (dx && dx->runtime_data) {
+    CHECK(dx && dx->rt->buffer, "mse_bwd output allocated");
+    if (dx && dx->rt->buffer) {
         CHECK(dx->shape[0] == 2 && dx->shape[1] == 3, "mse_bwd shape == [2,3]");
         for (int k = 0; k < 6; k++) {
             double want = (2.0 * go[0] / 6.0) * (p[k] - t[k]);
-            CHECK(close_d(dx->runtime_data[k], want, 1e-12), "mse_bwd matches 2*g/pe*(p-t)");
+            CHECK(close_d(dx->rt->buffer[k], want, 1e-12), "mse_bwd matches 2*g/pe*(p-t)");
         }
     }
 
@@ -480,15 +480,15 @@ static void test_tanh_mse(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(Y && Y->runtime_data, "tanh output allocated");
-    if (Y && Y->runtime_data) {
-        CHECK(close_d(Y->runtime_data[0], 0.0, 1e-12), "tanh(0) == 0");
-        CHECK(close_d(Y->runtime_data[1], 0.7615941559557649, 1e-12), "tanh(1)");
-        CHECK(close_d(Y->runtime_data[2], -0.7615941559557649, 1e-12), "tanh(-1)");
+    CHECK(Y && Y->rt->buffer, "tanh output allocated");
+    if (Y && Y->rt->buffer) {
+        CHECK(close_d(Y->rt->buffer[0], 0.0, 1e-12), "tanh(0) == 0");
+        CHECK(close_d(Y->rt->buffer[1], 0.7615941559557649, 1e-12), "tanh(1)");
+        CHECK(close_d(Y->rt->buffer[2], -0.7615941559557649, 1e-12), "tanh(-1)");
     }
-    CHECK(L && L->runtime_data, "mse output allocated");
-    if (L && L->runtime_data) {
-        CHECK(close_d(L->runtime_data[0], 1.0 / 3.0, 1e-12), "mse == 1/3");
+    CHECK(L && L->rt->buffer, "mse output allocated");
+    if (L && L->rt->buffer) {
+        CHECK(close_d(L->rt->buffer[0], 1.0 / 3.0, 1e-12), "mse == 1/3");
     }
 
     finish(s, g);
@@ -508,9 +508,9 @@ static void test_cross_entropy(void) {
 
     lancius_schedule* s = run(g);
 
-    CHECK(loss && loss->runtime_data, "cross_entropy output allocated");
-    if (loss && loss->runtime_data) {
-        CHECK(close_d(loss->runtime_data[0], log(2.0), 1e-12), "cross_entropy == log(2)");
+    CHECK(loss && loss->rt->buffer, "cross_entropy output allocated");
+    if (loss && loss->rt->buffer) {
+        CHECK(close_d(loss->rt->buffer[0], log(2.0), 1e-12), "cross_entropy == log(2)");
     }
 
     finish(s, g);

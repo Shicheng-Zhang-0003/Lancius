@@ -14,7 +14,7 @@ int main(void) {
     for(uint32_t i=0; i<g->node_count; i++) {
     lancius_node* n = g->nodes[i];
     // Input node is an INPUT with no weights and shape starting with 1,3,...
-    if (n->op == LANCIUS_OP_INPUT && n->ndim == 4 && n->shape[1] == 3 && n->runtime_data == NULL) {
+    if (n->op == LANCIUS_OP_INPUT && n->ndim == 4 && n->shape[1] == 3 && n->rt->buffer == NULL) {
         in_node = n;
     }
     // Output: non-input node, 2D, 10 classes
@@ -50,9 +50,9 @@ if(!in_node || !out_node) {
     if (_r != in_elems) { printf("  [C] FATAL: Short read\n"); free(temp_in); lancius_graph_destroy(g); return 1; }
 
     // V1.0 FIX: Explicitly allocate memory for the input node before writing
-    in_node->runtime_data = (double*)malloc(in_elems * sizeof(double));
-    if (!in_node->runtime_data) { printf("  [C] FATAL: OOM\n"); free(temp_in); lancius_graph_destroy(g); return 1; }
-    for(size_t i=0; i<in_elems; i++) in_node->runtime_data[i] = (double)temp_in[i];
+    in_node->rt->buffer = (double*)malloc(in_elems * sizeof(double));
+    if (!in_node->rt->buffer) { printf("  [C] FATAL: OOM\n"); free(temp_in); lancius_graph_destroy(g); return 1; }
+    for(size_t i=0; i<in_elems; i++) in_node->rt->buffer[i] = (double)temp_in[i];
     free(temp_in);
 
     // Execute
@@ -68,8 +68,8 @@ if(!in_node || !out_node) {
     if (!lancius_node_elements_checked(out_node, &out_elems) || out_elems == 0) { printf("  [C] FATAL: bad output shape\n"); lancius_schedule_destroy(sched); lancius_arena_destroy(scratch); lancius_graph_destroy(g); return 1; }
     float* temp_out = (float*)malloc(out_elems * sizeof(float));
     if (!temp_out) { printf("  [C] FATAL: OOM\n"); lancius_schedule_destroy(sched); lancius_arena_destroy(scratch); lancius_graph_destroy(g); return 1; }
-    if (!out_node->runtime_data) { printf("  [C] FATAL: No output\n"); free(temp_out); lancius_schedule_destroy(sched); lancius_arena_destroy(scratch); lancius_graph_destroy(g); return 1; }
-    for(size_t i=0; i<out_elems; i++) temp_out[i] = (float)out_node->runtime_data[i];
+    if (!out_node->rt->buffer) { printf("  [C] FATAL: No output\n"); free(temp_out); lancius_schedule_destroy(sched); lancius_arena_destroy(scratch); lancius_graph_destroy(g); return 1; }
+    for(size_t i=0; i<out_elems; i++) temp_out[i] = (float)out_node->rt->buffer[i];
 
     FILE* f_out = fopen("datasets/samples/lancius_out.bin", "wb");
     if (!f_out) { printf("  [C] FATAL: Cannot write output\n"); free(temp_out); lancius_schedule_destroy(sched); lancius_arena_destroy(scratch); lancius_graph_destroy(g); return 1; }
@@ -82,11 +82,11 @@ if(!in_node || !out_node) {
     // Graph-owned loaded weights are released by lancius_graph_destroy().
     for(uint32_t i=0; i<g->node_count; i++) {
         if (g->nodes[i]->op == LANCIUS_OP_INPUT) {
-            if (lancius_node_buffer_is_external(g->nodes[i]) && g->nodes[i]->runtime_data) {
-                free(g->nodes[i]->runtime_data);
+            if (lancius_node_buffer_is_external(g->nodes[i]) && g->nodes[i]->rt->buffer) {
+                free(g->nodes[i]->rt->buffer);
             }
-            if (lancius_node_int8_buffer_is_external(g->nodes[i]) && g->nodes[i]->runtime_data_int8) {
-                free(g->nodes[i]->runtime_data_int8);
+            if (lancius_node_int8_buffer_is_external(g->nodes[i]) && g->nodes[i]->rt->buffer_int8) {
+                free(g->nodes[i]->rt->buffer_int8);
             }
         }
     }

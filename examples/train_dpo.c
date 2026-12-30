@@ -278,12 +278,12 @@ static int sft_step(void* ctx, const void* batch_rows, size_t nrows, lancius_tra
     lancius_arena_reset(c->arena);
     lancius_schedule_execute(c->bwd_sched, c->arena);
     if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); return -3; }
-    double loss = c->tg->loss_node && c->tg->loss_node->runtime_data ? c->tg->loss_node->runtime_data[0] : NAN;
+    double loss = c->tg->loss_node && c->tg->loss_node->rt->buffer ? c->tg->loss_node->rt->buffer[0] : NAN;
     if (!isfinite(loss)) return -5;
     for (int i = 0; i < c->nbinds; i++) {
         lancius_node* gn = c->tg->grad_nodes[c->binds[i].node->id];
-        if (!gn || !gn->runtime_data) return -6;
-        memcpy(c->binds[i].param->grad, gn->runtime_data, c->binds[i].param->n * sizeof(double));
+        if (!gn || !gn->rt->buffer) return -6;
+        memcpy(c->binds[i].param->grad, gn->rt->buffer, c->binds[i].param->n * sizeof(double));
     }
     *loss_out = loss;
     return 0;
@@ -299,20 +299,20 @@ static int dpo_step(void* ctx, const void* batch_rows, size_t nrows, lancius_tra
     clear_activations(c->ref_g);
     lancius_clear_error();
     lancius_schedule_execute(c->ref_sched, c->ref_arena);
-    if (lancius_get_error() != LANCIUS_ERROR_OK || !c->ref_logits->runtime_data) { lancius_clear_error(); return -7; }
-    memcpy(c->ref_c_buf, c->ref_logits->runtime_data, HALF * VOCAB * sizeof(double));
-    memcpy(c->ref_r_buf, c->ref_logits->runtime_data + HALF * VOCAB, HALF * VOCAB * sizeof(double));
+    if (lancius_get_error() != LANCIUS_ERROR_OK || !c->ref_logits->rt->buffer) { lancius_clear_error(); return -7; }
+    memcpy(c->ref_c_buf, c->ref_logits->rt->buffer, HALF * VOCAB * sizeof(double));
+    memcpy(c->ref_r_buf, c->ref_logits->rt->buffer + HALF * VOCAB, HALF * VOCAB * sizeof(double));
 
     lancius_arena_reset(c->arena);
     lancius_schedule_execute(c->bwd_sched, c->arena);
     if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); return -3; }
-    double loss = c->tg->loss_node && c->tg->loss_node->runtime_data ? c->tg->loss_node->runtime_data[0] : NAN;
+    double loss = c->tg->loss_node && c->tg->loss_node->rt->buffer ? c->tg->loss_node->rt->buffer[0] : NAN;
     if (!isfinite(loss)) return -5;
     c->last_loss = loss;
     for (int i = 0; i < c->nbinds; i++) {
         lancius_node* gn = c->tg->grad_nodes[c->binds[i].node->id];
-        if (!gn || !gn->runtime_data) return -6;
-        memcpy(c->binds[i].param->grad, gn->runtime_data, c->binds[i].param->n * sizeof(double));
+        if (!gn || !gn->rt->buffer) return -6;
+        memcpy(c->binds[i].param->grad, gn->rt->buffer, c->binds[i].param->n * sizeof(double));
     }
     *loss_out = loss;
     return 0;
@@ -326,7 +326,7 @@ static void log_cb(void* ctx, long step, double loss, double lr) {
 static void clear_activations(lancius_graph* g) {
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* n = g->nodes[i];
-        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->runtime_data = NULL; n->runtime_data_f32 = NULL; }
+        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->rt->buffer = NULL; n->rt->buffer_f32 = NULL; }
     }
 }
 

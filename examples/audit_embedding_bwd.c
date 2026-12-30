@@ -50,8 +50,8 @@ int main(void){
     lancius_schedule_execute(bs, ar);
     CHECK(lancius_get_error()==LANCIUS_ERROR_OK, "training execute clean");
     lancius_node* gw = tg->grad_nodes[nw->id];
-    CHECK(gw && gw->runtime_data != NULL, "weight grad node present");
-    if (!gw || !gw->runtime_data) return 1;
+    CHECK(gw && gw->rt->buffer != NULL, "weight grad node present");
+    if (!gw || !gw->rt->buffer) return 1;
 
     /* Expected scatter-add gradient (independent hand derivation). */
     double expect[8] = {0};
@@ -65,7 +65,7 @@ int main(void){
     }
     double maxdiff = 0.0;
     for (size_t i = 0; i < V*D; i++) {
-        double d = fabs(gw->runtime_data[i] - expect[i]);
+        double d = fabs(gw->rt->buffer[i] - expect[i]);
         if (d > maxdiff) maxdiff = d;
     }
     char buf[128]; snprintf(buf, sizeof buf,
@@ -73,7 +73,7 @@ int main(void){
     CHECK(maxdiff < 1e-12, buf);
 
     /* Finite-difference cross-check on two entries (id 2 reused 3x). */
-    double base_loss = tg->loss_node->runtime_data[0];
+    double base_loss = tg->loss_node->rt->buffer[0];
     int fd_ok = 1;
     {
         /* forward-only loss via the same training graph loss node is not
@@ -97,7 +97,7 @@ int main(void){
             }
             lp /= pe;
             double numeric = (lp - l0)/eps;
-            if (fabs(numeric - gw->runtime_data[i]) > 1e-5) fd_ok = 0;
+            if (fabs(numeric - gw->rt->buffer[i]) > 1e-5) fd_ok = 0;
         }
     }
     CHECK(fd_ok, "finite-difference grad check (reused id rows)");
@@ -146,7 +146,7 @@ int main(void){
                 for (size_t p = 0; p < P; p++) {
                     long id = (long)idxv[p];
                     for (size_t d = 0; d < D; d++) {
-                        double dd = fabs(lo->runtime_data[p*D+d] - W0[id*D+d]);
+                        double dd = fabs(lo->rt->buffer[p*D+d] - W0[id*D+d]);
                         if (dd > md) md = dd;
                     }
                 }

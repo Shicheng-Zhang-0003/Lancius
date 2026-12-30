@@ -49,8 +49,8 @@ int main(void) {
         w_data[i] = (i % 5) * 0.05;
     }
 
-    X->runtime_data = x_data;
-    W->runtime_data = w_data;
+    X->rt->buffer = x_data;
+    W->rt->buffer = w_data;
 
     // 4. Execute via Pool (Passing NULL scratch arena forces strict pool usage)
     printf("[1/2] Executing Diamond Graph via Pooled Flat Buffer...\n");
@@ -64,7 +64,7 @@ int main(void) {
     // If the memory planner overwrote X's buffer with C1 or R1, this invariant breaks.
 
     int pass = 1;
-    double* out_data = Out->runtime_data;
+    double* out_data = Out->rt->buffer;
     for(size_t i=0; i<x_elems; i++) {
         if (out_data[i] < x_pristine[i] - 1e-9) {
             printf("  ❌ MATH CORRUPTION at index %zu: Out=%f < X=%f\n", i, out_data[i], x_pristine[i]);

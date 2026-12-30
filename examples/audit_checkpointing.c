@@ -78,17 +78,17 @@ static int run_backward(lancius_training_graph* tg, lancius_schedule* sched,
     for (uint32_t w = 0; w < sched->wave_count; w++)
         for (uint32_t k = 0; k < sched->waves[w].node_count; k++) {
             lancius_node* n = sched->waves[w].nodes[k];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
     lancius_clear_error();
     lancius_schedule_execute(sched, ar);
     int ok = lancius_get_error() == LANCIUS_ERROR_OK;
     if (ok) {
-        *loss_out = tg->loss_node->runtime_data[0];
+        *loss_out = tg->loss_node->rt->buffer[0];
         for (size_t i = 0; i < n_params; i++) {
             lancius_node* gn = tg->grad_nodes[i];
-            if (!gn || !gn->runtime_data) { ok = 0; break; }
-            memcpy(grads_out[i], gn->runtime_data, N * N * sizeof(double));
+            if (!gn || !gn->rt->buffer) { ok = 0; break; }
+            memcpy(grads_out[i], gn->rt->buffer, N * N * sizeof(double));
         }
     }
     lancius_arena_destroy(ar);
@@ -105,8 +105,8 @@ int main(void) {
     double xd[N * N], wd[NLAYERS][N * N];
     fill_rand(xd, N * N, 1);
     for (int i = 0; i < NLAYERS; i++) fill_rand(wd[i], N * N, 10 + (unsigned)i);
-    m.X->runtime_data = xd;
-    for (int i = 0; i < NLAYERS; i++) m.W[i]->runtime_data = wd[i];
+    m.X->rt->buffer = xd;
+    for (int i = 0; i < NLAYERS; i++) m.W[i]->rt->buffer = wd[i];
 
     lancius_training_graph* plain = lancius_ir_autodiff(m.g, m.loss);
     lancius_training_graph* ckpt = lancius_ir_autodiff_checkpointed(m.g, m.loss, 8);

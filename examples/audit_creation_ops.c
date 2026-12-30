@@ -76,14 +76,14 @@ static int run_loss(lancius_schedule* sched, lancius_arena* scratch, lancius_nod
     for (uint32_t w = 0; w < sched->wave_count; w++) {
         for (uint32_t k = 0; k < sched->waves[w].node_count; k++) {
             lancius_node* n = sched->waves[w].nodes[k];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
     }
     lancius_clear_error(); /* errors are sticky per thread; a prior test must not leak in */
     lancius_schedule_execute(sched, scratch);
     if (lancius_get_error() != LANCIUS_ERROR_OK) return -1;
-    if (!out->runtime_data) return -1;
-    *value = out->runtime_data[0];
+    if (!out->rt->buffer) return -1;
+    *value = out->rt->buffer[0];
     return 0;
 }
 
@@ -93,7 +93,7 @@ static void write_bytes_file(const char* path, const char* bytes, size_t n);
 static void audit_registry(void) {
     printf("[1/15] op registry\n");
     size_t n = lancius_op_registry_count();
-    check(n == (size_t)LANCIUS_OP_CE_TOKENS_ROWS_BWD + 1, "registry covers every enum id");
+    check(n == (size_t)LANCIUS_OP_LOG_SOFTMAX_BWD + 1, "registry covers every enum id");
 
     for (size_t i = 0; i < n; i++) {
         const lancius_op_info* info = lancius_op_info_get((lancius_opcode)i);
@@ -110,7 +110,7 @@ static void audit_registry(void) {
         check(!(bw && persist), "no op is both backward and persistable");
         check(!(bw && diff), "no backward op claims its own VJP");
         if (persist) {
-            check((uint32_t)i <= (uint32_t)LANCIUS_MODEL_OP_CE_TOKENS_ROWS, "persistable op has a model-format id");
+            check((uint32_t)i <= (uint32_t)LANCIUS_MODEL_OP_LOG_SOFTMAX, "persistable op has a model-format id");
         }
     }
     check(lancius_op_is_backward(LANCIUS_OP_CE_TOKENS_BWD), "CE_TOKENS_BWD is backward");
@@ -118,6 +118,10 @@ static void audit_registry(void) {
     check(lancius_op_is_differentiable(LANCIUS_OP_WHERE), "WHERE is differentiable");
     check(lancius_op_is_differentiable(LANCIUS_OP_CE_TOKENS_ROWS), "CE_TOKENS_ROWS is differentiable");
     check(lancius_op_is_backward(LANCIUS_OP_CE_TOKENS_ROWS_BWD), "CE_TOKENS_ROWS_BWD is backward");
+    check(lancius_op_is_differentiable(LANCIUS_OP_LOG_SOFTMAX), "LOG_SOFTMAX is differentiable");
+    check(lancius_op_is_backward(LANCIUS_OP_LOG_SOFTMAX_BWD), "LOG_SOFTMAX_BWD is backward");
+    check(strcmp(lancius_op_name(LANCIUS_OP_LOG_SOFTMAX), "log_softmax") == 0,
+          "log_softmax name lookup works");
     check(strcmp(lancius_op_name(LANCIUS_OP_CE_TOKENS), "ce_tokens") == 0, "name lookup works");
 }
 
@@ -143,10 +147,10 @@ static void audit_ce_tokens(void) {
     check(logits && ids && loss, "CE graph builds");
     if (!logits || !ids || !loss) { lancius_graph_destroy(g); return; }
 
-    logits->runtime_data = (double*)malloc(sizeof(logits_data));
-    ids->runtime_data = (double*)malloc(sizeof(ids_data));
-    memcpy(logits->runtime_data, logits_data, sizeof(logits_data));
-    memcpy(ids->runtime_data, ids_data, sizeof(ids_data));
+    logits->rt->buffer = (double*)malloc(sizeof(logits_data));
+    ids->rt->buffer = (double*)malloc(sizeof(ids_data));
+    memcpy(logits->rt->buffer, logits_data, sizeof(logits_data));
+    memcpy(ids->rt->buffer, ids_data, sizeof(ids_data));
 
     lancius_schedule* sched = lancius_ir_schedule(g);
     lancius_arena* scratch = lancius_arena_create(16 * 1024 * 1024);
@@ -155,28 +159,28 @@ static void audit_ce_tokens(void) {
     if (sched && scratch) {
         check(run_loss(sched, scratch, loss, &got) == 0, "CE executes");
         check_close(got, want, 1e-13, "CE mean NLL matches closed form");
-        check_close(loss->runtime_data[0], want, 1e-13, "CE output buffer matches");
+        check_close(loss->rt->buffer[0], want, 1e-13, "CE output buffer matches");
     }
 
     /* All-ignored batch must fail loud, not train on zero. */
-    ids->runtime_data[0] = kIgnore;
-    ids->runtime_data[1] = kIgnore;
-    ids->runtime_data[3] = kIgnore;
+    ids->rt->buffer[0] = kIgnore;
+    ids->rt->buffer[1] = kIgnore;
+    ids->rt->buffer[3] = kIgnore;
     lancius_clear_error();
     double dummy = 0.0;
     check(run_loss(sched, scratch, loss, &dummy) != 0, "all-ignored batch is an error");
     check(lancius_get_error() == LANCIUS_ERROR_NUMERICAL, "all-ignored error is NUMERICAL");
 
     /* Out-of-vocabulary id is corrupt, not skipped. */
-    ids->runtime_data[0] = (double)C;
+    ids->rt->buffer[0] = (double)C;
     lancius_clear_error();
     check(run_loss(sched, scratch, loss, &dummy) != 0, "OOV id is an error");
     check(lancius_get_error() == LANCIUS_ERROR_NUMERICAL, "OOV error is NUMERICAL");
 
     if (scratch) lancius_arena_destroy(scratch);
     if (sched) lancius_schedule_destroy(sched);
-    free(logits->runtime_data);
-    free(ids->runtime_data);
+    free(logits->rt->buffer);
+    free(ids->rt->buffer);
     lancius_graph_destroy(g);
 }
 
@@ -207,12 +211,12 @@ static void audit_ce_tokens_grad(void) {
     check(X && W && logits && ids && loss, "CE+matmul graph builds");
     if (!X || !W || !logits || !ids || !loss) { lancius_graph_destroy(g); return; }
 
-    X->runtime_data = (double*)malloc(sizeof(x_data));
-    W->runtime_data = (double*)malloc(sizeof(w_data));
-    ids->runtime_data = (double*)malloc(sizeof(ids_data));
-    memcpy(X->runtime_data, x_data, sizeof(x_data));
-    memcpy(W->runtime_data, w_data, sizeof(w_data));
-    memcpy(ids->runtime_data, ids_data, sizeof(ids_data));
+    X->rt->buffer = (double*)malloc(sizeof(x_data));
+    W->rt->buffer = (double*)malloc(sizeof(w_data));
+    ids->rt->buffer = (double*)malloc(sizeof(ids_data));
+    memcpy(X->rt->buffer, x_data, sizeof(x_data));
+    memcpy(W->rt->buffer, w_data, sizeof(w_data));
+    memcpy(ids->rt->buffer, ids_data, sizeof(ids_data));
 
     lancius_schedule* fwd = lancius_ir_schedule(g);
     lancius_arena* scratch = lancius_arena_create(16 * 1024 * 1024);
@@ -243,13 +247,13 @@ static void audit_ce_tokens_grad(void) {
     for (uint32_t w = 0; w < bwd->wave_count; w++) {
         for (uint32_t k = 0; k < bwd->waves[w].node_count; k++) {
             lancius_node* n = bwd->waves[w].nodes[k];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
     }
     lancius_schedule_execute(bwd, scratch);
     check(lancius_get_error() == LANCIUS_ERROR_OK, "CE backward executes");
 
-    double* ag_ptr = tg->grad_nodes[W->id] ? tg->grad_nodes[W->id]->runtime_data : NULL;
+    double* ag_ptr = tg->grad_nodes[W->id] ? tg->grad_nodes[W->id]->rt->buffer : NULL;
     check(ag_ptr != NULL, "CE produced dL/dW");
     if (!ag_ptr) {
         lancius_schedule_destroy(bwd);
@@ -268,14 +272,14 @@ static void audit_ce_tokens_grad(void) {
     double fwd_loss = 0.0;
     check(run_loss(fwd, scratch, loss, &fwd_loss) == 0, "CE forward reruns");
     for (size_t i = 0; i < C * C; i++) {
-        double orig = W->runtime_data[i];
-        W->runtime_data[i] = orig + eps;
+        double orig = W->rt->buffer[i];
+        W->rt->buffer[i] = orig + eps;
         double lp = 0.0;
         if (run_loss(fwd, scratch, loss, &lp) != 0) { max_rel = 1e9; break; }
-        W->runtime_data[i] = orig - eps;
+        W->rt->buffer[i] = orig - eps;
         double lm = 0.0;
         if (run_loss(fwd, scratch, loss, &lm) != 0) { max_rel = 1e9; break; }
-        W->runtime_data[i] = orig;
+        W->rt->buffer[i] = orig;
         double fd = (lp - lm) / (2.0 * eps);
         double rel = fabs(ag[i] - fd) / (fabs(ag[i]) + fabs(fd) + 1e-10);
         if (rel > max_rel) max_rel = rel;
@@ -288,9 +292,9 @@ static void audit_ce_tokens_grad(void) {
     lancius_training_graph_destroy(tg);
     lancius_schedule_destroy(fwd);
     lancius_arena_destroy(scratch);
-    free(X->runtime_data);
-    free(W->runtime_data);
-    free(ids->runtime_data);
+    free(X->rt->buffer);
+    free(W->rt->buffer);
+    free(ids->rt->buffer);
     lancius_graph_destroy(g);
 }
 
@@ -313,12 +317,12 @@ static void audit_where(void) {
     check(cond && A && B && out && loss, "WHERE graph builds");
     if (!cond || !A || !B || !out || !loss) { lancius_graph_destroy(g); return; }
 
-    cond->runtime_data = (double*)malloc(sizeof(cond_data));
-    A->runtime_data = (double*)malloc(sizeof(a_data));
-    B->runtime_data = (double*)malloc(sizeof(b_data));
-    memcpy(cond->runtime_data, cond_data, sizeof(cond_data));
-    memcpy(A->runtime_data, a_data, sizeof(a_data));
-    memcpy(B->runtime_data, b_data, sizeof(b_data));
+    cond->rt->buffer = (double*)malloc(sizeof(cond_data));
+    A->rt->buffer = (double*)malloc(sizeof(a_data));
+    B->rt->buffer = (double*)malloc(sizeof(b_data));
+    memcpy(cond->rt->buffer, cond_data, sizeof(cond_data));
+    memcpy(A->rt->buffer, a_data, sizeof(a_data));
+    memcpy(B->rt->buffer, b_data, sizeof(b_data));
 
     lancius_schedule* fwd = lancius_ir_schedule(g);
     lancius_arena* scratch = lancius_arena_create(16 * 1024 * 1024);
@@ -329,7 +333,7 @@ static void audit_where(void) {
         const double expect[R * C] = {1, 20, 3, 4, 50, 60};
         int ok = 1;
         for (size_t i = 0; i < R * C; i++) {
-            if (fabs(out->runtime_data[i] - expect[i]) > 1e-15) ok = 0;
+            if (fabs(out->rt->buffer[i] - expect[i]) > 1e-15) ok = 0;
         }
         check(ok, "WHERE selects elementwise");
 
@@ -342,13 +346,13 @@ static void audit_where(void) {
                 for (uint32_t w = 0; w < bwd->wave_count; w++) {
                     for (uint32_t k = 0; k < bwd->waves[w].node_count; k++) {
                         lancius_node* n = bwd->waves[w].nodes[k];
-                        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
                     }
                 }
                 lancius_schedule_execute(bwd, scratch);
                 check(lancius_get_error() == LANCIUS_ERROR_OK, "WHERE backward executes");
-                double* ga = tg->grad_nodes[A->id] ? tg->grad_nodes[A->id]->runtime_data : NULL;
-                double* gb = tg->grad_nodes[B->id] ? tg->grad_nodes[B->id]->runtime_data : NULL;
+                double* ga = tg->grad_nodes[A->id] ? tg->grad_nodes[A->id]->rt->buffer : NULL;
+                double* gb = tg->grad_nodes[B->id] ? tg->grad_nodes[B->id]->rt->buffer : NULL;
                 check(ga && gb, "WHERE produced both operand grads");
                 if (ga && gb) {
                     int ok_a = 1, ok_b = 1;
@@ -367,9 +371,9 @@ static void audit_where(void) {
 
     if (scratch) lancius_arena_destroy(scratch);
     if (fwd) lancius_schedule_destroy(fwd);
-    free(cond->runtime_data);
-    free(A->runtime_data);
-    free(B->runtime_data);
+    free(cond->rt->buffer);
+    free(A->rt->buffer);
+    free(B->rt->buffer);
     lancius_graph_destroy(g);
 }
 
@@ -1089,11 +1093,11 @@ static void audit_kv_cache(void) {
     double full[4 * HEADS * DIM];
     int ok_full = 0;
     if (gf && qf && kf && vf && af && sf && scratch) {
-        qf->runtime_data = q4; kf->runtime_data = k4; vf->runtime_data = v4;
+        qf->rt->buffer = q4; kf->rt->buffer = k4; vf->rt->buffer = v4;
         lancius_clear_error();
         lancius_schedule_execute(sf, scratch);
         if (lancius_get_error() == LANCIUS_ERROR_OK) {
-            memcpy(full, af->runtime_data, sizeof(full));
+            memcpy(full, af->rt->buffer, sizeof(full));
             ok_full = 1;
         }
     }
@@ -1116,12 +1120,12 @@ static void audit_kv_cache(void) {
     double prefill[PROMPT * HEADS * DIM];
     int ok_prefill = 0;
     if (gp && qp && kp && vp && ap && sp && scratch_p && cache) {
-        qp->runtime_data = q3; kp->runtime_data = k3; vp->runtime_data = v3;
+        qp->rt->buffer = q3; kp->rt->buffer = k3; vp->rt->buffer = v3;
         lancius_node_bind_transformer_state(ap, cache);
         lancius_clear_error();
         lancius_schedule_execute(sp, scratch_p);
         if (lancius_get_error() == LANCIUS_ERROR_OK) {
-            memcpy(prefill, ap->runtime_data, sizeof(prefill));
+            memcpy(prefill, ap->rt->buffer, sizeof(prefill));
             ok_prefill = 1;
         }
     }
@@ -1146,12 +1150,12 @@ static void audit_kv_cache(void) {
     double decoded[HEADS * DIM];
     int ok_decode = 0;
     if (gd && qd && kd && vd && ad && sd && scratch_d && cache) {
-        qd->runtime_data = q1; kd->runtime_data = k1; vd->runtime_data = v1;
+        qd->rt->buffer = q1; kd->rt->buffer = k1; vd->rt->buffer = v1;
         lancius_node_bind_transformer_state(ad, cache);
         lancius_clear_error();
         lancius_schedule_execute(sd, scratch_d);
         if (lancius_get_error() == LANCIUS_ERROR_OK) {
-            memcpy(decoded, ad->runtime_data, sizeof(decoded));
+            memcpy(decoded, ad->rt->buffer, sizeof(decoded));
             ok_decode = 1;
         }
     }
@@ -1213,11 +1217,11 @@ static void audit_kv_cache(void) {
         double gfull[GS * HQ * GD];
         int gok_full = 0;
         if (gg && ag && sgf && arf) {
-            qf->runtime_data = qall; kf->runtime_data = kall; vf->runtime_data = vall;
+            qf->rt->buffer = qall; kf->rt->buffer = kall; vf->rt->buffer = vall;
             lancius_clear_error();
             lancius_schedule_execute(sgf, arf);
             if (lancius_get_error() == LANCIUS_ERROR_OK) {
-                memcpy(gfull, ag->runtime_data, sizeof(gfull));
+                memcpy(gfull, ag->rt->buffer, sizeof(gfull));
                 gok_full = 1;
             }
         }
@@ -1239,12 +1243,12 @@ static void audit_kv_cache(void) {
         double gpre[GP * HQ * GD];
         int gok_pre = 0;
         if (g1 && a1 && sg1 && ar1) {
-            q1->runtime_data = qp; k1->runtime_data = kp; v1->runtime_data = vp;
+            q1->rt->buffer = qp; k1->rt->buffer = kp; v1->rt->buffer = vp;
             lancius_node_bind_transformer_state(a1, gc);
             lancius_clear_error();
             lancius_schedule_execute(sg1, ar1);
             if (lancius_get_error() == LANCIUS_ERROR_OK) {
-                memcpy(gpre, a1->runtime_data, sizeof(gpre));
+                memcpy(gpre, a1->rt->buffer, sizeof(gpre));
                 gok_pre = 1;
             }
         }
@@ -1268,12 +1272,12 @@ static void audit_kv_cache(void) {
         double gdec[HQ * GD];
         int gok_dec = 0;
         if (g2 && a2 && sg2 && ar2) {
-            q2->runtime_data = qn; k2->runtime_data = kn; v2->runtime_data = vn;
+            q2->rt->buffer = qn; k2->rt->buffer = kn; v2->rt->buffer = vn;
             lancius_node_bind_transformer_state(a2, gc);
             lancius_clear_error();
             lancius_schedule_execute(sg2, ar2);
             if (lancius_get_error() == LANCIUS_ERROR_OK) {
-                memcpy(gdec, a2->runtime_data, sizeof(gdec));
+                memcpy(gdec, a2->rt->buffer, sizeof(gdec));
                 gok_dec = 1;
             }
         }
@@ -1334,16 +1338,16 @@ static void audit_kv_cache(void) {
                 lancius_arena_reset(arf);
                 for (uint32_t wi = 0; wi < gf->node_count; wi++) {
                     lancius_node* nn = gf->nodes[wi];
-                    if (nn->op != LANCIUS_OP_INPUT && nn->op != LANCIUS_OP_CONST) nn->runtime_data = NULL;
+                    if (nn->op != LANCIUS_OP_INPUT && nn->op != LANCIUS_OP_CONST) nn->rt->buffer = NULL;
                 }
                 lancius_node_bind_transformer_state(af, mode ? c32 : c64);
-                qf->runtime_data = qv;
-                kf_in->runtime_data = qv;
-                vf->runtime_data = qv;
+                qf->rt->buffer = qv;
+                kf_in->rt->buffer = qv;
+                vf->rt->buffer = qv;
                 lancius_clear_error();
                 lancius_schedule_execute(sf, arf);
                 if (lancius_get_error() != LANCIUS_ERROR_OK) { check(0, "FP32 cache decode executes"); }
-                memcpy(mode ? out32 : out64, af->runtime_data, sizeof(out64));
+                memcpy(mode ? out32 : out64, af->rt->buffer, sizeof(out64));
             }
             double worst = 0.0;
             for (int i = 0; i < FH * FD; i++) {
@@ -1380,10 +1384,10 @@ static void audit_serialize_new_ops(void) {
     lancius_node* loss = lancius_cross_entropy_tokens(g, logits, ids, kIgnore);
     check(logits && ids && loss, "round-trip CE graph builds");
     if (!logits || !ids || !loss) { lancius_graph_destroy(g); return; }
-    logits->runtime_data = (double*)malloc(sizeof(logits_data));
-    ids->runtime_data = (double*)malloc(sizeof(ids_data));
-    memcpy(logits->runtime_data, logits_data, sizeof(logits_data));
-    memcpy(ids->runtime_data, ids_data, sizeof(ids_data));
+    logits->rt->buffer = (double*)malloc(sizeof(logits_data));
+    ids->rt->buffer = (double*)malloc(sizeof(ids_data));
+    memcpy(logits->rt->buffer, logits_data, sizeof(logits_data));
+    memcpy(ids->rt->buffer, ids_data, sizeof(ids_data));
 
     const char* path = "/tmp/audit_ce_tokens_roundtrip.lancius";
     check(lancius_graph_save_v2(g, path) == 0, "CE_TOKENS graph saves");
@@ -1407,13 +1411,13 @@ static void audit_serialize_new_ops(void) {
                   "CE_TOKENS scalar shape survives");
         }
         if (ll && li) {
-            check(li->runtime_data != NULL, "loaded id input is materialized");
-            if (li->runtime_data) {
-                memcpy(li->runtime_data, ids_data, sizeof(ids_data));
+            check(li->rt->buffer != NULL, "loaded id input is materialized");
+            if (li->rt->buffer) {
+                memcpy(li->rt->buffer, ids_data, sizeof(ids_data));
                 lancius_node* lin = (lancius_node*)ll->inputs[0];
-                check(lin && lin->op == LANCIUS_OP_INPUT && lin->runtime_data != NULL,
+                check(lin && lin->op == LANCIUS_OP_INPUT && lin->rt->buffer != NULL,
                       "loaded logits input is materialized");
-                if (lin && lin->op == LANCIUS_OP_INPUT && lin->runtime_data) {
+                if (lin && lin->op == LANCIUS_OP_INPUT && lin->rt->buffer) {
                     lancius_schedule* s = lancius_ir_schedule(loaded);
                     lancius_arena* a = lancius_arena_create(16 * 1024 * 1024);
                     check(s && a, "loaded graph schedules");
@@ -1422,7 +1426,7 @@ static void audit_serialize_new_ops(void) {
                         lancius_schedule_execute(s, a);
                         check(lancius_get_error() == LANCIUS_ERROR_OK, "loaded graph executes");
                         double want = reference_ce_tokens(logits_data, ids_data, R, C);
-                        check_close(ll->runtime_data[0], want, 1e-13,
+                        check_close(ll->rt->buffer[0], want, 1e-13,
                                     "loaded graph reproduces the loss");
                     }
                     if (s) lancius_schedule_destroy(s);
@@ -1455,8 +1459,8 @@ static void audit_serialize_new_ops(void) {
         lancius_graph_destroy(gb);
     }
 
-    free(logits->runtime_data);
-    free(ids->runtime_data);
+    free(logits->rt->buffer);
+    free(ids->rt->buffer);
     lancius_graph_destroy(g);
 }
 
@@ -1626,14 +1630,14 @@ static void audit_decode_session(void) {
             lancius_arena* arf = lancius_arena_create(32 * 1024 * 1024);
             int ok = 0;
             if (lf && sf && arf) {
-                tf->runtime_data = toks;
-                ewf->runtime_data = emb;
-                vf->runtime_data = &vv[0][0];
-                hf->runtime_data = head;
+                tf->rt->buffer = toks;
+                ewf->rt->buffer = emb;
+                vf->rt->buffer = &vv[0][0];
+                hf->rt->buffer = head;
                 lancius_clear_error();
                 lancius_schedule_execute(sf, arf);
-                if (lancius_get_error() == LANCIUS_ERROR_OK && lf->runtime_data) {
-                    memcpy(full, lf->runtime_data, sizeof(full));
+                if (lancius_get_error() == LANCIUS_ERROR_OK && lf->rt->buffer) {
+                    memcpy(full, lf->rt->buffer, sizeof(full));
                     ok = 1;
                 }
             }
@@ -1658,8 +1662,8 @@ static void audit_decode_session(void) {
         lancius_node* ld = (ad2 && hd) ? lancius_matmul(gd, ad2, hd) : NULL;
         check(ld != NULL, "RoPE decode graph builds");
         if (ld) {
-            ewd->runtime_data = emb;
-            hd->runtime_data = head;
+            ewd->rt->buffer = emb;
+            hd->rt->buffer = head;
             lancius_decode_session* s = lancius_decode_session_create(gd, RS);
             check(s != NULL, "RoPE decode session creates (explicit max_seq)");
             if (s) {
@@ -1668,7 +1672,7 @@ static void audit_decode_session(void) {
                 double worst = 0.0;
                 for (int p = 0; p < RS; p++) {
                     double out[RV];
-                    vd->runtime_data = vv[p];
+                    vd->rt->buffer = vv[p];
                     if (lancius_decode_session_step(s, (uint32_t)toks[p], (size_t)p, out) != 0) { ok = 0; break; }
                     for (int i = 0; i < RV; i++) {
                         double d = fabs(out[i] - full[p * RV + i]);
@@ -1897,8 +1901,8 @@ static void audit_safetensors(void) {
 
         lancius_graph* g = lancius_graph_create();
         lancius_node* n = lancius_input(g, 2, 2);
-        check(lancius_safetensors_bind_node(st, "w64", n) == 0 && n->runtime_data &&
-              n->runtime_data[0] == 1.5 && n->runtime_data[3] == 0.125,
+        check(lancius_safetensors_bind_node(st, "w64", n) == 0 && n->rt->buffer &&
+              n->rt->buffer[0] == 1.5 && n->rt->buffer[3] == 0.125,
               "bind_node copies weights into the graph");
         lancius_node* badn = lancius_input(g, 2, 3);
         lancius_clear_error();
@@ -2030,7 +2034,7 @@ static double loss_grad_max_rel(lancius_graph* g, lancius_node* loss, lancius_no
     for (uint32_t w = 0; w < bwd->wave_count; w++)
         for (uint32_t k = 0; k < bwd->waves[w].node_count; k++) {
             lancius_node* n = bwd->waves[w].nodes[k];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
     lancius_clear_error();
     lancius_schedule_execute(bwd, scratch);
@@ -2039,7 +2043,7 @@ static double loss_grad_max_rel(lancius_graph* g, lancius_node* loss, lancius_no
         lancius_training_graph_destroy(tg);
         return -1.0;
     }
-    double* gp = tg->grad_nodes[param->id] ? tg->grad_nodes[param->id]->runtime_data : NULL;
+    double* gp = tg->grad_nodes[param->id] ? tg->grad_nodes[param->id]->rt->buffer : NULL;
     if (!gp) { lancius_schedule_destroy(bwd); lancius_training_graph_destroy(tg); return -1.0; }
     size_t n = 1;
     for (uint8_t i = 0; i < param->ndim; i++) n *= param->shape[i];
@@ -2051,13 +2055,13 @@ static double loss_grad_max_rel(lancius_graph* g, lancius_node* loss, lancius_no
     const double eps = 1e-6;
     double max_rel = 0.0;
     for (size_t i = 0; i < n; i++) {
-        double orig = param->runtime_data[i];
+        double orig = param->rt->buffer[i];
         double lp = 0.0, lm = 0.0;
-        param->runtime_data[i] = orig + eps;
+        param->rt->buffer[i] = orig + eps;
         if (run_loss(fwd, scratch, loss, &lp) != 0) { max_rel = 1e9; break; }
-        param->runtime_data[i] = orig - eps;
+        param->rt->buffer[i] = orig - eps;
         if (run_loss(fwd, scratch, loss, &lm) != 0) { max_rel = 1e9; break; }
-        param->runtime_data[i] = orig;
+        param->rt->buffer[i] = orig;
         double fd = (lp - lm) / (2.0 * eps);
         double rel = fabs(ag[i] - fd) / (fabs(ag[i]) + fabs(fd) + 1e-10);
         if (rel > max_rel) max_rel = rel;
@@ -2089,14 +2093,14 @@ static void audit_judge_losses(void) {
     check(margin != NULL, "margin ranking builds");
     if (!X || !W || !Y || !Z || !logits || !bce || !margin) { lancius_graph_destroy(g); return; }
 
-    X->runtime_data = (double*)malloc(sizeof(x_data));
-    W->runtime_data = (double*)malloc(sizeof(w_data));
-    Y->runtime_data = (double*)malloc(sizeof(y_data));
-    Z->runtime_data = (double*)malloc(sizeof(z_data));
-    memcpy(X->runtime_data, x_data, sizeof(x_data));
-    memcpy(W->runtime_data, w_data, sizeof(w_data));
-    memcpy(Y->runtime_data, y_data, sizeof(y_data));
-    memcpy(Z->runtime_data, z_data, sizeof(z_data));
+    X->rt->buffer = (double*)malloc(sizeof(x_data));
+    W->rt->buffer = (double*)malloc(sizeof(w_data));
+    Y->rt->buffer = (double*)malloc(sizeof(y_data));
+    Z->rt->buffer = (double*)malloc(sizeof(z_data));
+    memcpy(X->rt->buffer, x_data, sizeof(x_data));
+    memcpy(W->rt->buffer, w_data, sizeof(w_data));
+    memcpy(Y->rt->buffer, y_data, sizeof(y_data));
+    memcpy(Z->rt->buffer, z_data, sizeof(z_data));
 
     lancius_schedule* fwd = lancius_ir_schedule(g);
     lancius_arena* scratch = lancius_arena_create(16 * 1024 * 1024);
@@ -2149,10 +2153,10 @@ static void audit_judge_losses(void) {
 
     lancius_schedule_destroy(fwd);
     lancius_arena_destroy(scratch);
-    free(X->runtime_data);
-    free(W->runtime_data);
-    free(Y->runtime_data);
-    free(Z->runtime_data);
+    free(X->rt->buffer);
+    free(W->rt->buffer);
+    free(Y->rt->buffer);
+    free(Z->rt->buffer);
     lancius_graph_destroy(g);
 
     /* KL rows: closed form per row, then a gradient check. */
@@ -2167,10 +2171,10 @@ static void audit_judge_losses(void) {
         check(kl != NULL && kl->ndim == 2 && kl->shape[0] == KR && kl->shape[1] == 1,
               "KL rows builds [R,1]");
         if (kl) {
-            P->runtime_data = (double*)malloc(sizeof(p_data));
-            Q->runtime_data = (double*)malloc(sizeof(q_data));
-            memcpy(P->runtime_data, p_data, sizeof(p_data));
-            memcpy(Q->runtime_data, q_data, sizeof(q_data));
+            P->rt->buffer = (double*)malloc(sizeof(p_data));
+            Q->rt->buffer = (double*)malloc(sizeof(q_data));
+            memcpy(P->rt->buffer, p_data, sizeof(p_data));
+            memcpy(Q->rt->buffer, q_data, sizeof(q_data));
             lancius_schedule* sk = lancius_ir_schedule(gk);
             lancius_arena* ak = lancius_arena_create(16 * 1024 * 1024);
             check(sk && ak, "KL schedule allocates");
@@ -2195,14 +2199,14 @@ static void audit_judge_losses(void) {
                         double lq = (q_data[r * KC + c] - mq) - log(sq);
                         want += exp(lp) * (lp - lq);
                     }
-                    if (fabs(kl->runtime_data[r] - want) > 1e-13 * (1.0 + fabs(want))) ok = 0;
+                    if (fabs(kl->rt->buffer[r] - want) > 1e-13 * (1.0 + fabs(want))) ok = 0;
                 }
                 check(ok, "KL rows matches sum p (log p - log q)");
             }
             if (sk) lancius_schedule_destroy(sk);
             if (ak) lancius_arena_destroy(ak);
-            free(P->runtime_data);
-            free(Q->runtime_data);
+            free(P->rt->buffer);
+            free(Q->rt->buffer);
         }
         lancius_graph_destroy(gk);
     }
@@ -2223,9 +2227,9 @@ static void audit_judge_losses(void) {
         lancius_node* loss = kl ? lancius_sum(gg, kl) : NULL;
         check(loss != NULL, "KL grad graph builds");
         if (loss) {
-            X->runtime_data = x_data;
-            W->runtime_data = w_data;
-            Q->runtime_data = q2_data;
+            X->rt->buffer = x_data;
+            W->rt->buffer = w_data;
+            Q->rt->buffer = q2_data;
             lancius_schedule* f2 = lancius_ir_schedule(gg);
             lancius_arena* a2 = lancius_arena_create(16 * 1024 * 1024);
             check(f2 && a2, "KL grad schedules allocate");
@@ -2238,6 +2242,64 @@ static void audit_judge_losses(void) {
             if (a2) lancius_arena_destroy(a2);
         }
         lancius_graph_destroy(gg);
+    }
+
+    /* KL rows at extreme finite logits: with softmax-then-log a probability
+     * underflows to 0 and 0 * log(0) is NaN.  The stable log-softmax keeps the
+     * log-probabilities finite, so the row is finite and matches the closed
+     * form computed from the shifted logits. */
+    {
+        enum { KR = 2, KC = 4 };
+        const double p_data[KR * KC] = {0.0, 1000.0, -1000.0, 3.0,
+                                        500.0, 500.0, 499.0, 1.0};
+        const double q_data[KR * KC] = {0.0, -1000.0, 1000.0, 2.0,
+                                        -500.0, 1.0, 0.0, -499.0};
+        lancius_graph* gk = lancius_graph_create();
+        lancius_node* P = lancius_input(gk, KR, KC);
+        lancius_node* Q = lancius_input(gk, KR, KC);
+        lancius_node* kl = (P && Q) ? lancius_kl_rows(gk, P, Q) : NULL;
+        check(kl != NULL && kl->ndim == 2 && kl->shape[0] == KR && kl->shape[1] == 1,
+              "extreme KL rows builds [R,1]");
+        if (kl) {
+            P->rt->buffer = (double*)malloc(sizeof(p_data));
+            Q->rt->buffer = (double*)malloc(sizeof(q_data));
+            memcpy(P->rt->buffer, p_data, sizeof(p_data));
+            memcpy(Q->rt->buffer, q_data, sizeof(q_data));
+            lancius_schedule* sk = lancius_ir_schedule(gk);
+            lancius_arena* ak = lancius_arena_create(16 * 1024 * 1024);
+            check(sk && ak, "extreme KL schedule allocates");
+            if (sk && ak) {
+                double ignored = 0.0;
+                check(run_loss(sk, ak, kl, &ignored) == 0, "extreme KL rows executes");
+                int ok = 1;
+                for (int r = 0; r < KR; r++) {
+                    double mp = -INFINITY, mq = -INFINITY;
+                    for (int c = 0; c < KC; c++) {
+                        if (p_data[r * KC + c] > mp) mp = p_data[r * KC + c];
+                        if (q_data[r * KC + c] > mq) mq = q_data[r * KC + c];
+                    }
+                    double sp = 0.0, sq = 0.0;
+                    for (int c = 0; c < KC; c++) {
+                        sp += exp(p_data[r * KC + c] - mp);
+                        sq += exp(q_data[r * KC + c] - mq);
+                    }
+                    double want = 0.0;
+                    for (int c = 0; c < KC; c++) {
+                        double lp = (p_data[r * KC + c] - mp) - log(sp);
+                        double lq = (q_data[r * KC + c] - mq) - log(sq);
+                        want += exp(lp) * (lp - lq);
+                    }
+                    double got = kl->rt->buffer[r];
+                    if (!isfinite(got) || fabs(got - want) > 1e-9 * (1.0 + fabs(want))) ok = 0;
+                }
+                check(ok, "KL rows finite and exact at a 2000-logit gap");
+            }
+            if (sk) lancius_schedule_destroy(sk);
+            if (ak) lancius_arena_destroy(ak);
+            free(P->rt->buffer);
+            free(Q->rt->buffer);
+        }
+        lancius_graph_destroy(gk);
     }
 
     /* RL objectives (GRPO / PPO-clipped / DPO) against manual formulas. */
@@ -2264,9 +2326,9 @@ static void audit_judge_losses(void) {
         lancius_node* dpo = logits ? lancius_dpo_loss(g, logits, logits, REF, REF, IDC, IDR, 0.1, kIgnore) : NULL;
         check(grpo && ppo && dpo, "RL objectives build");
         if (!grpo || !ppo || !dpo) { lancius_graph_destroy(g); return; }
-        X->runtime_data = x_data; W->runtime_data = w_data; ADV->runtime_data = adv_data;
-        REF->runtime_data = ref_data; OLD->runtime_data = old_nll;
-        IDC->runtime_data = ids_c; IDR->runtime_data = ids_r;
+        X->rt->buffer = x_data; W->rt->buffer = w_data; ADV->rt->buffer = adv_data;
+        REF->rt->buffer = ref_data; OLD->rt->buffer = old_nll;
+        IDC->rt->buffer = ids_c; IDR->rt->buffer = ids_r;
 
         lancius_schedule* fwd = lancius_ir_schedule(g);
         lancius_arena* scratch = lancius_arena_create(16 * 1024 * 1024);
@@ -2378,12 +2440,12 @@ static void audit_judge_losses(void) {
         lancius_node* vl = (V && O && RET) ? lancius_ppo_value_loss(gv, V, O, RET, eps) : NULL;
         check(vl != NULL, "clipped value loss builds");
         if (vl) {
-            V->runtime_data = (double*)malloc(sizeof(vdat));
-            O->runtime_data = (double*)malloc(sizeof(odat));
-            RET->runtime_data = (double*)malloc(sizeof(rdat));
-            memcpy(V->runtime_data, vdat, sizeof(vdat));
-            memcpy(O->runtime_data, odat, sizeof(odat));
-            memcpy(RET->runtime_data, rdat, sizeof(rdat));
+            V->rt->buffer = (double*)malloc(sizeof(vdat));
+            O->rt->buffer = (double*)malloc(sizeof(odat));
+            RET->rt->buffer = (double*)malloc(sizeof(rdat));
+            memcpy(V->rt->buffer, vdat, sizeof(vdat));
+            memcpy(O->rt->buffer, odat, sizeof(odat));
+            memcpy(RET->rt->buffer, rdat, sizeof(rdat));
             lancius_schedule* fv = lancius_ir_schedule(gv);
             lancius_arena* av = lancius_arena_create(16 * 1024 * 1024);
             check(fv && av, "value loss schedule allocates");
@@ -2404,9 +2466,9 @@ static void audit_judge_losses(void) {
             }
             if (fv) lancius_schedule_destroy(fv);
             if (av) lancius_arena_destroy(av);
-            free(V->runtime_data);
-            free(O->runtime_data);
-            free(RET->runtime_data);
+            free(V->rt->buffer);
+            free(O->rt->buffer);
+            free(RET->rt->buffer);
         }
         lancius_graph_destroy(gv);
     }
@@ -2422,10 +2484,10 @@ static void audit_judge_losses(void) {
         lancius_node* pl = (C && RJ) ? lancius_pairwise_reward_loss(gp, C, RJ) : NULL;
         check(pl != NULL, "pairwise reward loss builds");
         if (pl) {
-            C->runtime_data = (double*)malloc(sizeof(cdat));
-            RJ->runtime_data = (double*)malloc(sizeof(rdat));
-            memcpy(C->runtime_data, cdat, sizeof(cdat));
-            memcpy(RJ->runtime_data, rdat, sizeof(rdat));
+            C->rt->buffer = (double*)malloc(sizeof(cdat));
+            RJ->rt->buffer = (double*)malloc(sizeof(rdat));
+            memcpy(C->rt->buffer, cdat, sizeof(cdat));
+            memcpy(RJ->rt->buffer, rdat, sizeof(rdat));
             lancius_schedule* fp = lancius_ir_schedule(gp);
             lancius_arena* ap = lancius_arena_create(16 * 1024 * 1024);
             check(fp && ap, "pairwise reward schedule allocates");
@@ -2443,8 +2505,8 @@ static void audit_judge_losses(void) {
             }
             if (fp) lancius_schedule_destroy(fp);
             if (ap) lancius_arena_destroy(ap);
-            free(C->runtime_data);
-            free(RJ->runtime_data);
+            free(C->rt->buffer);
+            free(RJ->rt->buffer);
         }
         lancius_graph_destroy(gp);
     }
@@ -2843,8 +2905,8 @@ static void clear_activations(lancius_graph* g) {
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* n = g->nodes[i];
         if (n->op == LANCIUS_OP_INPUT || n->op == LANCIUS_OP_CONST || n->op == LANCIUS_OP_NOP) continue;
-        n->runtime_data = NULL;
-        n->runtime_data_f32 = NULL;
+        n->rt->buffer = NULL;
+        n->rt->buffer_f32 = NULL;
     }
 }
 
@@ -2886,13 +2948,13 @@ static void audit_paged_cache(void) {
                 lancius_arena_reset(ar);
                 clear_activations(g);
                 lancius_node_bind_transformer_state(a, c);
-                q->runtime_data = qd[t];
-                k->runtime_data = kd[t];
-                v->runtime_data = vd[t];
+                q->rt->buffer = qd[t];
+                k->rt->buffer = kd[t];
+                v->rt->buffer = vd[t];
                 lancius_clear_error();
                 lancius_schedule_execute(s, ar);
                 if (lancius_get_error() != LANCIUS_ERROR_OK) { parity = 0; break; }
-                memcpy(mode ? out_p : out_c, a->runtime_data, sizeof(out_c));
+                memcpy(mode ? out_p : out_c, a->rt->buffer, sizeof(out_c));
             }
             for (int i = 0; i < H * D; i++) {
                 double d = fabs(out_c[i] - out_p[i]);
@@ -2986,12 +3048,12 @@ static void audit_ce_rows(void) {
     if (!rows || !loss) { lancius_graph_destroy(g); return; }
     check(rows->ndim == 2 && rows->shape[0] == R && rows->shape[1] == 1, "rows output is [R,1]");
 
-    logits->runtime_data = (double*)malloc(sizeof(logits_data));
-    ids->runtime_data = (double*)malloc(sizeof(ids_data));
-    adv->runtime_data = (double*)malloc(sizeof(adv_data));
-    memcpy(logits->runtime_data, logits_data, sizeof(logits_data));
-    memcpy(ids->runtime_data, ids_data, sizeof(ids_data));
-    memcpy(adv->runtime_data, adv_data, sizeof(adv_data));
+    logits->rt->buffer = (double*)malloc(sizeof(logits_data));
+    ids->rt->buffer = (double*)malloc(sizeof(ids_data));
+    adv->rt->buffer = (double*)malloc(sizeof(adv_data));
+    memcpy(logits->rt->buffer, logits_data, sizeof(logits_data));
+    memcpy(ids->rt->buffer, ids_data, sizeof(ids_data));
+    memcpy(adv->rt->buffer, adv_data, sizeof(adv_data));
 
     lancius_schedule* sched = lancius_ir_schedule(g);
     lancius_arena* scratch = lancius_arena_create(16 * 1024 * 1024);
@@ -3001,23 +3063,23 @@ static void audit_ce_rows(void) {
         check(run_loss(sched, scratch, loss, &ignored) == 0, "rows graph executes");
         int rows_ok = 1;
         for (int r = 0; r < R; r++)
-            if (fabs(rows->runtime_data[r] - want_rows[r]) > 1e-13 * (1.0 + fabs(want_rows[r]))) rows_ok = 0;
+            if (fabs(rows->rt->buffer[r] - want_rows[r]) > 1e-13 * (1.0 + fabs(want_rows[r]))) rows_ok = 0;
         check(rows_ok, "per-row NLL matches the closed form (ignored row is 0)");
-        check_close(loss->runtime_data[0], want_loss, 1e-13, "advantage CE matches mean(A * nll)");
+        check_close(loss->rt->buffer[0], want_loss, 1e-13, "advantage CE matches mean(A * nll)");
 
         /* Corrupt ids must fail loud, not skip. */
-        ids->runtime_data[0] = (double)C;
+        ids->rt->buffer[0] = (double)C;
         lancius_clear_error();
         double dummy = 0.0;
         check(run_loss(sched, scratch, loss, &dummy) != 0, "OOV id is an error");
         check(lancius_get_error() == LANCIUS_ERROR_NUMERICAL, "rows OOV error is NUMERICAL");
-        ids->runtime_data[0] = 2.0;
+        ids->rt->buffer[0] = 2.0;
     }
     if (scratch) lancius_arena_destroy(scratch);
     if (sched) lancius_schedule_destroy(sched);
-    free(logits->runtime_data);
-    free(ids->runtime_data);
-    free(adv->runtime_data);
+    free(logits->rt->buffer);
+    free(ids->rt->buffer);
+    free(adv->rt->buffer);
     lancius_graph_destroy(g);
 
     /* v2 round-trip keeps the rows op and its [R,1] shape. */
@@ -3056,12 +3118,12 @@ static void audit_ce_rows(void) {
         lancius_node* l2 = (lg && IDS && ADV) ? lancius_advantage_ce(gg, lg, IDS, ADV, kIgnore) : NULL;
         check(l2 != NULL, "advantage CE grad graph builds");
         if (l2) {
-            X->runtime_data = x_data;
-            W->runtime_data = w_data;
-            IDS->runtime_data = (double*)malloc(sizeof(ids_data));
-            ADV->runtime_data = (double*)malloc(sizeof(adv_data));
-            memcpy(IDS->runtime_data, ids_data, sizeof(ids_data));
-            memcpy(ADV->runtime_data, adv_data, sizeof(adv_data));
+            X->rt->buffer = x_data;
+            W->rt->buffer = w_data;
+            IDS->rt->buffer = (double*)malloc(sizeof(ids_data));
+            ADV->rt->buffer = (double*)malloc(sizeof(adv_data));
+            memcpy(IDS->rt->buffer, ids_data, sizeof(ids_data));
+            memcpy(ADV->rt->buffer, adv_data, sizeof(adv_data));
             lancius_schedule* f2 = lancius_ir_schedule(gg);
             lancius_arena* a2 = lancius_arena_create(16 * 1024 * 1024);
             check(f2 && a2, "advantage CE grad schedules allocate");
@@ -3072,8 +3134,8 @@ static void audit_ce_rows(void) {
             }
             if (f2) lancius_schedule_destroy(f2);
             if (a2) lancius_arena_destroy(a2);
-            free(IDS->runtime_data);
-            free(ADV->runtime_data);
+            free(IDS->rt->buffer);
+            free(ADV->rt->buffer);
         }
         lancius_graph_destroy(gg);
     }

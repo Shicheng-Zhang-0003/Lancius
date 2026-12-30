@@ -156,13 +156,13 @@ int main(void) {
     // not by shape-sniffing (breaks if two params share a shape).
     for(uint32_t i=0; i<tg->graph->node_count; i++) {
         lancius_node* n = tg->graph->nodes[i];
-        if(n->op == LANCIUS_OP_INPUT && n->runtime_data) {
-            if(n->runtime_data == (double *)(void *)x_batch) continue;
-            else if(n->runtime_data == (double *)(void *)y_batch) continue;
-            else if(n->runtime_data == w1) nW1 = n;
-            else if(n->runtime_data == b1_d) nb1 = n;
-            else if(n->runtime_data == w2) nW2 = n;
-            else if(n->runtime_data == b2_d) nb2 = n;
+        if(n->op == LANCIUS_OP_INPUT && n->rt->buffer) {
+            if(n->rt->buffer == (double *)(void *)x_batch) continue;
+            else if(n->rt->buffer == (double *)(void *)y_batch) continue;
+            else if(n->rt->buffer == w1) nW1 = n;
+            else if(n->rt->buffer == b1_d) nb1 = n;
+            else if(n->rt->buffer == w2) nW2 = n;
+            else if(n->rt->buffer == b2_d) nb2 = n;
         }
     }
     // Fallback to shape-sniffing only if identity failed (should not happen)
@@ -170,21 +170,21 @@ int main(void) {
     for(uint32_t i=0; i<tg->graph->node_count; i++) {
         lancius_node* n = tg->graph->nodes[i];
         if(n->op == LANCIUS_OP_INPUT) {
-            if(n->shape[0] == BATCH_SIZE && n->shape[1] == 784) n->runtime_data = x_batch;
-            else if(n->shape[0] == BATCH_SIZE && n->shape[1] == 10) n->runtime_data = y_batch;
-            else if(n->shape[0] == 784 && n->shape[1] == 128) { if(!nW1){ n->runtime_data = w1; nW1 = n; } }
-            else if(n->shape[0] == 1 && n->shape[1] == 128) { if(!nb1){ n->runtime_data = b1_d; nb1 = n; } }
-            else if(n->shape[0] == 128 && n->shape[1] == 10) { if(!nW2){ n->runtime_data = w2; nW2 = n; } }
-            else if(n->shape[0] == 1 && n->shape[1] == 10) { if(!nb2){ n->runtime_data = b2_d; nb2 = n; } }
+            if(n->shape[0] == BATCH_SIZE && n->shape[1] == 784) n->rt->buffer = x_batch;
+            else if(n->shape[0] == BATCH_SIZE && n->shape[1] == 10) n->rt->buffer = y_batch;
+            else if(n->shape[0] == 784 && n->shape[1] == 128) { if(!nW1){ n->rt->buffer = w1; nW1 = n; } }
+            else if(n->shape[0] == 1 && n->shape[1] == 128) { if(!nb1){ n->rt->buffer = b1_d; nb1 = n; } }
+            else if(n->shape[0] == 128 && n->shape[1] == 10) { if(!nW2){ n->rt->buffer = w2; nW2 = n; } }
+            else if(n->shape[0] == 1 && n->shape[1] == 10) { if(!nb2){ n->rt->buffer = b2_d; nb2 = n; } }
         }
     }
     } else {
         // Identity path already bound; ensure x/y bound (they are distinct buffers, bind by shape)
         for(uint32_t i=0; i<tg->graph->node_count; i++) {
             lancius_node* n = tg->graph->nodes[i];
-            if(n->op == LANCIUS_OP_INPUT && !n->runtime_data) {
-                if(n->shape[0] == BATCH_SIZE && n->shape[1] == 784) n->runtime_data = x_batch;
-                else if(n->shape[0] == BATCH_SIZE && n->shape[1] == 10) n->runtime_data = y_batch;
+            if(n->op == LANCIUS_OP_INPUT && !n->rt->buffer) {
+                if(n->shape[0] == BATCH_SIZE && n->shape[1] == 784) n->rt->buffer = x_batch;
+                else if(n->shape[0] == BATCH_SIZE && n->shape[1] == 10) n->rt->buffer = y_batch;
             }
         }
     }
@@ -211,7 +211,7 @@ int main(void) {
             for(uint32_t w=0; w<sched->wave_count; w++) {
                 for(uint32_t k=0; k<sched->waves[w].node_count; k++) {
                     lancius_node* n = sched->waves[w].nodes[k];
-                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
                 }
             }
 
@@ -224,10 +224,10 @@ int main(void) {
             memset(grad_w2, 0, 128*10*sizeof(double)); memset(grad_b2, 0, 1*10*sizeof(double));
             // Extract gradients (Autodiff scales by 1/R = 1/64 via CE-mean, not 1/640)
             /* Despot truth: param handles can be NULL when binding failed (was: deref). */
-            if(nW1 && tg->grad_nodes[nW1->id] && tg->grad_nodes[nW1->id]->runtime_data) memcpy(grad_w1, tg->grad_nodes[nW1->id]->runtime_data, 784*128*sizeof(double));
-            if(nb1 && tg->grad_nodes[nb1->id] && tg->grad_nodes[nb1->id]->runtime_data) memcpy(grad_b1, tg->grad_nodes[nb1->id]->runtime_data, 1*128*sizeof(double));
-            if(nW2 && tg->grad_nodes[nW2->id] && tg->grad_nodes[nW2->id]->runtime_data) memcpy(grad_w2, tg->grad_nodes[nW2->id]->runtime_data, 128*10*sizeof(double));
-            if(nb2 && tg->grad_nodes[nb2->id] && tg->grad_nodes[nb2->id]->runtime_data) memcpy(grad_b2, tg->grad_nodes[nb2->id]->runtime_data, 1*10*sizeof(double));
+            if(nW1 && tg->grad_nodes[nW1->id] && tg->grad_nodes[nW1->id]->rt->buffer) memcpy(grad_w1, tg->grad_nodes[nW1->id]->rt->buffer, 784*128*sizeof(double));
+            if(nb1 && tg->grad_nodes[nb1->id] && tg->grad_nodes[nb1->id]->rt->buffer) memcpy(grad_b1, tg->grad_nodes[nb1->id]->rt->buffer, 1*128*sizeof(double));
+            if(nW2 && tg->grad_nodes[nW2->id] && tg->grad_nodes[nW2->id]->rt->buffer) memcpy(grad_w2, tg->grad_nodes[nW2->id]->rt->buffer, 128*10*sizeof(double));
+            if(nb2 && tg->grad_nodes[nb2->id] && tg->grad_nodes[nb2->id]->rt->buffer) memcpy(grad_b2, tg->grad_nodes[nb2->id]->rt->buffer, 1*10*sizeof(double));
 
             adam_step(w1, grad_w1, m_w1, v_w1, 784*128, LR, 0.9, 0.999, 1e-8, step);
             adam_step(b1_d, grad_b1, m_b1, v_b1, 1*128, LR, 0.9, 0.999, 1e-8, step);
@@ -236,12 +236,12 @@ int main(void) {
 
             /* Despot truth: raw loss is the gate; NaN/explosion aborts now. */
             /* (Also: runtime_data itself can be NULL — was: deref.) */
-            if (!tg->loss_node || !tg->loss_node->runtime_data) {
+            if (!tg->loss_node || !tg->loss_node->rt->buffer) {
                 printf("\n[FATAL] loss node has no data at Epoch %d batch %d! Aborting.\n", ep+1, batches+1);
                 free(indices);
                 return 1;
             }
-            double l_raw = tg->loss_node->runtime_data[0];
+            double l_raw = tg->loss_node->rt->buffer[0];
             if (isnan(l_raw) || l_raw < 0.0 || l_raw > 1000.0) {
                 printf("\n[FATAL] Raw loss diverged (raw=%g) at Epoch %d batch %d! Aborting.\n", l_raw, ep+1, batches+1);
                 free(indices);

@@ -942,7 +942,7 @@ static int cmd_info(int argc, char **argv) {
                 elems, dtype_name((int)n->dtype));
             for (j = 0; j < n->input_count; j++)
                 printf("%s%u", j ? "," : "", n->inputs[j]->id);
-            printf("]%s%s\n", n->runtime_data ? " W" : "", flag);
+            printf("]%s%s\n", n->rt->buffer ? " W" : "", flag);
         }
     }
     lancius_graph_destroy(g);
@@ -1068,7 +1068,7 @@ static int cmd_run(int argc, char **argv) {
     /* feed inputs = INPUT nodes with no bound data (weights are pre-bound) */
     for (k = 0; k < g->node_count && nfeeds < 256; k++) {
         lancius_node *n = g->nodes[k];
-        if (n->op == LANCIUS_OP_INPUT && n->runtime_data == NULL) {
+        if (n->op == LANCIUS_OP_INPUT && n->rt->buffer == NULL) {
             size_t e = 0;
             if (!lancius_node_elements_checked(n, &e) || e == 0) {
                 printf("FAIL: bad feed shape id=%u\n", n->id);
@@ -1218,13 +1218,13 @@ static int cmd_run(int argc, char **argv) {
         for (k = g->node_count; k > 0; k--) {
             lancius_node *n = g->nodes[k - 1];
             if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST &&
-                n->op != LANCIUS_OP_NOP && n->runtime_data) {
+                n->op != LANCIUS_OP_NOP && n->rt->buffer) {
                 out = n;
                 break;
             }
         }
     }
-    if (!out || !out->runtime_data) {
+    if (!out || !out->rt->buffer) {
         int j;
         printf("FAIL: no output buffer (graph did not execute? try lancius info --nodes)\n");
         rc = 1;
@@ -1243,7 +1243,7 @@ static int cmd_run(int argc, char **argv) {
             out->shape[0], out->shape[1], out->shape[2], out->shape[3], e);
         lim = e < (size_t)show ? e : (size_t)show;
         printf("values[0..%zu]:", lim);
-        for (kk = 0; kk < lim; kk++) printf(" %.4f", out->runtime_data[kk]);
+        for (kk = 0; kk < lim; kk++) printf(" %.4f", out->rt->buffer[kk]);
         printf("\n");
         if (out->ndim == 2 && out->shape[1] >= 2) {
             size_t R = out->shape[0], C = out->shape[1];
@@ -1264,9 +1264,9 @@ static int cmd_run(int argc, char **argv) {
                     int t, best = 0;
                     memset(taken, 0, Cscan * sizeof(int));
                     for (c = 1; c < C; c++)
-                        if (out->runtime_data[r * C + c] > out->runtime_data[r * C + (size_t)best]) best = (int)c;
+                        if (out->rt->buffer[r * C + c] > out->rt->buffer[r * C + (size_t)best]) best = (int)c;
                     printf("row %zu: argmax=%d (%.4f) | top%d:", r, best,
-                        out->runtime_data[r * C + (size_t)best], topk);
+                        out->rt->buffer[r * C + (size_t)best], topk);
                     /* Topk display scans Cscan cols (==C unless C huge). */
                     for (t = 0; t < topk && t < (int)Cscan; t++) {
                         int bi = -1;
@@ -1274,7 +1274,7 @@ static int cmd_run(int argc, char **argv) {
                         for (c = 0; c < Cscan; c++) {
                             double v;
                             if (taken[c]) continue;
-                            v = out->runtime_data[r * C + c];
+                            v = out->rt->buffer[r * C + c];
                             if (v > bv) {
                                 bv = v;
                                 bi = (int)c;

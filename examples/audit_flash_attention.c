@@ -126,7 +126,7 @@ static int naive_cross_attention(double* out, const double* q, const double* kv,
 static void clear_activations(lancius_graph* g) {
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* n = g->nodes[i];
-        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
     }
 }
 
@@ -180,7 +180,7 @@ static int audit_masked_attention(void) {
         else {
             double gd[S * H * D];
             for (size_t i = 0; i < S * H * D; i++) gd[i] = 0.5 + 0.01 * (double)i;
-            Q->runtime_data = q; K->runtime_data = k; V->runtime_data = v; M->runtime_data = mask; G->runtime_data = gd;
+            Q->rt->buffer = q; K->rt->buffer = k; V->rt->buffer = v; M->rt->buffer = mask; G->rt->buffer = gd;
             lancius_schedule* fwd = lancius_ir_schedule(g);
             lancius_arena* ar = lancius_arena_create(16 * 1024 * 1024);
             lancius_training_graph* tg = lancius_ir_autodiff(g, loss);
@@ -190,7 +190,7 @@ static int audit_masked_attention(void) {
                 for (uint32_t w = 0; w < bwd->wave_count; w++)
                     for (uint32_t i = 0; i < bwd->waves[w].node_count; i++) {
                         lancius_node* n = bwd->waves[w].nodes[i];
-                        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
                     }
                 lancius_clear_error();
                 lancius_schedule_execute(bwd, ar);
@@ -199,7 +199,7 @@ static int audit_masked_attention(void) {
                     lancius_node* qn = tg->grad_nodes[Q->id];
                     lancius_node* kn = tg->grad_nodes[K->id];
                     lancius_node* vn = tg->grad_nodes[V->id];
-                    double* ptrs[3] = {qn ? qn->runtime_data : NULL, kn ? kn->runtime_data : NULL, vn ? vn->runtime_data : NULL};
+                    double* ptrs[3] = {qn ? qn->rt->buffer : NULL, kn ? kn->rt->buffer : NULL, vn ? vn->rt->buffer : NULL};
                     double* srcs[3] = {q, k, v};
                     const double eps = 1e-6;
                     double worst = 0.0;
@@ -213,13 +213,13 @@ static int audit_masked_attention(void) {
                             clear_activations(g);
                             lancius_clear_error();
                             lancius_schedule_execute(fwd, ar);
-                            lp = (lancius_get_error() == LANCIUS_ERROR_OK && loss->runtime_data) ? loss->runtime_data[0] : NAN;
+                            lp = (lancius_get_error() == LANCIUS_ERROR_OK && loss->rt->buffer) ? loss->rt->buffer[0] : NAN;
                             lancius_arena_reset(ar);
                             srcs[t][i] = orig - eps;
                             clear_activations(g);
                             lancius_clear_error();
                             lancius_schedule_execute(fwd, ar);
-                            lm = (lancius_get_error() == LANCIUS_ERROR_OK && loss->runtime_data) ? loss->runtime_data[0] : NAN;
+                            lm = (lancius_get_error() == LANCIUS_ERROR_OK && loss->rt->buffer) ? loss->rt->buffer[0] : NAN;
                             lancius_arena_reset(ar);
                             srcs[t][i] = orig;
                             double fd = (lp - lm) / (2.0 * eps);
@@ -251,10 +251,10 @@ static int audit_masked_attention(void) {
         double qd[H * CD], kd[H * CD], vd[H * CD], md[1];
         for (int i = 0; i < H * CD; i++) { qd[i] = 0.1 * i; kd[i] = -0.05 * i; vd[i] = 0.2 - 0.01 * i; }
         md[0] = 0.0;
-        if (q2) q2->runtime_data = qd;
-        if (k2) k2->runtime_data = kd;
-        if (v2) v2->runtime_data = vd;
-        if (m2) m2->runtime_data = md;
+        if (q2) q2->rt->buffer = qd;
+        if (k2) k2->rt->buffer = kd;
+        if (v2) v2->rt->buffer = vd;
+        if (m2) m2->rt->buffer = md;
         if (!a2 || !cache) { printf("  ❌ cache rejection graph builds\n"); fails++; }
         else {
             lancius_node_bind_transformer_state(a2, cache);
@@ -327,16 +327,16 @@ static int audit_masked_attention(void) {
             printf("  ❌ cross-attention graph builds\n");
             fails++;
         } else {
-            xq->runtime_data = cq;
-            xkv->runtime_data = ckv;
-            xm->runtime_data = cmask;
+            xq->rt->buffer = cq;
+            xkv->rt->buffer = ckv;
+            xm->rt->buffer = cmask;
             lancius_clear_error();
             lancius_schedule_execute(xs, xar);
             if (lancius_get_error() != LANCIUS_ERROR_OK) {
                 printf("  ❌ cross-attention executes (%s)\n", lancius_error_string(lancius_get_error()));
                 fails++;
             } else {
-                memcpy(cgot, xa->runtime_data, sizeof(cgot));
+                memcpy(cgot, xa->rt->buffer, sizeof(cgot));
                 double worst = 0.0;
                 for (size_t i = 0; i < CTQ * CH * CD; i++) {
                     double dd = fabs(cref[i] - cgot[i]);

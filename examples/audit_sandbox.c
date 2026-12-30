@@ -53,11 +53,11 @@ int main(void) {
         size_t n = 4;
         double *d = (double*)calloc(n, sizeof(double));
         d[0] = NAN;
-        a->runtime_data = d;
+        a->rt->buffer = d;
         lancius_node_bind_external(a, d);
         CHECK(lancius_sandbox_check_weights(g) != 0, "abstain on NaN weights");
         free(d);
-        a->runtime_data = NULL;
+        a->rt->buffer = NULL;
         lancius_graph_destroy(g);
         lancius_clear_error();
     }
@@ -71,12 +71,12 @@ int main(void) {
         lancius_schedule *s1 = lancius_ir_schedule(g);
         lancius_arena *ar1 = lancius_arena_create(1024*1024);
         lancius_schedule_execute(s1, ar1);
-        double out1[4]; memcpy(out1, b->runtime_data, sizeof(out1));
+        double out1[4]; memcpy(out1, b->rt->buffer, sizeof(out1));
         /* reset and rerun */
-        b->runtime_data = NULL;
+        b->rt->buffer = NULL;
         lancius_arena_reset(ar1);
         lancius_schedule_execute(s1, ar1);
-        double out2[4]; memcpy(out2, b->runtime_data, sizeof(out2));
+        double out2[4]; memcpy(out2, b->rt->buffer, sizeof(out2));
         CHECK(memcmp(out1, out2, sizeof(out1)) == 0, "replay bit-identical");
         CHECK(out1[0]==1.0 && out1[1]==0.0 && out1[2]==3.0 && out1[3]==0.0, "relu values");
         lancius_schedule_destroy(s1);

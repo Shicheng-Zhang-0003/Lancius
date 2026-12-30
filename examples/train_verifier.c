@@ -256,14 +256,14 @@ static double step_model(model* m){
     }
     lancius_clear_error();
     /* FIX 4: read the loss every step (old drivers printed "-"). */
-    double loss = TG->loss_node->runtime_data[0];
+    double loss = TG->loss_node->rt->buffer[0];
     if (!isfinite(loss)) {
         fprintf(stderr, "FATAL: non-finite loss at step %zu\n", g_step);
         exit(2);
     }
     #define HG(dst,node,cnt) do{ lancius_node* g_=TG->grad_nodes[(node)->id]; \
-        if(!g_||!g_->runtime_data){ fprintf(stderr,"FATAL: missing grad\n"); exit(2);} \
-        memcpy((dst),g_->runtime_data,(cnt)*sizeof(double)); }while(0)
+        if(!g_||!g_->rt->buffer){ fprintf(stderr,"FATAL: missing grad\n"); exit(2);} \
+        memcpy((dst),g_->rt->buffer,(cnt)*sizeof(double)); }while(0)
     HG(m->gW1,NW1,FEAT*H1); HG(m->gb1,NB1,H1);
     HG(m->gW2,NW2,H1*H2);   HG(m->gb2,NB2,H2);
     HG(m->gW3,NW3,H2*NCLASS); HG(m->gb3,NB3,NCLASS);
@@ -508,7 +508,7 @@ static int verify_lancius(const char* path, const model* m,
     lancius_node* out = NULL;
     for (uint32_t i = 0; i < g->node_count && !out; i++) {
         lancius_node* nd = g->nodes[i];
-        if (!nd || !nd->runtime_data || nd->ndim != 2) continue;
+        if (!nd || !nd->rt->buffer || nd->ndim != 2) continue;
         if (nd->op == LANCIUS_OP_INPUT || nd->op == LANCIUS_OP_CONST) continue;
         if (nd->shape[0] != n || nd->shape[1] != NCLASS) continue;
         int consumed = 0;
@@ -528,7 +528,7 @@ static int verify_lancius(const char* path, const model* m,
     if (!ref) { fprintf(stderr, "oom verify\n"); return -1; }
     fwd_logits(m, X, n, ref);
     for (size_t i = 0; i < n*NCLASS; i++) {
-        double d = fabs(ref[i] - out->runtime_data[i]);
+        double d = fabs(ref[i] - out->rt->buffer[i]);
         if (d > worst) worst = d;
     }
     free(ref);
@@ -571,9 +571,9 @@ static void gradcheck(void){
     lancius_clear_error();
     double* GW=(double *)(void *)xcalloc(H1*H2,8,"gcGW");
     lancius_node* gn = TG->grad_nodes[NW2->id];
-    if(!gn||!gn->runtime_data) die("gc grad");
-    memcpy(GW, gn->runtime_data, H1*H2*8);
-    double loss_gc = TG->loss_node->runtime_data[0];
+    if(!gn||!gn->rt->buffer) die("gc grad");
+    memcpy(GW, gn->rt->buffer, H1*H2*8);
+    double loss_gc = TG->loss_node->rt->buffer[0];
     tgraph_free();
     lancius_arena_destroy(ARENA); ARENA=NULL;
 

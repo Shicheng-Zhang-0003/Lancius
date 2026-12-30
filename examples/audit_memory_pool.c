@@ -50,8 +50,8 @@ int main(void) {
 
             // Assign dummy input data
             lancius_node* in_node = g->nodes[0];
-            in_node->runtime_data = (double*)malloc(in_node->shape[0] * in_node->shape[1] * sizeof(double));
-            for(size_t k=0; k<in_node->shape[0]*in_node->shape[1]; k++) in_node->runtime_data[k] = -5.0;
+            in_node->rt->buffer = (double*)malloc(in_node->shape[0] * in_node->shape[1] * sizeof(double));
+            for(size_t k=0; k<in_node->shape[0]*in_node->shape[1]; k++) in_node->rt->buffer[k] = -5.0;
 
             // Execute! (Passing NULL for scratch arena forces it to use the pool)
             lancius_schedule_execute(sched, NULL);
@@ -60,13 +60,13 @@ int main(void) {
             lancius_node* out_node = g->nodes[g->node_count - 1];
             int pass = 1;
             for(size_t k=0; k<10; k++) {
-                if (out_node->runtime_data[k] != 0.0) { pass = 0; break; }
+                if (out_node->rt->buffer[k] != 0.0) { pass = 0; break; }
             }
             if (pass) { printf("  ✅ POOLED EXECUTION VERIFIED: Math is correct, zero segfaults!\n"); overall_pass = 1; }
             else printf("  ❌ POOLED EXECUTION FAILED: Math corruption detected.\n");
 
             free(flat_buffer);
-            free(in_node->runtime_data);
+            free(in_node->rt->buffer);
         } else {
             printf("  ❌ FAILED: flat buffer OOM.\n");
         }

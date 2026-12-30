@@ -173,7 +173,7 @@ static int run_backward(lancius_training_graph* tg, lancius_arena* ar) {
     for (uint32_t w = 0; w < s->wave_count; w++)
         for (uint32_t i = 0; i < s->waves[w].node_count; i++) {
             lancius_node* n = s->waves[w].nodes[i];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->runtime_data = NULL; n->runtime_data_f32 = NULL; }
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->rt->buffer = NULL; n->rt->buffer_f32 = NULL; }
         }
     lancius_clear_error();
     lancius_schedule_execute(s, ar);
@@ -219,9 +219,9 @@ static void audit_train_respecialize(void) {
         check(ar != NULL, "training arena allocates");
         if (ar) {
             int ra = run_backward(tgA, ar);
-            double lossA = ra == 0 && tgA->loss_node->runtime_data ? tgA->loss_node->runtime_data[0] : NAN;
+            double lossA = ra == 0 && tgA->loss_node->rt->buffer ? tgA->loss_node->rt->buffer[0] : NAN;
             int rc = run_backward(tgC, ar);
-            double lossC = rc == 0 && tgC->loss_node->runtime_data ? tgC->loss_node->runtime_data[0] : NAN;
+            double lossC = rc == 0 && tgC->loss_node->rt->buffer ? tgC->loss_node->rt->buffer[0] : NAN;
             check(ra == 0 && rc == 0, "both training graphs execute");
             check(lossA == lossC, "respecialized loss is bit-identical");
             int grads = 1;
@@ -231,12 +231,12 @@ static void audit_train_respecialize(void) {
                 lancius_node* gc = tgC->grad_nodes[C.inputs[i]->id];
                 /* Integer id inputs carry no gradient in either graph. */
                 if (!ga && !gc) continue;
-                if (!ga || !gc || !ga->runtime_data || !gc->runtime_data) { grads = 0; continue; }
+                if (!ga || !gc || !ga->rt->buffer || !gc->rt->buffer) { grads = 0; continue; }
                 size_t ne = 0;
                 (void)lancius_node_elements_checked(A.inputs[i], &ne);
                 if (ne == 0) { grads = 0; continue; }
                 for (size_t k = 0; k < ne; k++) {
-                    double a = ga->runtime_data[k], c = gc->runtime_data[k];
+                    double a = ga->rt->buffer[k], c = gc->rt->buffer[k];
                     double rel = fabs(a - c) / (fabs(a) + fabs(c) + 1e-30);
                     if (rel > worst_grad) worst_grad = rel;
                 }
@@ -264,17 +264,17 @@ static int fill_graph_inputs(built_t* b) {
         lancius_node* n = b->inputs[i];
         size_t elems = 0;
         if (!lancius_node_elements_checked(n, &elems) || elems == 0) return -1;
-        n->runtime_data = (double*)malloc(elems * sizeof(double));
-        if (!n->runtime_data) return -1;
+        n->rt->buffer = (double*)malloc(elems * sizeof(double));
+        if (!n->rt->buffer) return -1;
         /* Small integers: valid token ids for CE, harmless elsewhere. */
         for (size_t k = 0; k < elems; k++)
-            n->runtime_data[k] = (double)((k + i * 3) % 8);
+            n->rt->buffer[k] = (double)((k + i * 3) % 8);
     }
     return 0;
 }
 
 static void free_graph_inputs(built_t* b) {
-    for (size_t i = 0; i < b->n_inputs; i++) { free(b->inputs[i]->runtime_data); b->inputs[i]->runtime_data = NULL; }
+    for (size_t i = 0; i < b->n_inputs; i++) { free(b->inputs[i]->rt->buffer); b->inputs[i]->rt->buffer = NULL; }
 }
 
 static int run_graph(built_t* b, double** out_data) {
@@ -284,17 +284,17 @@ static int run_graph(built_t* b, double** out_data) {
     for (uint32_t w = 0; w < s->wave_count; w++)
         for (uint32_t i = 0; i < s->waves[w].node_count; i++) {
             lancius_node* n = s->waves[w].nodes[i];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->runtime_data = NULL; n->runtime_data_f32 = NULL; }
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->rt->buffer = NULL; n->rt->buffer_f32 = NULL; }
         }
     lancius_clear_error();
     lancius_schedule_execute(s, ar);
-    int ok = lancius_get_error() == LANCIUS_ERROR_OK && b->out->runtime_data != NULL;
+    int ok = lancius_get_error() == LANCIUS_ERROR_OK && b->out->rt->buffer != NULL;
     size_t elems = 0;
     if (ok && (!lancius_node_elements_checked(b->out, &elems) || elems == 0)) ok = 0;
     if (ok) {
         *out_data = (double*)malloc(elems * sizeof(double));
         if (!*out_data) ok = 0;
-        else memcpy(*out_data, b->out->runtime_data, elems * sizeof(double));
+        else memcpy(*out_data, b->out->rt->buffer, elems * sizeof(double));
     }
     lancius_schedule_destroy(s);
     lancius_arena_destroy(ar);
@@ -404,7 +404,7 @@ static void audit_shape_cache(void) {
                 for (uint32_t w = 0; w < sched->wave_count; w++)
                     for (uint32_t i = 0; i < sched->waves[w].node_count; i++) {
                         lancius_node* n = sched->waves[w].nodes[i];
-                        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->runtime_data = NULL; n->runtime_data_f32 = NULL; }
+                        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->rt->buffer = NULL; n->rt->buffer_f32 = NULL; }
                     }
                 lancius_clear_error();
                 lancius_schedule_execute_static(sched, pool);
@@ -419,8 +419,8 @@ static void audit_shape_cache(void) {
                         size_t ne = 0;
                         (void)lancius_node_elements_checked(a.out, &ne);
                         check(lancius_get_error() == LANCIUS_ERROR_OK &&
-                              a.out->runtime_data && b.out->runtime_data &&
-                              memcmp(a.out->runtime_data, b.out->runtime_data, ne * sizeof(double)) == 0,
+                              a.out->rt->buffer && b.out->rt->buffer &&
+                              memcmp(a.out->rt->buffer, b.out->rt->buffer, ne * sizeof(double)) == 0,
                               "static cached-plan output is bit-identical to a fresh build");
                     }
                     if (sb2) lancius_schedule_destroy(sb2);

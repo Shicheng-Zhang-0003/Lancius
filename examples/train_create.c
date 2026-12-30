@@ -335,11 +335,11 @@ static double step_model(model* m){
                 lancius_error_string(lancius_get_error())); exit(2);
     }
     lancius_clear_error();
-    double loss = TG->loss_node->runtime_data[0];
+    double loss = TG->loss_node->rt->buffer[0];
     if (!isfinite(loss)) { fprintf(stderr, "FATAL: non-finite loss at step %zu\n", g_step); exit(2); }
 #define HG(dst,node,cnt) do{ lancius_node* g_=TG->grad_nodes[(node)->id]; \
-    if(!g_||!g_->runtime_data){ fprintf(stderr,"FATAL: missing grad\n"); exit(2);} \
-    memcpy((dst),g_->runtime_data,(cnt)*sizeof(double)); }while(0)
+    if(!g_||!g_->rt->buffer){ fprintf(stderr,"FATAL: missing grad\n"); exit(2);} \
+    memcpy((dst),g_->rt->buffer,(cnt)*sizeof(double)); }while(0)
     HG(m->gW1,NW1,IN*H1); HG(m->gb1,NB1,H1);
     HG(m->gW2,NW2,H1*H2); HG(m->gb2,NB2,H2);
     HG(m->gW3,NW3,H2*OUT); HG(m->gb3,NB3,OUT);
@@ -767,7 +767,7 @@ static int verify_lancius(const char* path, const model* m,
     lancius_node* out = NULL;
     for (uint32_t i = 0; i < g->node_count && !out; i++) {
         lancius_node* nd = g->nodes[i];
-        if (!nd || !nd->runtime_data || nd->ndim != 2) continue;
+        if (!nd || !nd->rt->buffer || nd->ndim != 2) continue;
         if (nd->op == LANCIUS_OP_INPUT || nd->op == LANCIUS_OP_CONST) continue;
         if (nd->shape[0] != n || nd->shape[1] != OUT) continue;
         int consumed = 0;
@@ -797,7 +797,7 @@ static int verify_lancius(const char* path, const model* m,
     double worst = 0.0, worst_rel = 0.0;
     for (size_t i = 0; i < n*OUT; i++) {
         double r = activate_out(ref[i])*sdY[i%OUT] + muY[i%OUT];
-        double d = fabs(r - out->runtime_data[i]);
+        double d = fabs(r - out->rt->buffer[i]);
         double rel = d / (1.0 + fabs(r));
         if (d > worst) worst = d;
         if (rel > worst_rel) worst_rel = rel;

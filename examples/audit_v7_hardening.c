@@ -75,7 +75,7 @@ static double san_loss(const double* X, const double* W, size_t R, size_t C, uin
     lancius_node* sm = lancius_sum(g, rd);
     lancius_schedule* sc = lancius_ir_schedule(g);
     lancius_schedule_execute(sc, ar);
-    double v = (sm && sm->runtime_data) ? sm->runtime_data[0] : NAN;
+    double v = (sm && sm->rt->buffer) ? sm->rt->buffer[0] : NAN;
     lancius_schedule_destroy(sc);
     lancius_arena_destroy(ar);
     lancius_graph_destroy(g);
@@ -107,10 +107,10 @@ static void h1_sticky_error_contract(void) {
         CHECK(s != NULL, "H1 sum_axis_nd scheduled");
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK,
               "H1 sum_axis_nd leaves sticky error at OK");
-        CHECK(o && o->runtime_data, "H1 sum_axis_nd produced output");
-        if (o && o->runtime_data) {
-            CHECK(fabs(o->runtime_data[0] - 45.0) < 1e-12, "H1 sum_axis_nd value [0]==45");
-            CHECK(fabs(o->runtime_data[3] - 60.0) < 1e-12, "H1 sum_axis_nd value [3]==60");
+        CHECK(o && o->rt->buffer, "H1 sum_axis_nd produced output");
+        if (o && o->rt->buffer) {
+            CHECK(fabs(o->rt->buffer[0] - 45.0) < 1e-12, "H1 sum_axis_nd value [0]==45");
+            CHECK(fabs(o->rt->buffer[3] - 60.0) < 1e-12, "H1 sum_axis_nd value [3]==60");
         }
         done(s, g);
     }
@@ -135,7 +135,7 @@ static void h1_sticky_error_contract(void) {
             CHECK(s != NULL, "H1 sum_axis_nd scheduled (rank sweep)");
             CHECK(lancius_get_error() == LANCIUS_ERROR_OK,
                   "H1 sum_axis_nd sticky error OK (rank sweep)");
-            CHECK(o && o->runtime_data, "H1 sum_axis_nd output present (rank sweep)");
+            CHECK(o && o->rt->buffer, "H1 sum_axis_nd output present (rank sweep)");
             done(s, g); free(x);
         }
     }
@@ -197,10 +197,10 @@ static void h1_sticky_error_contract(void) {
                   "H1 backward through SUM_AXIS_ND leaves sticky error OK");
             lancius_node* gw = tg->grad_nodes[wn->id];
             lancius_node* gx = tg->grad_nodes[xn->id];
-            CHECK(gw && gw->runtime_data, "H1 SUM_AXIS_ND produced dW");
-            CHECK(gx && gx->runtime_data, "H1 SUM_AXIS_ND produced dX");
-            if (gw && gw->runtime_data) memcpy(gW, gw->runtime_data, C*C*sizeof(double));
-            if (gx && gx->runtime_data) memcpy(gX, gx->runtime_data, R*C*sizeof(double));
+            CHECK(gw && gw->rt->buffer, "H1 SUM_AXIS_ND produced dW");
+            CHECK(gx && gx->rt->buffer, "H1 SUM_AXIS_ND produced dX");
+            if (gw && gw->rt->buffer) memcpy(gW, gw->rt->buffer, C*C*sizeof(double));
+            if (gx && gx->rt->buffer) memcpy(gX, gx->rt->buffer, R*C*sizeof(double));
             lancius_schedule_destroy(bs);
             lancius_training_graph_destroy(tg);
             lancius_arena_reset(scratch);
@@ -251,17 +251,17 @@ static void h2_softmax_stability(void) {
         CHECK(s != NULL, "H2 huge-logit softmax scheduled");
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK,
               "H2 huge logits do not overflow (max-subtracted)");
-        CHECK(o && o->runtime_data, "H2 huge-logit softmax produced output");
-        if (o && o->runtime_data) {
+        CHECK(o && o->rt->buffer, "H2 huge-logit softmax produced output");
+        if (o && o->rt->buffer) {
             double sum = 0.0; int finite = 1;
             for (size_t i = 0; i < R*C; i++) {
-                if (!isfinite(o->runtime_data[i])) finite = 0;
-                sum += o->runtime_data[i];
+                if (!isfinite(o->rt->buffer[i])) finite = 0;
+                sum += o->rt->buffer[i];
             }
             CHECK(finite, "H2 all softmax outputs finite at |z|=1e5");
             CHECK(fabs(sum - (double)(R)) < 1e-12, "H2 huge-logit softmax rows sum to 1");
             /* the largest logit must dominate */
-            CHECK(o->runtime_data[0] > 0.5, "H2 argmax mass > 0.5 at z=1e5");
+            CHECK(o->rt->buffer[0] > 0.5, "H2 argmax mass > 0.5 at z=1e5");
         }
         done(s, g); free(z);
     }
@@ -282,15 +282,15 @@ static void h2_softmax_stability(void) {
         lancius_clear_error();
         lancius_schedule* s = run(g);
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H2 CE at |z|=900 is clean");
-        CHECK(ce && ce->runtime_data && isfinite(ce->runtime_data[0]),
+        CHECK(ce && ce->rt->buffer && isfinite(ce->rt->buffer[0]),
               "H2 CE at |z|=900 stays finite");
         /* Row 0: the label IS the argmax, so its CE contribution is 0.
          * Row 1: logsumexp(-900,-800,-700) = -700, label index 1 has logit
          * -800, so the contribution is -700 - (-800) = 100.
          * Mean over 2 rows = 50. Computed with the max-subtraction, so this
          * is finite even though exp(-900) underflows on its own. */
-        if (ce && ce->runtime_data && isfinite(ce->runtime_data[0]))
-            CHECK(fabs(ce->runtime_data[0] - 50.0) < 1e-9,
+        if (ce && ce->rt->buffer && isfinite(ce->rt->buffer[0]))
+            CHECK(fabs(ce->rt->buffer[0] - 50.0) < 1e-9,
                   "H2 CE at |z|=900 equals (0 + 100)/2 == 50");
         done(s, g); free(z); free(y);
     }
@@ -315,9 +315,9 @@ static void h2_softmax_stability(void) {
         lancius_clear_error();
         lancius_schedule* s = run(g);
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H2 attention at large logits clean");
-        if (o && o->runtime_data) {
+        if (o && o->rt->buffer) {
             int finite = 1;
-            for (size_t i = 0; i < n; i++) if (!isfinite(o->runtime_data[i])) finite = 0;
+            for (size_t i = 0; i < n; i++) if (!isfinite(o->rt->buffer[i])) finite = 0;
             CHECK(finite, "H2 attention outputs finite at large logits");
         }
         done(s, g); free(q); free(k); free(v);
@@ -480,21 +480,21 @@ static void h5_quantizer_exactness(void) {
 
         lancius_graph* g = lancius_graph_create();
         lancius_node* wn = lancius_input_4d(g, C_out, C_in, Kh, Kw);
-        wn->runtime_data = (double *)(void *)malloc(n*sizeof(double));
-        memcpy(wn->runtime_data, w, n*sizeof(double));
-        lancius_node_bind_owned_heap(wn, wn->runtime_data);
+        wn->rt->buffer = (double *)(void *)malloc(n*sizeof(double));
+        memcpy(wn->rt->buffer, w, n*sizeof(double));
+        lancius_node_bind_owned_heap(wn, wn->rt->buffer);
         lancius_clear_error();
         lancius_quantize_graph(g);
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H5 per-tensor quantize clean");
         CHECK(wn->dtype == LANCIUS_DTYPE_INT8, "H5 node became INT8");
         CHECK(fabs(wn->scale - maxabs / 127.0) < 1e-15,
               "H5 per-tensor scale == max|w|/127 exactly");
-        CHECK(wn->runtime_data_int8 != NULL, "H5 INT8 buffer present");
+        CHECK(wn->rt->buffer_int8 != NULL, "H5 INT8 buffer present");
         /* saturation is symmetric: +127 reachable, -127 reachable */
         int saw_pos = 0, saw_neg = 0;
         for (size_t i = 0; i < n; i++) {
-            if (wn->runtime_data_int8[i] == 127) saw_pos = 1;
-            if (wn->runtime_data_int8[i] == -127) saw_neg = 1;
+            if (wn->rt->buffer_int8[i] == 127) saw_pos = 1;
+            if (wn->rt->buffer_int8[i] == -127) saw_neg = 1;
         }
         CHECK(saw_pos, "H5 +127 saturation reachable");
         CHECK(saw_neg, "H5 -127 saturation reachable");
@@ -504,9 +504,9 @@ static void h5_quantizer_exactness(void) {
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H5 dequantize clean");
         CHECK(wn->dtype == LANCIUS_DTYPE_FP64, "H5 node returned to FP64");
         double worst = 0.0;
-        if (wn->runtime_data) {
+        if (wn->rt->buffer) {
             for (size_t i = 0; i < n; i++) {
-                double e = fabs(wn->runtime_data[i] - w[i]);
+                double e = fabs(wn->rt->buffer[i] - w[i]);
                 if (e > worst) worst = e;
             }
         }
@@ -527,9 +527,9 @@ static void h5_quantizer_exactness(void) {
 
         lancius_graph* g = lancius_graph_create();
         lancius_node* wn = lancius_input_4d(g, C_out, C_in, Kh, Kw);
-        wn->runtime_data = (double *)(void *)malloc(n*sizeof(double));
-        memcpy(wn->runtime_data, w, n*sizeof(double));
-        lancius_node_bind_owned_heap(wn, wn->runtime_data);
+        wn->rt->buffer = (double *)(void *)malloc(n*sizeof(double));
+        memcpy(wn->rt->buffer, w, n*sizeof(double));
+        lancius_node_bind_owned_heap(wn, wn->rt->buffer);
         lancius_clear_error();
         lancius_quantize_graph_per_channel(g);
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H5 per-channel quantize clean");
@@ -549,9 +549,9 @@ static void h5_quantizer_exactness(void) {
         lancius_dequantize_graph(g);
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H5 per-channel dequantize clean");
         double worst = 0.0;
-        if (wn->runtime_data) {
+        if (wn->rt->buffer) {
             for (size_t i = 0; i < n; i++) {
-                double e = fabs(wn->runtime_data[i] - w[i]);
+                double e = fabs(wn->rt->buffer[i] - w[i]);
                 if (e > worst) worst = e;
             }
         }
@@ -566,14 +566,38 @@ static void h5_quantizer_exactness(void) {
         lancius_graph_destroy(g); free(w);
     }
 
+    /* exact halves round to the even integer (TFLite roundWithTiesToEven).
+     * max|w| = 127 makes scale exactly 1.0, so x/scale is the exact tie. */
+    {
+        const double w[8] = {0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 127.0, -127.0};
+        const int want[8] = {0, 2, 2, 0, -2, -2, 127, -127};
+        lancius_graph* g = lancius_graph_create();
+        lancius_node* wn = lancius_input_4d(g, 1, 1, 2, 4);
+        wn->rt->buffer = (double *)(void *)malloc(sizeof(w));
+        memcpy(wn->rt->buffer, w, sizeof(w));
+        lancius_node_bind_owned_heap(wn, wn->rt->buffer);
+        lancius_clear_error();
+        lancius_quantize_graph(g);
+        CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H5 ties quantize clean");
+        CHECK(wn->scale == 1.0 && wn->rt->buffer_int8 != NULL,
+              "H5 ties: scale is exactly 1.0");
+        if (wn->rt->buffer_int8) {
+            int ok = 1;
+            for (int i = 0; i < 8; i++)
+                if (wn->rt->buffer_int8[i] != want[i]) ok = 0;
+            CHECK(ok, "H5 exact halves round to even (rint)");
+        }
+        lancius_graph_destroy(g);
+    }
+
     /* all-zero weights stay FP64 (scale would be 0) */
     {
         size_t C_out = 2, C_in = 1, Kh = 2, Kw = 2;
         size_t n = C_out*C_in*Kh*Kw;
         lancius_graph* g = lancius_graph_create();
         lancius_node* wn = lancius_input_4d(g, C_out, C_in, Kh, Kw);
-        wn->runtime_data = (double *)(void *)calloc(n, sizeof(double));
-        lancius_node_bind_owned_heap(wn, wn->runtime_data);
+        wn->rt->buffer = (double *)(void *)calloc(n, sizeof(double));
+        lancius_node_bind_owned_heap(wn, wn->rt->buffer);
         lancius_clear_error();
         lancius_quantize_graph(g);
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H5 all-zero quantize clean");
@@ -607,7 +631,7 @@ static void h6_fusion_shape_guard(void) {
         lancius_clear_error();
         lancius_schedule* s = run(g);
         double* sep = (double *)(void *)malloc(N*Cout*Hout*Wout*sizeof(double));
-        memcpy(sep, r->runtime_data, N*Cout*Hout*Wout*sizeof(double));
+        memcpy(sep, r->rt->buffer, N*Cout*Hout*Wout*sizeof(double));
         lancius_schedule_destroy(s);
         lancius_arena_reset(scratch);
 
@@ -617,10 +641,10 @@ static void h6_fusion_shape_guard(void) {
         lancius_clear_error();
         lancius_schedule* s2 = run(g);
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H6 fused graph executes clean");
-        if (r->runtime_data) {
+        if (r->rt->buffer) {
             double worst = 0.0;
             for (size_t i = 0; i < N*Cout*Hout*Wout; i++) {
-                double e = fabs(r->runtime_data[i] - sep[i]);
+                double e = fabs(r->rt->buffer[i] - sep[i]);
                 if (e > worst) worst = e;
             }
             CHECK(worst == 0.0, "H6 fused output is bit-identical to conv->relu");
@@ -736,16 +760,16 @@ static void h7_op_table_no_wired_half(void) {
         CHECK(s != NULL, "H7 combined graph scheduled");
         CHECK(lancius_get_error() == LANCIUS_ERROR_OK,
               "H7 combined graph leaves sticky error at OK (no op half-wired)");
-        CHECK(ln && ln->runtime_data, "H7 layernorm output");
-        CHECK(gel && gel->runtime_data, "H7 gelu output");
-        CHECK(rmn && rmn->runtime_data, "H7 rmsnorm output");
-        CHECK(tn && tn->runtime_data, "H7 tanh output");
-        CHECK(sw && sw->runtime_data, "H7 swiglu output");
-        CHECK(sm && sm->runtime_data, "H7 softmax output");
-        CHECK(axn && axn->runtime_data, "H7 sum_axis_nd output");
-        CHECK(conv && conv->runtime_data, "H7 conv output");
-        CHECK(pool && pool->runtime_data, "H7 maxpool output");
-        CHECK(perm && perm->runtime_data, "H7 permute output");
+        CHECK(ln && ln->rt->buffer, "H7 layernorm output");
+        CHECK(gel && gel->rt->buffer, "H7 gelu output");
+        CHECK(rmn && rmn->rt->buffer, "H7 rmsnorm output");
+        CHECK(tn && tn->rt->buffer, "H7 tanh output");
+        CHECK(sw && sw->rt->buffer, "H7 swiglu output");
+        CHECK(sm && sm->rt->buffer, "H7 softmax output");
+        CHECK(axn && axn->rt->buffer, "H7 sum_axis_nd output");
+        CHECK(conv && conv->rt->buffer, "H7 conv output");
+        CHECK(pool && pool->rt->buffer, "H7 maxpool output");
+        CHECK(perm && perm->rt->buffer, "H7 permute output");
         done(s, g);
         free(x); free(gm); free(bt); free(wi); free(kk); free(gg); free(up);
         free(im); free(kw);
@@ -866,7 +890,7 @@ static void h8_broadcast_to_shape_contract(void) {
             lancius_schedule* s = run(g);
             CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "H8 3-D expanding broadcast runs");
             double* ref = (double *)(void *)malloc(nout*sizeof(double));
-            memcpy(ref, y->runtime_data, nout*sizeof(double));
+            memcpy(ref, y->rt->buffer, nout*sizeof(double));
             lancius_schedule_destroy(s);
             lancius_arena_reset(scratch);
             lancius_clear_error();
@@ -885,7 +909,7 @@ static void h8_broadcast_to_shape_contract(void) {
                     CHECK(lancius_get_error() == LANCIUS_ERROR_OK,
                           "H8 reloaded graph executes clean");
                     lancius_node* y2 = (g2->node_count >= 1) ? g2->nodes[g2->node_count - 1] : NULL;
-                    CHECK(y2 && y2->runtime_data != NULL, "H8 reloaded graph has output");
+                    CHECK(y2 && y2->rt->buffer != NULL, "H8 reloaded graph has output");
                     lancius_schedule_destroy(s2);
                 }
                 lancius_arena_destroy(ar2);

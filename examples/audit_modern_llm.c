@@ -20,13 +20,13 @@ int main(void) {
     /* Despot V7 truth: bind_owned_heap, not a bare runtime_data assignment.
      * A bare assignment leaks: lancius_graph_destroy only frees buffers it
      * owns, and LeakSanitizer reported 256+256 bytes per run of this audit. */
-    x->runtime_data = (double*)calloc(32, sizeof(double));
-    gamma->runtime_data = (double*)malloc(8 * sizeof(double));
-    if (!x->runtime_data || !gamma->runtime_data) { printf("  ❌ OOM\n"); return 1; }
-    lancius_node_bind_owned_heap(x, x->runtime_data);
-    lancius_node_bind_owned_heap(gamma, gamma->runtime_data);
-    for(int i=0; i<32; i++) x->runtime_data[i] = 1.0;
-    for(int i=0; i<8; i++) gamma->runtime_data[i] = 2.0;
+    x->rt->buffer = (double*)calloc(32, sizeof(double));
+    gamma->rt->buffer = (double*)malloc(8 * sizeof(double));
+    if (!x->rt->buffer || !gamma->rt->buffer) { printf("  ❌ OOM\n"); return 1; }
+    lancius_node_bind_owned_heap(x, x->rt->buffer);
+    lancius_node_bind_owned_heap(gamma, gamma->rt->buffer);
+    for(int i=0; i<32; i++) x->rt->buffer[i] = 1.0;
+    for(int i=0; i<8; i++) gamma->rt->buffer[i] = 2.0;
 
     lancius_schedule* sched = lancius_ir_schedule(g);
     lancius_arena* scratch = lancius_arena_create(1024 * 1024);
@@ -35,7 +35,7 @@ int main(void) {
     // Expected: RMS of [1,1..1] is 1.0. inv_rms = 1.0. out = 1.0 * 2.0 = 2.0
     int rms_pass = 1;
     for(int i=0; i<32; i++) {
-        if (fabs(rms->runtime_data[i] - 2.0) > 1e-5) { rms_pass = 0; break; }
+        if (fabs(rms->rt->buffer[i] - 2.0) > 1e-5) { rms_pass = 0; break; }
     }
     if (rms_pass) printf("  ✅ RMSNorm Math Verified (Output = 2.0)\n");
     else printf("  ❌ RMSNorm Math Failed\n");
@@ -50,12 +50,12 @@ int main(void) {
     lancius_node* up = lancius_input(g2, 2, 4);
     lancius_node* swiglu = lancius_swiglu(g2, gate, up);
 
-    gate->runtime_data = (double*)calloc(8, sizeof(double));
-    up->runtime_data = (double*)calloc(8, sizeof(double));
-    if (!gate->runtime_data || !up->runtime_data) { printf("  ❌ OOM\n"); return 1; }
-    lancius_node_bind_owned_heap(gate, gate->runtime_data);
-    lancius_node_bind_owned_heap(up, up->runtime_data);
-    for(int i=0; i<8; i++) { gate->runtime_data[i] = 0.0; up->runtime_data[i] = 5.0; }
+    gate->rt->buffer = (double*)calloc(8, sizeof(double));
+    up->rt->buffer = (double*)calloc(8, sizeof(double));
+    if (!gate->rt->buffer || !up->rt->buffer) { printf("  ❌ OOM\n"); return 1; }
+    lancius_node_bind_owned_heap(gate, gate->rt->buffer);
+    lancius_node_bind_owned_heap(up, up->rt->buffer);
+    for(int i=0; i<8; i++) { gate->rt->buffer[i] = 0.0; up->rt->buffer[i] = 5.0; }
 
     lancius_schedule* sched2 = lancius_ir_schedule(g2);
     lancius_schedule_execute(sched2, scratch);
@@ -63,7 +63,7 @@ int main(void) {
     // SiLU(0) = 0 * 0.5 = 0. 0 * 5.0 = 0.0
     int swiglu_pass = 1;
     for(int i=0; i<8; i++) {
-        if (fabs(swiglu->runtime_data[i] - 0.0) > 1e-5) { swiglu_pass = 0; break; }
+        if (fabs(swiglu->rt->buffer[i] - 0.0) > 1e-5) { swiglu_pass = 0; break; }
     }
     if (swiglu_pass) printf("  ✅ SwiGLU Math Verified (SiLU(0) * 5.0 = 0.0)\n");
     else printf("  ❌ SwiGLU Math Failed\n");
@@ -85,17 +85,17 @@ int main(void) {
     lancius_node* gqa = lancius_gqa(g3, Q, K, V, hq, hk);
     (void)gqa; // Suppress -Werror=unused-variable
 
-    Q->runtime_data = (double*)calloc(seq * hq * dim, sizeof(double));
-    K->runtime_data = (double*)calloc(seq * hk * dim, sizeof(double));
-    V->runtime_data = (double*)calloc(seq * hk * dim, sizeof(double));
-    if (!Q->runtime_data || !K->runtime_data || !V->runtime_data) { printf("  ❌ OOM\n"); return 1; }
-    lancius_node_bind_owned_heap(Q, Q->runtime_data);
-    lancius_node_bind_owned_heap(K, K->runtime_data);
-    lancius_node_bind_owned_heap(V, V->runtime_data);
+    Q->rt->buffer = (double*)calloc(seq * hq * dim, sizeof(double));
+    K->rt->buffer = (double*)calloc(seq * hk * dim, sizeof(double));
+    V->rt->buffer = (double*)calloc(seq * hk * dim, sizeof(double));
+    if (!Q->rt->buffer || !K->rt->buffer || !V->rt->buffer) { printf("  ❌ OOM\n"); return 1; }
+    lancius_node_bind_owned_heap(Q, Q->rt->buffer);
+    lancius_node_bind_owned_heap(K, K->rt->buffer);
+    lancius_node_bind_owned_heap(V, V->rt->buffer);
 
-    for(size_t i=0; i<seq*hq*dim; i++) Q->runtime_data[i] = 1.0;
-    for(size_t i=0; i<seq*hk*dim; i++) K->runtime_data[i] = 1.0;
-    for(size_t i=0; i<seq*hk*dim; i++) V->runtime_data[i] = 1.0;
+    for(size_t i=0; i<seq*hq*dim; i++) Q->rt->buffer[i] = 1.0;
+    for(size_t i=0; i<seq*hk*dim; i++) K->rt->buffer[i] = 1.0;
+    for(size_t i=0; i<seq*hk*dim; i++) V->rt->buffer[i] = 1.0;
 
     lancius_schedule* sched3 = lancius_ir_schedule(g3);
     lancius_schedule_execute(sched3, scratch);
@@ -103,10 +103,10 @@ int main(void) {
     /* Despot truth: GQA with uniform 1.0 inputs must yield 1.0 outputs
        (equal softmax 0.5/0.5 over two identical V rows). Execution alone is not parity. */
     int gqa_pass = 1;
-    if (!gqa || !gqa->runtime_data) gqa_pass = 0;
+    if (!gqa || !gqa->rt->buffer) gqa_pass = 0;
     else {
         for (size_t i = 0; i < seq * hq * dim; i++) {
-            if (fabs(gqa->runtime_data[i] - 1.0) > 1e-9) { gqa_pass = 0; break; }
+            if (fabs(gqa->rt->buffer[i] - 1.0) > 1e-9) { gqa_pass = 0; break; }
         }
     }
     if (gqa_pass) printf("  ✅ GQA Values Verified (uniform-1.0 -> 1.0, Heads: %zu Q, %zu KV)\n", hq, hk);

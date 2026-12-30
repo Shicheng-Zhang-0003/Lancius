@@ -190,7 +190,7 @@ static void fill_batch(trainctx_t* c, const uint8_t* rows, size_t row_stride, si
 static void clear_non_inputs(lancius_graph* g) {
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* n = g->nodes[i];
-        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
     }
 }
 
@@ -202,13 +202,13 @@ static int train_step(void* ctx, const void* batch_rows, size_t nrows, lancius_t
     lancius_arena_reset(c->arena);
     lancius_schedule_execute(c->bwd_sched, c->arena);
     if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); return -3; }
-    if (!c->tg->loss_node || !c->tg->loss_node->runtime_data) return -4;
-    double loss = c->tg->loss_node->runtime_data[0];
+    if (!c->tg->loss_node || !c->tg->loss_node->rt->buffer) return -4;
+    double loss = c->tg->loss_node->rt->buffer[0];
     if (!isfinite(loss)) return -5;
     for (int i = 0; i < c->nbinds; i++) {
         lancius_node* gn = c->tg->grad_nodes[c->binds[i].node->id];
-        if (!gn || !gn->runtime_data) return -6;
-        memcpy(c->binds[i].param->grad, gn->runtime_data,
+        if (!gn || !gn->rt->buffer) return -6;
+        memcpy(c->binds[i].param->grad, gn->rt->buffer,
                c->binds[i].param->n * sizeof(double));
     }
     *loss_out = loss;
@@ -238,7 +238,7 @@ static int eval_corpus(trainctx_t* c, const uint8_t* rows, size_t row_stride, si
         lancius_clear_error();
         lancius_schedule_execute(c->fwd_sched, c->arena);
         if (lancius_get_error() != LANCIUS_ERROR_OK) return -1;
-        const double* lg = c->logits->runtime_data;
+        const double* lg = c->logits->rt->buffer;
         if (!lg) return -1;
         for (size_t r = 0; r < nb; r++) {
             const uint8_t* row = rows + (base + r) * row_stride;

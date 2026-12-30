@@ -59,10 +59,10 @@ static int test_autodiff_broadcast(void) {
     lancius_node* add = lancius_add(g, matrix, bcast_bias);
     lancius_node* loss = lancius_sum(g, add);
 
-    bias->runtime_data = (double*)calloc(10, sizeof(double));
-    matrix->runtime_data = (double*)calloc(320, sizeof(double));
-    for(int i=0; i<10; i++) bias->runtime_data[i] = 0.5;
-    for(int i=0; i<320; i++) matrix->runtime_data[i] = 0.1;
+    bias->rt->buffer = (double*)calloc(10, sizeof(double));
+    matrix->rt->buffer = (double*)calloc(320, sizeof(double));
+    for(int i=0; i<10; i++) bias->rt->buffer[i] = 0.5;
+    for(int i=0; i<320; i++) matrix->rt->buffer[i] = 0.1;
 
     lancius_training_graph* tg = lancius_ir_autodiff(g, loss);
     if (!tg) {
@@ -80,11 +80,11 @@ static int test_autodiff_broadcast(void) {
     // The gradient of the bias should be exactly 32.0 (summed across the batch of 32)
     lancius_node* bias_grad = tg->grad_nodes[bias->id];
     int pass = 1;
-    if (bias_grad && bias_grad->runtime_data) {
+    if (bias_grad && bias_grad->rt->buffer) {
         printf("  [DEBUG] Bias Gradients (Expected 32.0): [");
         for(int i=0; i<10; i++) {
-            printf("%.4f ", bias_grad->runtime_data[i]);
-            if (bias_grad->runtime_data[i] < 31.99 || bias_grad->runtime_data[i] > 32.01) {
+            printf("%.4f ", bias_grad->rt->buffer[i]);
+            if (bias_grad->rt->buffer[i] < 31.99 || bias_grad->rt->buffer[i] > 32.01) {
                 pass = 0;
             }
         }
@@ -97,7 +97,7 @@ static int test_autodiff_broadcast(void) {
     if (pass) printf("  ✅ PASS: Autodiff correctly reduced 32x10 gradient to 1x10 bias.\n");
     else printf("  ❌ FAIL: Autodiff broadcast reduction failed.\n");
 
-    free(bias->runtime_data); free(matrix->runtime_data);
+    free(bias->rt->buffer); free(matrix->rt->buffer);
     lancius_schedule_destroy(fwd); lancius_schedule_destroy(bwd);
     lancius_training_graph_destroy(tg); lancius_graph_destroy(g);
     lancius_arena_destroy(scratch);
@@ -111,7 +111,7 @@ static int test_deep_scheduler(void) {
     printf("[STRESS 3] Deep Graph Scheduling (10,000 node chain)...\n");
     lancius_graph* g = lancius_graph_create();
     lancius_node* prev = lancius_input(g, 10, 10);
-    prev->runtime_data = (double*)calloc(100, sizeof(double));
+    prev->rt->buffer = (double*)calloc(100, sizeof(double));
 
     int actual_depth = 0;
     for(int i=0; i<10000; i++) {
@@ -134,7 +134,7 @@ static int test_deep_scheduler(void) {
         printf("  ❌ FAIL: Scheduler deadlocked or failed (sched=%p, waves=%u).\n", (void*)sched, sched ? sched->wave_count : 0);
     }
 
-    free(g->nodes[0]->runtime_data);
+    free(g->nodes[0]->rt->buffer);
     if(sched) lancius_schedule_destroy(sched);
     lancius_graph_destroy(g);
     return pass;

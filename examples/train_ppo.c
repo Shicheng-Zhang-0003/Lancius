@@ -273,13 +273,13 @@ static int train_step(void* ctx, const void* batch_rows, size_t nrows, lancius_t
     lancius_arena_reset(c->arena);
     lancius_schedule_execute(c->bwd_sched, c->arena);
     if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); return -3; }
-    if (!c->tg->loss_node || !c->tg->loss_node->runtime_data) return -4;
-    double loss = c->tg->loss_node->runtime_data[0];
+    if (!c->tg->loss_node || !c->tg->loss_node->rt->buffer) return -4;
+    double loss = c->tg->loss_node->rt->buffer[0];
     if (!isfinite(loss)) return -5;
     for (int i = 0; i < c->nbinds; i++) {
         lancius_node* gn = c->tg->grad_nodes[c->binds[i].node->id];
-        if (!gn || !gn->runtime_data) return -6;
-        memcpy(c->binds[i].param->grad, gn->runtime_data, c->binds[i].param->n * sizeof(double));
+        if (!gn || !gn->rt->buffer) return -6;
+        memcpy(c->binds[i].param->grad, gn->rt->buffer, c->binds[i].param->n * sizeof(double));
     }
     *loss_out = loss;
     return 0;
@@ -293,7 +293,7 @@ static void log_cb(void* ctx, long step, double loss, double lr) {
 static void clear_activations(lancius_graph* g) {
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* n = g->nodes[i];
-        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->runtime_data = NULL; n->runtime_data_f32 = NULL; }
+        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->rt->buffer = NULL; n->rt->buffer_f32 = NULL; }
     }
 }
 
@@ -393,7 +393,7 @@ static int forward_batch(ctx_t* p) {
     clear_activations(p->g);
     lancius_clear_error();
     lancius_schedule_execute(p->fwd_sched, p->arena);
-    if (lancius_get_error() != LANCIUS_ERROR_OK || !p->logits->runtime_data || !p->value->runtime_data)
+    if (lancius_get_error() != LANCIUS_ERROR_OK || !p->logits->rt->buffer || !p->value->rt->buffer)
         return -1;
     return 0;
 }
@@ -437,11 +437,11 @@ static int collect_rollout(ctx_t* p, lancius_decode_session* sess, lancius_sampl
             memcpy(row->tok, seqs[src], SEQ);
             double values[SEQ], rewards[SEQ], adv[SEQ], ret[SEQ];
             for (int s = 0; s < SEQ; s++) {
-                values[s] = p->value->runtime_data[r * SEQ + s];
+                values[s] = p->value->rt->buffer[r * SEQ + s];
                 rewards[s] = 0.0;
             }
             for (int s = 0; s + 1 < SEQ; s++) {
-                const double* lg = p->logits->runtime_data + (r * SEQ + s) * VOCAB;
+                const double* lg = p->logits->rt->buffer + (r * SEQ + s) * VOCAB;
                 double m = lg[0];
                 for (int v = 1; v < VOCAB; v++) if (lg[v] > m) m = lg[v];
                 double sum = 0.0;
@@ -627,7 +627,7 @@ int main(int argc, char** argv) {
         if (lancius_trainer_run(tr, it, epochs_per_rollout) < 0) { fprintf(stderr, "ppo step failed: %s\n", lancius_error_string(lancius_get_error())); return 1; }
         lancius_data_iter_destroy(it);
         lancius_dataset_close(ds);
-        if ((iter + 1) % 5 == 0) printf("  ppo iter %ld  loss %.4f\n", iter + 1, p.tg->loss_node && p.tg->loss_node->runtime_data ? p.tg->loss_node->runtime_data[0] : 0.0);
+        if ((iter + 1) % 5 == 0) printf("  ppo iter %ld  loss %.4f\n", iter + 1, p.tg->loss_node && p.tg->loss_node->rt->buffer ? p.tg->loss_node->rt->buffer[0] : 0.0);
     }
 
     double after = 0.0;

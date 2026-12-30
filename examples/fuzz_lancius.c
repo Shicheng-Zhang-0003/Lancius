@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
         for(int i=0; i<5; i++) {
             size_t elems = lancius_node_elements(pool[i]);
             dummy_data[i] = (double*)calloc(elems, sizeof(double));
-            pool[i]->runtime_data = dummy_data[i];
+            pool[i]->rt->buffer = dummy_data[i];
         }
 
         // 2. Shape-Aware Random Graph Generation
@@ -148,9 +148,9 @@ int main(int argc, char** argv) {
         int corrupted = 0;
         for (uint32_t k = 0; k < tg->graph->node_count; k++) {
             lancius_node* n = tg->graph->nodes[k];
-            if (n->runtime_data) {
+            if (n->rt->buffer) {
                 size_t elems = lancius_node_elements(n);
-                if (check_nan_inf(n->runtime_data, elems)) {
+                if (check_nan_inf(n->rt->buffer, elems)) {
                     corrupted = 1;
                     break;
                 }

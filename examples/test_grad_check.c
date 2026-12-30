@@ -11,15 +11,15 @@ static double compute_loss(lancius_schedule* sched, lancius_arena* scratch, lanc
     for(uint32_t w=0; w<sched->wave_count; w++) {
         for(uint32_t k=0; k<sched->waves[w].node_count; k++) {
             lancius_node* n = sched->waves[w].nodes[k];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
     }
     lancius_schedule_execute(sched, scratch);
-    if (!loss_node->runtime_data) {
+    if (!loss_node->rt->buffer) {
         fprintf(stderr, "FATAL: loss node has no data\n");
         exit(1);
     }
-    double l = loss_node->runtime_data[0];
+    double l = loss_node->rt->buffer[0];
     lancius_arena_reset(scratch);
     return l;
 }
@@ -51,30 +51,30 @@ int main(void) {
     size_t w2_sz = lancius_node_elements(W2);
     size_t y_sz = lancius_node_elements(Y);
 
-    X->runtime_data = (double*)calloc(x_sz, sizeof(double));
-    W1->runtime_data = (double*)calloc(w1_sz, sizeof(double));
-    W2->runtime_data = (double*)calloc(w2_sz, sizeof(double));
-    Y->runtime_data = (double*)calloc(y_sz, sizeof(double));
-    if (!X->runtime_data || !W1->runtime_data || !W2->runtime_data || !Y->runtime_data) {
+    X->rt->buffer = (double*)calloc(x_sz, sizeof(double));
+    W1->rt->buffer = (double*)calloc(w1_sz, sizeof(double));
+    W2->rt->buffer = (double*)calloc(w2_sz, sizeof(double));
+    Y->rt->buffer = (double*)calloc(y_sz, sizeof(double));
+    if (!X->rt->buffer || !W1->rt->buffer || !W2->rt->buffer || !Y->rt->buffer) {
         fprintf(stderr, "FATAL: OOM allocating dummy data\n");
-        free(X->runtime_data); free(W1->runtime_data); free(W2->runtime_data); free(Y->runtime_data);
+        free(X->rt->buffer); free(W1->rt->buffer); free(W2->rt->buffer); free(Y->rt->buffer);
         lancius_graph_destroy(g);
         return 1;
     }
 
     srand(42);
-    for(size_t i=0; i<x_sz; i++) X->runtime_data[i] = ((double)rand()/RAND_MAX) - 0.5;
-    for(size_t i=0; i<w1_sz; i++) W1->runtime_data[i] = ((double)rand()/RAND_MAX) - 0.5;
-    for(size_t i=0; i<w2_sz; i++) W2->runtime_data[i] = ((double)rand()/RAND_MAX) - 0.5;
+    for(size_t i=0; i<x_sz; i++) X->rt->buffer[i] = ((double)rand()/RAND_MAX) - 0.5;
+    for(size_t i=0; i<w1_sz; i++) W1->rt->buffer[i] = ((double)rand()/RAND_MAX) - 0.5;
+    for(size_t i=0; i<w2_sz; i++) W2->rt->buffer[i] = ((double)rand()/RAND_MAX) - 0.5;
 
-    memset(Y->runtime_data, 0, y_sz * sizeof(double));
-    Y->runtime_data[2] = 1.0;
-    Y->runtime_data[5 + 4] = 1.0;
+    memset(Y->rt->buffer, 0, y_sz * sizeof(double));
+    Y->rt->buffer[2] = 1.0;
+    Y->rt->buffer[5 + 4] = 1.0;
 
     lancius_schedule* fwd_sched = lancius_ir_schedule(g);
     if (!fwd_sched) {
         fprintf(stderr, "FATAL: forward schedule failed\n");
-        free(X->runtime_data); free(W1->runtime_data); free(W2->runtime_data); free(Y->runtime_data);
+        free(X->rt->buffer); free(W1->rt->buffer); free(W2->rt->buffer); free(Y->rt->buffer);
         lancius_graph_destroy(g);
         return 1;
     }
@@ -82,7 +82,7 @@ int main(void) {
     if (!scratch) {
         fprintf(stderr, "FATAL: OOM scratch arena\n");
         lancius_schedule_destroy(fwd_sched);
-        free(X->runtime_data); free(W1->runtime_data); free(W2->runtime_data); free(Y->runtime_data);
+        free(X->rt->buffer); free(W1->rt->buffer); free(W2->rt->buffer); free(Y->rt->buffer);
         lancius_graph_destroy(g);
         return 1;
     }
@@ -93,7 +93,7 @@ int main(void) {
         fprintf(stderr, "FATAL: autodiff failed\n");
         lancius_schedule_destroy(fwd_sched);
         lancius_arena_destroy(scratch);
-        free(X->runtime_data); free(W1->runtime_data); free(W2->runtime_data); free(Y->runtime_data);
+        free(X->rt->buffer); free(W1->rt->buffer); free(W2->rt->buffer); free(Y->rt->buffer);
         lancius_graph_destroy(g);
         return 1;
     }
@@ -103,7 +103,7 @@ int main(void) {
         lancius_training_graph_destroy(tg);
         lancius_schedule_destroy(fwd_sched);
         lancius_arena_destroy(scratch);
-        free(X->runtime_data); free(W1->runtime_data); free(W2->runtime_data); free(Y->runtime_data);
+        free(X->rt->buffer); free(W1->rt->buffer); free(W2->rt->buffer); free(Y->rt->buffer);
         lancius_graph_destroy(g);
         return 1;
     }
@@ -111,13 +111,13 @@ int main(void) {
     for(uint32_t w=0; w<bwd_sched->wave_count; w++) {
         for(uint32_t k=0; k<bwd_sched->waves[w].node_count; k++) {
             lancius_node* n = bwd_sched->waves[w].nodes[k];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
     }
     lancius_schedule_execute(bwd_sched, scratch);
 
-    double* ag_w1_ptr = tg->grad_nodes[W1->id] ? tg->grad_nodes[W1->id]->runtime_data : NULL;
-    double* ag_w2_ptr = tg->grad_nodes[W2->id] ? tg->grad_nodes[W2->id]->runtime_data : NULL;
+    double* ag_w1_ptr = tg->grad_nodes[W1->id] ? tg->grad_nodes[W1->id]->rt->buffer : NULL;
+    double* ag_w2_ptr = tg->grad_nodes[W2->id] ? tg->grad_nodes[W2->id]->rt->buffer : NULL;
 
     if (!ag_w1_ptr || !ag_w2_ptr) {
         printf("FATAL: Autodiff failed to produce gradients.\n");
@@ -125,7 +125,7 @@ int main(void) {
         lancius_training_graph_destroy(tg);
         lancius_schedule_destroy(fwd_sched);
         lancius_arena_destroy(scratch);
-        free(X->runtime_data); free(W1->runtime_data); free(W2->runtime_data); free(Y->runtime_data);
+        free(X->rt->buffer); free(W1->rt->buffer); free(W2->rt->buffer); free(Y->rt->buffer);
         lancius_graph_destroy(g);
         return 1;
     }
@@ -141,7 +141,7 @@ int main(void) {
         lancius_training_graph_destroy(tg);
         lancius_schedule_destroy(fwd_sched);
         lancius_arena_destroy(scratch);
-        free(X->runtime_data); free(W1->runtime_data); free(W2->runtime_data); free(Y->runtime_data);
+        free(X->rt->buffer); free(W1->rt->buffer); free(W2->rt->buffer); free(Y->rt->buffer);
         lancius_graph_destroy(g);
         return 1;
     }
@@ -159,26 +159,26 @@ int main(void) {
         lancius_training_graph_destroy(tg);
         lancius_schedule_destroy(fwd_sched);
         lancius_arena_destroy(scratch);
-        free(X->runtime_data); free(W1->runtime_data); free(W2->runtime_data); free(Y->runtime_data);
+        free(X->rt->buffer); free(W1->rt->buffer); free(W2->rt->buffer); free(Y->rt->buffer);
         lancius_graph_destroy(g);
         return 1;
     }
 
     for(size_t i=0; i<w1_sz; i++) {
-        W1->runtime_data[i] += EPS;
+        W1->rt->buffer[i] += EPS;
         double l_plus = compute_loss(fwd_sched, scratch, loss);
-        W1->runtime_data[i] -= 2*EPS;
+        W1->rt->buffer[i] -= 2*EPS;
         double l_minus = compute_loss(fwd_sched, scratch, loss);
-        W1->runtime_data[i] += EPS;
+        W1->rt->buffer[i] += EPS;
         fd_w1[i] = (l_plus - l_minus) / (2*EPS);
     }
 
     for(size_t i=0; i<w2_sz; i++) {
-        W2->runtime_data[i] += EPS;
+        W2->rt->buffer[i] += EPS;
         double l_plus = compute_loss(fwd_sched, scratch, loss);
-        W2->runtime_data[i] -= 2*EPS;
+        W2->rt->buffer[i] -= 2*EPS;
         double l_minus = compute_loss(fwd_sched, scratch, loss);
-        W2->runtime_data[i] += EPS;
+        W2->rt->buffer[i] += EPS;
         fd_w2[i] = (l_plus - l_minus) / (2*EPS);
     }
 
@@ -211,7 +211,7 @@ int main(void) {
     lancius_training_graph_destroy(tg);
     lancius_schedule_destroy(fwd_sched);
     lancius_arena_destroy(scratch);
-    free(X->runtime_data); free(W1->runtime_data); free(W2->runtime_data); free(Y->runtime_data);
+    free(X->rt->buffer); free(W1->rt->buffer); free(W2->rt->buffer); free(Y->rt->buffer);
     lancius_graph_destroy(g);
 
     return ok ? 0 : 1;

@@ -91,20 +91,20 @@ static int xor_build(xor_net* n, unsigned long long seed) {
     n->B2 = lancius_input(n->g, 1, 1);
     n->Y = lancius_input(n->g, 4, 1);
     if (!n->X || !n->W1 || !n->B1 || !n->W2 || !n->B2 || !n->Y) return 0;
-    n->W1->runtime_data = malloc(8 * sizeof(double));
-    n->B1->runtime_data = malloc(4 * sizeof(double));
-    n->W2->runtime_data = malloc(4 * sizeof(double));
-    n->B2->runtime_data = malloc(1 * sizeof(double));
-    n->X->runtime_data = malloc(8 * sizeof(double));
-    n->Y->runtime_data = malloc(4 * sizeof(double));
-    if (!n->W1->runtime_data || !n->B1->runtime_data || !n->W2->runtime_data ||
-        !n->B2->runtime_data || !n->X->runtime_data || !n->Y->runtime_data) return 0;
-    for (int i = 0; i < 8; i++) n->W1->runtime_data[i] = rnd() * sqrt(2.0 / 2.0);
-    for (int i = 0; i < 4; i++) n->B1->runtime_data[i] = 0.0;
-    for (int i = 0; i < 4; i++) n->W2->runtime_data[i] = rnd() * sqrt(2.0 / 4.0);
-    n->B2->runtime_data[0] = 0.0;
-    memcpy(n->X->runtime_data, XD, sizeof(XD));
-    memcpy(n->Y->runtime_data, YD, sizeof(YD));
+    n->W1->rt->buffer = malloc(8 * sizeof(double));
+    n->B1->rt->buffer = malloc(4 * sizeof(double));
+    n->W2->rt->buffer = malloc(4 * sizeof(double));
+    n->B2->rt->buffer = malloc(1 * sizeof(double));
+    n->X->rt->buffer = malloc(8 * sizeof(double));
+    n->Y->rt->buffer = malloc(4 * sizeof(double));
+    if (!n->W1->rt->buffer || !n->B1->rt->buffer || !n->W2->rt->buffer ||
+        !n->B2->rt->buffer || !n->X->rt->buffer || !n->Y->rt->buffer) return 0;
+    for (int i = 0; i < 8; i++) n->W1->rt->buffer[i] = rnd() * sqrt(2.0 / 2.0);
+    for (int i = 0; i < 4; i++) n->B1->rt->buffer[i] = 0.0;
+    for (int i = 0; i < 4; i++) n->W2->rt->buffer[i] = rnd() * sqrt(2.0 / 4.0);
+    n->B2->rt->buffer[0] = 0.0;
+    memcpy(n->X->rt->buffer, XD, sizeof(XD));
+    memcpy(n->Y->rt->buffer, YD, sizeof(YD));
     lancius_node* H = lancius_tanh(n->g, lancius_add(n->g, lancius_matmul(n->g, n->X, n->W1), n->B1));
     n->P = lancius_add(n->g, lancius_matmul(n->g, H, n->W2), n->B2);
     n->L = lancius_mse(n->g, n->P, n->Y);
@@ -122,12 +122,12 @@ static int xor_build(xor_net* n, unsigned long long seed) {
 
 static void xor_free(xor_net* n) {
     if (!n) return;
-    if (n->X) free(n->X->runtime_data);
-    if (n->W1) free(n->W1->runtime_data);
-    if (n->B1) free(n->B1->runtime_data);
-    if (n->W2) free(n->W2->runtime_data);
-    if (n->B2) free(n->B2->runtime_data);
-    if (n->Y) free(n->Y->runtime_data);
+    if (n->X) free(n->X->rt->buffer);
+    if (n->W1) free(n->W1->rt->buffer);
+    if (n->B1) free(n->B1->rt->buffer);
+    if (n->W2) free(n->W2->rt->buffer);
+    if (n->B2) free(n->B2->rt->buffer);
+    if (n->Y) free(n->Y->rt->buffer);
     /* NOTE: weight buffers are shared with the backward graph by pointer
      * (autodiff clones INPUTs by reference); free once, via forward nodes. */
     if (n->bs) lancius_schedule_destroy(n->bs);
@@ -142,7 +142,7 @@ static void clear_non_input(lancius_schedule* s) {
     for (uint32_t w = 0; w < s->wave_count; w++)
         for (uint32_t k = 0; k < s->waves[w].node_count; k++) {
             lancius_node* n = s->waves[w].nodes[k];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
 }
 
@@ -150,21 +150,21 @@ static void clear_non_input(lancius_schedule* s) {
 static double xor_step(xor_net* n) {
     clear_non_input(n->fs);
     lancius_schedule_execute(n->fs, n->sc);
-    if (lancius_get_error() != LANCIUS_ERROR_OK || !n->L->runtime_data) return -1.0;
-    double loss = n->L->runtime_data[0];
+    if (lancius_get_error() != LANCIUS_ERROR_OK || !n->L->rt->buffer) return -1.0;
+    double loss = n->L->rt->buffer[0];
     lancius_arena_reset(n->sc);
     clear_non_input(n->bs);
     lancius_schedule_execute(n->bs, n->sc);
     if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_arena_reset(n->sc); return -1.0; }
-    double* gW1 = n->tg->grad_nodes[n->W1->id] ? n->tg->grad_nodes[n->W1->id]->runtime_data : NULL;
-    double* gB1 = n->tg->grad_nodes[n->B1->id] ? n->tg->grad_nodes[n->B1->id]->runtime_data : NULL;
-    double* gW2 = n->tg->grad_nodes[n->W2->id] ? n->tg->grad_nodes[n->W2->id]->runtime_data : NULL;
-    double* gB2 = n->tg->grad_nodes[n->B2->id] ? n->tg->grad_nodes[n->B2->id]->runtime_data : NULL;
+    double* gW1 = n->tg->grad_nodes[n->W1->id] ? n->tg->grad_nodes[n->W1->id]->rt->buffer : NULL;
+    double* gB1 = n->tg->grad_nodes[n->B1->id] ? n->tg->grad_nodes[n->B1->id]->rt->buffer : NULL;
+    double* gW2 = n->tg->grad_nodes[n->W2->id] ? n->tg->grad_nodes[n->W2->id]->rt->buffer : NULL;
+    double* gB2 = n->tg->grad_nodes[n->B2->id] ? n->tg->grad_nodes[n->B2->id]->rt->buffer : NULL;
     if (!gW1 || !gB1 || !gW2 || !gB2) { lancius_arena_reset(n->sc); return -1.0; }
-    lancius_sgd_step(n->W1->runtime_data, gW1, 8, LR);
-    lancius_sgd_step(n->B1->runtime_data, gB1, 4, LR);
-    lancius_sgd_step(n->W2->runtime_data, gW2, 4, LR);
-    lancius_sgd_step(n->B2->runtime_data, gB2, 1, LR);
+    lancius_sgd_step(n->W1->rt->buffer, gW1, 8, LR);
+    lancius_sgd_step(n->B1->rt->buffer, gB1, 4, LR);
+    lancius_sgd_step(n->W2->rt->buffer, gW2, 4, LR);
+    lancius_sgd_step(n->B2->rt->buffer, gB2, 1, LR);
     lancius_arena_reset(n->sc);
     return loss;
 }
@@ -182,9 +182,9 @@ static int xor_score(xor_net* n) {
     clear_non_input(n->fs);
     lancius_schedule_execute(n->fs, n->sc);
     int ok = 1;
-    if (!n->P->runtime_data) ok = 0;
+    if (!n->P->rt->buffer) ok = 0;
     for (int i = 0; ok && i < 4; i++) {
-        int pred = n->P->runtime_data[i] > 0.5 ? 1 : 0;
+        int pred = n->P->rt->buffer[i] > 0.5 ? 1 : 0;
         if (pred != (int)YD[i]) ok = 0;
     }
     lancius_arena_reset(n->sc);

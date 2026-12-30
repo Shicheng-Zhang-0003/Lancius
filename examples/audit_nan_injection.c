@@ -16,14 +16,14 @@ int main(void) {
     lancius_node* out = lancius_relu(g, mm);
 
     size_t elems = 32 * 32;
-    in->runtime_data = (double*)calloc(elems, sizeof(double));
-    for(size_t i=0; i<elems; i++) in->runtime_data[i] = 1.0;
+    in->rt->buffer = (double*)calloc(elems, sizeof(double));
+    for(size_t i=0; i<elems; i++) in->rt->buffer[i] = 1.0;
 
     // Adversarial Injection
-    w->runtime_data = (double*)malloc(elems * sizeof(double));
+    w->rt->buffer = (double*)malloc(elems * sizeof(double));
     for(size_t i=0; i<elems; i++) {
-        if (i % 2 == 0) w->runtime_data[i] = NAN;
-        else w->runtime_data[i] = INFINITY;
+        if (i % 2 == 0) w->rt->buffer[i] = NAN;
+        else w->rt->buffer[i] = INFINITY;
     }
 
     printf("[1/2] Executing Graph with NaN/Inf Weights via Threadpool...\n");
@@ -39,7 +39,7 @@ int main(void) {
     printf("[2/2] Verifying NaN Propagation...\n");
     int nan_count = 0;
     for(size_t i=0; i<elems; i++) {
-        if (isnan(out->runtime_data[i]) || isinf(out->runtime_data[i])) nan_count++;
+        if (isnan(out->rt->buffer[i]) || isinf(out->rt->buffer[i])) nan_count++;
     }
 
     if (nan_count > 0) {
@@ -50,8 +50,8 @@ int main(void) {
     }
 
     // V1.0 FIX: Save payload pointers before destroying the graph (which frees the node structs)
-    double* in_data = in->runtime_data;
-    double* w_data = w->runtime_data;
+    double* in_data = in->rt->buffer;
+    double* w_data = w->rt->buffer;
 
     lancius_pool_destroy(pool);
     lancius_schedule_destroy(sched);

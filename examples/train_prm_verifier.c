@@ -254,7 +254,7 @@ static fwd_ctx build_and_run(model_t* m, size_t rows, size_t h) {
         exit(2);
     }
     /* stash the forward loss by value before the graph goes away */
-    double lossval = (loss->runtime_data && rows) ? loss->runtime_data[0] : 0.0;
+    double lossval = (loss->rt->buffer && rows) ? loss->rt->buffer[0] : 0.0;
     (void)lossval;
 
     lancius_clear_error();
@@ -279,10 +279,10 @@ static fwd_ctx build_and_run(model_t* m, size_t rows, size_t h) {
      * that node, which for a leaf INPUT is exactly d(loss)/d(parameter). */
     #define HARVEST(dst, node, cnt) do { \
         lancius_node* gn_ = tg->grad_nodes[(node)->id]; \
-        if (!gn_ || !gn_->runtime_data) { \
+        if (!gn_ || !gn_->rt->buffer) { \
             fprintf(stderr, "FATAL: missing grad for %s\n", #node); exit(2); \
         } \
-        memcpy((dst), gn_->runtime_data, (cnt) * sizeof(double)); \
+        memcpy((dst), gn_->rt->buffer, (cnt) * sizeof(double)); \
     } while (0)
     HARVEST(m->gW1, W1n, FEAT_DIM*h);
     HARVEST(m->gb1, b1n, h);
@@ -429,11 +429,11 @@ static double gradcheck_selfcontained(double* X, const int* T, size_t n, size_t 
     }
     lancius_node* gnW1 = tg->grad_nodes[W1n->id];
     lancius_node* gnW2 = tg->grad_nodes[W2n->id];
-    if (!gnW1 || !gnW2 || !gnW1->runtime_data || !gnW2->runtime_data) {
+    if (!gnW1 || !gnW2 || !gnW1->rt->buffer || !gnW2->rt->buffer) {
         fprintf(stderr, "FATAL: gradcheck missing grad nodes\n"); exit(2);
     }
-    memcpy(gW1, gnW1->runtime_data, FEAT_DIM*h*sizeof(double));
-    memcpy(gW2, gnW2->runtime_data, h*NCLASS*sizeof(double));
+    memcpy(gW1, gnW1->rt->buffer, FEAT_DIM*h*sizeof(double));
+    memcpy(gW2, gnW2->rt->buffer, h*NCLASS*sizeof(double));
 
     lancius_schedule_destroy(bs);
     lancius_training_graph_destroy(tg);

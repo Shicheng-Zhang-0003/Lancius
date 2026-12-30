@@ -106,17 +106,17 @@ int main(void) {
         build_fwd(g, &Sb, Xn, W1n, B1n, W2n, b2, BATCH);
         Tn = lancius_input(g, BATCH, 1);
         if (!Sb || !Tn) { fprintf(stderr, "FATAL: forward build failed\n"); lancius_graph_destroy(g); return 1; }
-        Xn->runtime_data = X; W1n->runtime_data = W1;
-        B1n->runtime_data = b1; W2n->runtime_data = W2; Tn->runtime_data = T;
+        Xn->rt->buffer = X; W1n->rt->buffer = W1;
+        B1n->rt->buffer = b1; W2n->rt->buffer = W2; Tn->rt->buffer = T;
         L = lancius_mse(g, Sb, Tn);
         if (!L) { fprintf(stderr, "FATAL: MSE node failed\n"); lancius_graph_destroy(g); return 1; }
         fs = lancius_ir_schedule(g);
         if (!fs) { fprintf(stderr, "FATAL: forward schedule failed\n"); lancius_graph_destroy(g); return 1; }
         lancius_schedule_execute(fs, scratch);
-        if (!L->runtime_data || !Sb->runtime_data) { fprintf(stderr, "FATAL: forward executed with no data\n"); lancius_schedule_destroy(fs); lancius_graph_destroy(g); return 1; }
-        batch_loss = L->runtime_data[0];
+        if (!L->rt->buffer || !Sb->rt->buffer) { fprintf(stderr, "FATAL: forward executed with no data\n"); lancius_schedule_destroy(fs); lancius_graph_destroy(g); return 1; }
+        batch_loss = L->rt->buffer[0];
         /* Snapshot scores NOW: later executions reuse the same arena. */
-        memcpy(scores, Sb->runtime_data, sizeof(scores));
+        memcpy(scores, Sb->rt->buffer, sizeof(scores));
         lancius_arena_reset(scratch);
         /* Weakest-link error: squared residual of the WORST step (was: best,
          * min over residuals, while the comment claimed worst). The credit
@@ -169,26 +169,26 @@ int main(void) {
             build_fwd(g2, &s2, x, w1, c1, w2, b2, 1);
             tt = lancius_input(g2, 1, 1);
             if (!s2 || !tt) { fprintf(stderr, "FATAL: backward build failed\n"); lancius_schedule_destroy(fs); lancius_graph_destroy(g); lancius_graph_destroy(g2); return 1; }
-            x->runtime_data = &X[weak * DIN]; w1->runtime_data = W1;
-            c1->runtime_data = b1; w2->runtime_data = W2; tt->runtime_data = &T[weak];
+            x->rt->buffer = &X[weak * DIN]; w1->rt->buffer = W1;
+            c1->rt->buffer = b1; w2->rt->buffer = W2; tt->rt->buffer = &T[weak];
             l = lancius_mse(g2, s2, tt);
             if (!l) { fprintf(stderr, "FATAL: backward MSE failed\n"); lancius_schedule_destroy(fs); lancius_graph_destroy(g); lancius_graph_destroy(g2); return 1; }
             /* Forward the single step first (g2 nodes only get buffers by execution). */
             fs2 = lancius_ir_schedule(g2);
             if (!fs2) { fprintf(stderr, "FATAL: backward schedule failed\n"); lancius_schedule_destroy(fs); lancius_graph_destroy(g); lancius_graph_destroy(g2); return 1; }
             lancius_schedule_execute(fs2, scratch);
-            if (!s2->runtime_data) { fprintf(stderr, "FATAL: weak step has no data\n"); lancius_schedule_destroy(fs); lancius_graph_destroy(g); lancius_schedule_destroy(fs2); lancius_graph_destroy(g2); return 1; }
+            if (!s2->rt->buffer) { fprintf(stderr, "FATAL: weak step has no data\n"); lancius_schedule_destroy(fs); lancius_graph_destroy(g); lancius_schedule_destroy(fs2); lancius_graph_destroy(g2); return 1; }
             {
-                double weak_score = s2->runtime_data[0];
+                double weak_score = s2->rt->buffer[0];
                 lancius_arena_reset(scratch);
                 tg = lancius_ir_autodiff(g2, l);
                 if (!tg) { printf("  ❌ FAIL: autodiff refused verifier graph\n"); lancius_schedule_destroy(fs); lancius_graph_destroy(g); lancius_schedule_destroy(fs2); lancius_graph_destroy(g2); return 1; }
                 bs = lancius_ir_schedule(tg->graph);
                 if (!bs) { printf("  ❌ FAIL: backward schedule failed\n"); lancius_schedule_destroy(fs); lancius_graph_destroy(g); lancius_schedule_destroy(fs2); lancius_training_graph_destroy(tg); lancius_graph_destroy(g2); return 1; }
                 lancius_schedule_execute(bs, scratch);
-                gW1 = tg->grad_nodes[w1->id] ? tg->grad_nodes[w1->id]->runtime_data : NULL;
-                gB1 = tg->grad_nodes[c1->id] ? tg->grad_nodes[c1->id]->runtime_data : NULL;
-                gW2 = tg->grad_nodes[w2->id] ? tg->grad_nodes[w2->id]->runtime_data : NULL;
+                gW1 = tg->grad_nodes[w1->id] ? tg->grad_nodes[w1->id]->rt->buffer : NULL;
+                gB1 = tg->grad_nodes[c1->id] ? tg->grad_nodes[c1->id]->rt->buffer : NULL;
+                gW2 = tg->grad_nodes[w2->id] ? tg->grad_nodes[w2->id]->rt->buffer : NULL;
                 if (!gW1 || !gB1 || !gW2) { printf("  ❌ FAIL: missing verifier gradients\n"); lancius_schedule_destroy(fs); lancius_graph_destroy(g); lancius_schedule_destroy(fs2); lancius_schedule_destroy(bs); lancius_training_graph_destroy(tg); lancius_graph_destroy(g2); return 1; }
                 /* Despot truth: grads lived in the arena and were read AFTER
                  * reset (was: dangling; worked only because reset keeps pages
@@ -228,8 +228,8 @@ int main(void) {
         lancius_node* s = NULL;
         build_fwd(g, &s, x, w1, c1, w2, b2, BATCH);
         lancius_node* tt = lancius_input(g, BATCH, 1);
-        x->runtime_data = X; w1->runtime_data = W1; c1->runtime_data = b1;
-        w2->runtime_data = W2; tt->runtime_data = T;
+        x->rt->buffer = X; w1->rt->buffer = W1; c1->rt->buffer = b1;
+        w2->rt->buffer = W2; tt->rt->buffer = T;
         lancius_node* l = lancius_mse(g, s, tt);
         if (!x || !w1 || !c1 || !w2 || !s || !tt || !l) { fprintf(stderr, "FATAL: spot-check graph build failed\n"); lancius_graph_destroy(g); return 1; }
         lancius_training_graph* tg = lancius_ir_autodiff(g, l);
@@ -237,7 +237,7 @@ int main(void) {
         lancius_schedule* bs = lancius_ir_schedule(tg->graph);
         if (!bs) { fprintf(stderr, "FATAL: spot-check schedule failed\n"); lancius_training_graph_destroy(tg); lancius_graph_destroy(g); return 1; }
         lancius_schedule_execute(bs, scratch);
-        double* ag = tg->grad_nodes[w2->id] ? tg->grad_nodes[w2->id]->runtime_data : NULL;
+        double* ag = tg->grad_nodes[w2->id] ? tg->grad_nodes[w2->id]->rt->buffer : NULL;
         double analytic[DHID];
         if (ag) memcpy(analytic, ag, sizeof(analytic));
         lancius_arena_reset(scratch);
@@ -250,22 +250,22 @@ int main(void) {
                 for (uint32_t w = 0; w < f1->wave_count; w++)
                     for (uint32_t k = 0; k < f1->waves[w].node_count; k++) {
                         lancius_node* nn = f1->waves[w].nodes[k];
-                        if (nn->op != LANCIUS_OP_INPUT && nn->op != LANCIUS_OP_CONST) nn->runtime_data = NULL;
+                        if (nn->op != LANCIUS_OP_INPUT && nn->op != LANCIUS_OP_CONST) nn->rt->buffer = NULL;
                     }
                 lancius_schedule_execute(f1, scratch);
-                if (!l->runtime_data) { fprintf(stderr, "FATAL: FD forward has no data\n"); lancius_schedule_destroy(f1); lancius_schedule_destroy(bs); lancius_training_graph_destroy(tg); lancius_graph_destroy(g); return 1; }
-                double lp = l->runtime_data[0];
+                if (!l->rt->buffer) { fprintf(stderr, "FATAL: FD forward has no data\n"); lancius_schedule_destroy(f1); lancius_schedule_destroy(bs); lancius_training_graph_destroy(tg); lancius_graph_destroy(g); return 1; }
+                double lp = l->rt->buffer[0];
                 lancius_arena_reset(scratch);
                 W2[i] = save - eps;
                 lancius_schedule* f2 = lancius_ir_schedule(g);
                 for (uint32_t w = 0; w < f2->wave_count; w++)
                     for (uint32_t k = 0; k < f2->waves[w].node_count; k++) {
                         lancius_node* nn = f2->waves[w].nodes[k];
-                        if (nn->op != LANCIUS_OP_INPUT && nn->op != LANCIUS_OP_CONST) nn->runtime_data = NULL;
+                        if (nn->op != LANCIUS_OP_INPUT && nn->op != LANCIUS_OP_CONST) nn->rt->buffer = NULL;
                     }
                 lancius_schedule_execute(f2, scratch);
-                if (!l->runtime_data) { fprintf(stderr, "FATAL: FD forward has no data\n"); lancius_schedule_destroy(f1); lancius_schedule_destroy(f2); lancius_schedule_destroy(bs); lancius_training_graph_destroy(tg); lancius_graph_destroy(g); return 1; }
-                double lm = l->runtime_data[0];
+                if (!l->rt->buffer) { fprintf(stderr, "FATAL: FD forward has no data\n"); lancius_schedule_destroy(f1); lancius_schedule_destroy(f2); lancius_schedule_destroy(bs); lancius_training_graph_destroy(tg); lancius_graph_destroy(g); return 1; }
+                double lm = l->rt->buffer[0];
                 lancius_arena_reset(scratch);
                 W2[i] = save;
                 double fd = (lp - lm) / (2.0 * eps);

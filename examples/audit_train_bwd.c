@@ -59,10 +59,10 @@ static double floss(lancius_schedule* fs, lancius_node* loss) {
     for (uint32_t w = 0; w < fs->wave_count; w++)
         for (uint32_t k = 0; k < fs->waves[w].node_count; k++) {
             lancius_node* n = fs->waves[w].nodes[k];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
     lancius_schedule_execute(fs, sc);
-    double l = loss->runtime_data ? loss->runtime_data[0] : 1e300;
+    double l = loss->rt->buffer ? loss->rt->buffer[0] : 1e300;
     lancius_arena_reset(sc);
     return l;
 }
@@ -73,9 +73,9 @@ static void gradcheck(lancius_graph* g, lancius_schedule* fs, lancius_training_g
     lancius_schedule_execute(bs, sc);
     lancius_node* gP = tg->grad_nodes[P->id];
     double* ana = NULL;
-    if (gP && gP->runtime_data) {
+    if (gP && gP->rt->buffer) {
         ana = malloc(n * sizeof(double));
-        memcpy(ana, gP->runtime_data, n * sizeof(double));
+        memcpy(ana, gP->rt->buffer, n * sizeof(double));
     }
     lancius_arena_reset(sc);
     CHECK(ana != NULL, name);
@@ -86,11 +86,11 @@ static void gradcheck(lancius_graph* g, lancius_schedule* fs, lancius_training_g
         (void)L;
         // find loss node in fwd graph: last node
         lancius_node* loss = g->nodes[g->node_count - 1];
-        P->runtime_data[i] += 1e-5;
+        P->rt->buffer[i] += 1e-5;
         double lp = floss(fs, loss);
-        P->runtime_data[i] -= 2e-5;
+        P->rt->buffer[i] -= 2e-5;
         double lm = floss(fs, loss);
-        P->runtime_data[i] += 1e-5;
+        P->rt->buffer[i] += 1e-5;
         double fd = (lp - lm) / 2e-5;
         double rel = fabs(ana[i] - fd) / (fabs(ana[i]) + fabs(fd) + 1e-8);
         if (rel > maxrel) maxrel = rel;
@@ -106,16 +106,16 @@ static void t_transpose_batched(void) {
     lancius_graph* g = lancius_graph_create();
     lancius_node* X = lancius_input_3d(g, 2, 2, 3);
     double xd[12]; for (int i = 0; i < 12; i++) xd[i] = (double)(i + 1);
-    X->runtime_data = malloc(sizeof(xd)); memcpy(X->runtime_data, xd, sizeof(xd));
+    X->rt->buffer = malloc(sizeof(xd)); memcpy(X->rt->buffer, xd, sizeof(xd));
     lancius_node* T = lancius_transpose_batched(g, X);
     CHECK(T && T->shape[0] == 2 && T->shape[1] == 3 && T->shape[2] == 2, "tbatch shape");
     lancius_schedule* s = lancius_ir_schedule(g);
     lancius_schedule_execute(s, sc);
     lancius_arena_reset(sc);
     // T[0,0,:] = X[0,:,0] = [1,4]; T[1,2,:] = X[1,:,2] = [9,12]
-    int ok = T && T->runtime_data && fabs(T->runtime_data[0] - 1.0) < 1e-12
-        && fabs(T->runtime_data[1] - 4.0) < 1e-12
-        && fabs(T->runtime_data[10] - 9.0) < 1e-12 && fabs(T->runtime_data[11] - 12.0) < 1e-12;
+    int ok = T && T->rt->buffer && fabs(T->rt->buffer[0] - 1.0) < 1e-12
+        && fabs(T->rt->buffer[1] - 4.0) < 1e-12
+        && fabs(T->rt->buffer[10] - 9.0) < 1e-12 && fabs(T->rt->buffer[11] - 12.0) < 1e-12;
     CHECK(ok, "tbatch values");
     lancius_clear_error();
     char sp[512]; snprintf(sp, sizeof sp, "%s/r3_tbatch.lancius", lancius_scratch_dir());
@@ -124,7 +124,7 @@ static void t_transpose_batched(void) {
     CHECK(g2 && g2->node_count == 2, "tbatch v2 roundtrip");
     if (g2) lancius_graph_destroy(g2);
     lancius_schedule_destroy(s);
-    free(X->runtime_data); lancius_graph_destroy(g);
+    free(X->rt->buffer); lancius_graph_destroy(g);
 }
 static void t_gelu(void) {
     lancius_graph* g = lancius_graph_create();
@@ -132,8 +132,8 @@ static void t_gelu(void) {
     lancius_node* Y = lancius_input(g, 2, 4);
     double xd[8] = {-2.0, -0.5, 0.0, 0.5, 1.0, 2.0, -1.0, 0.25};
     double yd[8] = {0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8};
-    X->runtime_data = malloc(sizeof(xd)); memcpy(X->runtime_data, xd, sizeof(xd));
-    Y->runtime_data = malloc(sizeof(yd)); memcpy(Y->runtime_data, yd, sizeof(yd));
+    X->rt->buffer = malloc(sizeof(xd)); memcpy(X->rt->buffer, xd, sizeof(xd));
+    Y->rt->buffer = malloc(sizeof(yd)); memcpy(Y->rt->buffer, yd, sizeof(yd));
     lancius_node* G = lancius_gelu(g, X);
     lancius_node* L = lancius_mse(g, G, Y);
     lancius_schedule* fs = lancius_ir_schedule(g);
@@ -144,7 +144,7 @@ static void t_gelu(void) {
         lancius_training_graph_destroy(tg);
     }
     lancius_schedule_destroy(fs);
-    free(X->runtime_data); free(Y->runtime_data); lancius_graph_destroy(g);
+    free(X->rt->buffer); free(Y->rt->buffer); lancius_graph_destroy(g);
 }
 static void t_layernorm(void) {
     lancius_graph* g = lancius_graph_create();
@@ -156,10 +156,10 @@ static void t_layernorm(void) {
     double gd[3] = {1.0, 0.5, 2.0};
     double bd[3] = {0.1, -0.1, 0.0};
     double yd[6] = {0.0, 0.5, -0.5, 0.2, -0.2, 0.1};
-    X->runtime_data = malloc(sizeof(xd)); memcpy(X->runtime_data, xd, sizeof(xd));
-    Gm->runtime_data = malloc(sizeof(gd)); memcpy(Gm->runtime_data, gd, sizeof(gd));
-    B->runtime_data = malloc(sizeof(bd)); memcpy(B->runtime_data, bd, sizeof(bd));
-    Y->runtime_data = malloc(sizeof(yd)); memcpy(Y->runtime_data, yd, sizeof(yd));
+    X->rt->buffer = malloc(sizeof(xd)); memcpy(X->rt->buffer, xd, sizeof(xd));
+    Gm->rt->buffer = malloc(sizeof(gd)); memcpy(Gm->rt->buffer, gd, sizeof(gd));
+    B->rt->buffer = malloc(sizeof(bd)); memcpy(B->rt->buffer, bd, sizeof(bd));
+    Y->rt->buffer = malloc(sizeof(yd)); memcpy(Y->rt->buffer, yd, sizeof(yd));
     lancius_node* N = lancius_layernorm(g, X, Gm, B);
     lancius_node* L = lancius_mse(g, N, Y);
     lancius_schedule* fs = lancius_ir_schedule(g);
@@ -172,7 +172,7 @@ static void t_layernorm(void) {
         lancius_training_graph_destroy(tg);
     }
     lancius_schedule_destroy(fs);
-    free(X->runtime_data); free(Gm->runtime_data); free(B->runtime_data); free(Y->runtime_data);
+    free(X->rt->buffer); free(Gm->rt->buffer); free(B->rt->buffer); free(Y->rt->buffer);
     lancius_graph_destroy(g);
 }
 static void t_rmsnorm(void) {
@@ -183,9 +183,9 @@ static void t_rmsnorm(void) {
     double xd[8] = {0.5, -1.0, 2.0, 0.1, -0.3, 0.7, 1.2, -0.9};
     double gd[4] = {1.0, 0.5, 2.0, 1.5};
     double yd[8] = {0.0, 0.5, -0.5, 0.2, -0.2, 0.1, 0.4, -0.4};
-    X->runtime_data = malloc(sizeof(xd)); memcpy(X->runtime_data, xd, sizeof(xd));
-    Gm->runtime_data = malloc(sizeof(gd)); memcpy(Gm->runtime_data, gd, sizeof(gd));
-    Y->runtime_data = malloc(sizeof(yd)); memcpy(Y->runtime_data, yd, sizeof(yd));
+    X->rt->buffer = malloc(sizeof(xd)); memcpy(X->rt->buffer, xd, sizeof(xd));
+    Gm->rt->buffer = malloc(sizeof(gd)); memcpy(Gm->rt->buffer, gd, sizeof(gd));
+    Y->rt->buffer = malloc(sizeof(yd)); memcpy(Y->rt->buffer, yd, sizeof(yd));
     lancius_node* N = lancius_rmsnorm(g, X, Gm);
     lancius_node* L = lancius_mse(g, N, Y);
     lancius_schedule* fs = lancius_ir_schedule(g);
@@ -197,7 +197,7 @@ static void t_rmsnorm(void) {
         lancius_training_graph_destroy(tg);
     }
     lancius_schedule_destroy(fs);
-    free(X->runtime_data); free(Gm->runtime_data); free(Y->runtime_data);
+    free(X->rt->buffer); free(Gm->rt->buffer); free(Y->rt->buffer);
     lancius_graph_destroy(g);
 }
 static void t_broadcast_vjp(void) {
@@ -211,8 +211,8 @@ static void t_broadcast_vjp(void) {
         double xd[8], yd[24];
         for (int i = 0; i < 8; i++) xd[i] = 0.1 * ((double)i - 3.0);
         for (int i = 0; i < 24; i++) yd[i] = 0.05 * ((double)i - 7.0);
-        X->runtime_data = malloc(sizeof(xd)); memcpy(X->runtime_data, xd, sizeof(xd));
-        Y->runtime_data = malloc(sizeof(yd)); memcpy(Y->runtime_data, yd, sizeof(yd));
+        X->rt->buffer = malloc(sizeof(xd)); memcpy(X->rt->buffer, xd, sizeof(xd));
+        Y->rt->buffer = malloc(sizeof(yd)); memcpy(Y->rt->buffer, yd, sizeof(yd));
         size_t shape3[3] = {2, 3, 4};
         lancius_node* B = lancius_broadcast_to_shape(g, X, shape3, 3);
         CHECK(B && B->ndim == 3 && B->shape[0] == 2 && B->shape[1] == 3 && B->shape[2] == 4,
@@ -226,7 +226,7 @@ static void t_broadcast_vjp(void) {
             lancius_training_graph_destroy(tg);
         }
         lancius_schedule_destroy(fs);
-        free(X->runtime_data); free(Y->runtime_data); lancius_graph_destroy(g);
+        free(X->rt->buffer); free(Y->rt->buffer); lancius_graph_destroy(g);
     }
     {
         lancius_graph* g = lancius_graph_create();
@@ -235,8 +235,8 @@ static void t_broadcast_vjp(void) {
         double xd[8], yd[120];
         for (int i = 0; i < 8; i++) xd[i] = 0.01 * ((double)i - 3.0);
         for (int i = 0; i < 120; i++) yd[i] = 0.003 * ((double)i - 7.0);
-        X->runtime_data = malloc(sizeof(xd)); memcpy(X->runtime_data, xd, sizeof(xd));
-        Y->runtime_data = malloc(sizeof(yd)); memcpy(Y->runtime_data, yd, sizeof(yd));
+        X->rt->buffer = malloc(sizeof(xd)); memcpy(X->rt->buffer, xd, sizeof(xd));
+        Y->rt->buffer = malloc(sizeof(yd)); memcpy(Y->rt->buffer, yd, sizeof(yd));
         size_t shape4[4] = {2, 3, 4, 5};
         lancius_node* B = lancius_broadcast_to_shape(g, X, shape4, 4);
         CHECK(B && B->ndim == 4 && B->shape[0] == 2 && B->shape[1] == 3
@@ -250,7 +250,7 @@ static void t_broadcast_vjp(void) {
             lancius_training_graph_destroy(tg);
         }
         lancius_schedule_destroy(fs);
-        free(X->runtime_data); free(Y->runtime_data); lancius_graph_destroy(g);
+        free(X->rt->buffer); free(Y->rt->buffer); lancius_graph_destroy(g);
     }
 }
 static void t_matmul_batched(void) {
@@ -261,9 +261,9 @@ static void t_matmul_batched(void) {
     double ad[12], bd[12], yd[8];
     for (int i = 0; i < 12; i++) { ad[i] = 0.1 * (i - 5); bd[i] = 0.1 * (i - 3); }
     for (int i = 0; i < 8; i++) yd[i] = (i % 2) ? 0.5 : -0.5;
-    A->runtime_data = malloc(sizeof(ad)); memcpy(A->runtime_data, ad, sizeof(ad));
-    B->runtime_data = malloc(sizeof(bd)); memcpy(B->runtime_data, bd, sizeof(bd));
-    Y->runtime_data = malloc(sizeof(yd)); memcpy(Y->runtime_data, yd, sizeof(yd));
+    A->rt->buffer = malloc(sizeof(ad)); memcpy(A->rt->buffer, ad, sizeof(ad));
+    B->rt->buffer = malloc(sizeof(bd)); memcpy(B->rt->buffer, bd, sizeof(bd));
+    Y->rt->buffer = malloc(sizeof(yd)); memcpy(Y->rt->buffer, yd, sizeof(yd));
     lancius_node* M = lancius_matmul_batched(g, A, B);
     lancius_node* L = lancius_mse(g, M, Y);
     lancius_schedule* fs = lancius_ir_schedule(g);
@@ -275,7 +275,7 @@ static void t_matmul_batched(void) {
         lancius_training_graph_destroy(tg);
     }
     lancius_schedule_destroy(fs);
-    free(A->runtime_data); free(B->runtime_data); free(Y->runtime_data);
+    free(A->rt->buffer); free(B->rt->buffer); free(Y->rt->buffer);
     lancius_graph_destroy(g);
 }
 /* Higher-order gradients: differentiate the backward graph again.
@@ -290,7 +290,7 @@ static void t_higher_order(void) {
         CHECK(g && X && A && L, "higher-order graph builds");
         if (!L) { lancius_graph_destroy(g); return; }
         double xv = 3.0;
-        X->runtime_data = &xv;
+        X->rt->buffer = &xv;
         lancius_training_graph* t1 = lancius_ir_autodiff(g, L);
         CHECK(t1 != NULL, "first-order graph builds");
         if (t1) {
@@ -331,7 +331,7 @@ static void t_higher_order(void) {
         CHECK(L != NULL, "x^4 graph builds");
         if (L) {
             double xv = 2.0;
-            X->runtime_data = &xv;
+            X->rt->buffer = &xv;
             lancius_training_graph* t1 = lancius_ir_autodiff(g, L);
             lancius_schedule* s1 = t1 ? lancius_ir_schedule(t1->graph) : NULL;
             if (t1 && s1) {
@@ -365,7 +365,7 @@ static void t_higher_order(void) {
         CHECK(T != NULL, "tanh graph builds");
         if (T) {
             double xv = 0.7;
-            X->runtime_data = &xv;
+            X->rt->buffer = &xv;
             lancius_training_graph* t1 = lancius_ir_autodiff(g, T);
             lancius_schedule* s1 = t1 ? lancius_ir_schedule(t1->graph) : NULL;
             if (t1 && s1) {
@@ -405,9 +405,9 @@ static void t_per_sample(void) {
     lancius_node* rows = diff ? lancius_mul(g, diff, diff) : NULL; /* [B,1] */
     CHECK(rows != NULL, "per-sample loss graph builds");
     if (!rows) { lancius_graph_destroy(g); return; }
-    xn->runtime_data = X;
-    wn->runtime_data = W;
-    yn->runtime_data = Y;
+    xn->rt->buffer = X;
+    wn->rt->buffer = W;
+    yn->rt->buffer = Y;
 
     double seed[B] = {0};
     lancius_training_graph* tg = lancius_ir_autodiff_seeded(g, rows, seed);
@@ -441,15 +441,15 @@ static void t_per_sample(void) {
             for (uint32_t w = 0; w < b1->wave_count; w++)
                 for (uint32_t k = 0; k < b1->waves[w].node_count; k++) {
                     lancius_node* n = b1->waves[w].nodes[k];
-                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
                 }
             lancius_clear_error();
             lancius_schedule_execute(b1, ar);
             lancius_node* gw = tg1 ? tg1->grad_nodes[wn->id] : NULL;
-            int sum_ok = gw && gw->runtime_data;
+            int sum_ok = gw && gw->rt->buffer;
             if (sum_ok)
                 for (int d = 0; d < D; d++)
-                    if (fabs(sum[d] - gw->runtime_data[d]) > 1e-12 * (1.0 + fabs(gw->runtime_data[d]))) sum_ok = 0;
+                    if (fabs(sum[d] - gw->rt->buffer[d]) > 1e-12 * (1.0 + fabs(gw->rt->buffer[d]))) sum_ok = 0;
             CHECK(sum_ok, "per-sample grads sum to the summed-loss gradient");
         } else {
             CHECK(0, "ones-seed backward builds");
@@ -493,8 +493,8 @@ static void t_grad_hooks(void) {
     if (!L) { lancius_graph_destroy(g); return; }
     double xd[4] = {0.5, -1.0, 2.0, 0.25};
     double wd[2] = {3.0, -2.0};
-    X->runtime_data = xd;
-    W->runtime_data = wd;
+    X->rt->buffer = xd;
+    W->rt->buffer = wd;
     lancius_training_graph* tg = lancius_ir_autodiff(g, L);
     lancius_schedule* bwd = tg ? lancius_ir_schedule(tg->graph) : NULL;
     CHECK(tg && bwd, "hook backward schedules");
@@ -503,7 +503,7 @@ static void t_grad_hooks(void) {
         lancius_schedule_execute(bwd, sc);
         size_t live = 0;
         for (uint32_t i = 0; i < tg->max_id; i++)
-            if (tg->grad_nodes[i] && tg->grad_nodes[i]->runtime_data) live++;
+            if (tg->grad_nodes[i] && tg->grad_nodes[i]->rt->buffer) live++;
 
         hook_ctx_t h = {0, 0.5};
         CHECK(lancius_training_graph_add_grad_hook(tg, cap_hook, &h) == 0, "hook registered");
@@ -512,11 +512,11 @@ static void t_grad_hooks(void) {
         int capped = 1;
         for (uint32_t i = 0; i < tg->max_id; i++) {
             lancius_node* gn = tg->grad_nodes[i];
-            if (!gn || !gn->runtime_data) continue;
+            if (!gn || !gn->rt->buffer) continue;
             size_t n = 0;
             (void)lancius_node_elements_checked(gn, &n);
             for (size_t k = 0; k < n; k++)
-                if (fabs(gn->runtime_data[k]) > 0.5 + 1e-15) capped = 0;
+                if (fabs(gn->rt->buffer[k]) > 0.5 + 1e-15) capped = 0;
         }
         CHECK(capped, "the hook's clipping is visible in the grads");
 

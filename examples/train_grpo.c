@@ -275,13 +275,13 @@ static int train_step(void* ctx, const void* batch_rows, size_t nrows, lancius_t
         fprintf(stderr, "grpo bwd failed: %s\n", lancius_error_string(lancius_get_error()));
         lancius_clear_error(); return -3;
     }
-    if (!c->tg->loss_node || !c->tg->loss_node->runtime_data) { fprintf(stderr, "grpo step -4\n"); return -4; }
-    double loss = c->tg->loss_node->runtime_data[0];
+    if (!c->tg->loss_node || !c->tg->loss_node->rt->buffer) { fprintf(stderr, "grpo step -4\n"); return -4; }
+    double loss = c->tg->loss_node->rt->buffer[0];
     if (!isfinite(loss)) { fprintf(stderr, "grpo loss is %g\n", loss); return -5; }
     for (int i = 0; i < c->nbinds; i++) {
         lancius_node* gn = c->tg->grad_nodes[c->binds[i].node->id];
-        if (!gn || !gn->runtime_data) { fprintf(stderr, "grpo step -6 (bind %d)\n", i); return -6; }
-        memcpy(c->binds[i].param->grad, gn->runtime_data, c->binds[i].param->n * sizeof(double));
+        if (!gn || !gn->rt->buffer) { fprintf(stderr, "grpo step -6 (bind %d)\n", i); return -6; }
+        memcpy(c->binds[i].param->grad, gn->rt->buffer, c->binds[i].param->n * sizeof(double));
     }
     *loss_out = loss;
     return 0;
@@ -299,11 +299,11 @@ static int grpo_step(void* ctx, const void* batch_rows, size_t nrows, lancius_tr
     clear_activations(c->ref_g);
     lancius_clear_error();
     lancius_schedule_execute(c->ref_sched, c->ref_arena);
-    if (lancius_get_error() != LANCIUS_ERROR_OK || !c->ref_logits->runtime_data) {
+    if (lancius_get_error() != LANCIUS_ERROR_OK || !c->ref_logits->rt->buffer) {
         fprintf(stderr, "grpo ref forward failed: %s\n", lancius_error_string(lancius_get_error()));
         lancius_clear_error(); return -7;
     }
-    memcpy(c->ref_buf, c->ref_logits->runtime_data, BATCH * SEQ * VOCAB * sizeof(double));
+    memcpy(c->ref_buf, c->ref_logits->rt->buffer, BATCH * SEQ * VOCAB * sizeof(double));
 
     lancius_arena_reset(c->arena);
     lancius_schedule_execute(c->bwd_sched, c->arena);
@@ -311,14 +311,14 @@ static int grpo_step(void* ctx, const void* batch_rows, size_t nrows, lancius_tr
         fprintf(stderr, "grpo bwd failed: %s\n", lancius_error_string(lancius_get_error()));
         lancius_clear_error(); return -3;
     }
-    if (!c->tg->loss_node || !c->tg->loss_node->runtime_data) { fprintf(stderr, "grpo step -4\n"); return -4; }
-    double loss = c->tg->loss_node->runtime_data[0];
+    if (!c->tg->loss_node || !c->tg->loss_node->rt->buffer) { fprintf(stderr, "grpo step -4\n"); return -4; }
+    double loss = c->tg->loss_node->rt->buffer[0];
     if (!isfinite(loss)) { fprintf(stderr, "grpo loss is %g\n", loss); return -5; }
     c->last_loss = loss;
     for (int i = 0; i < c->nbinds; i++) {
         lancius_node* gn = c->tg->grad_nodes[c->binds[i].node->id];
-        if (!gn || !gn->runtime_data) { fprintf(stderr, "grpo step -6 (bind %d)\n", i); return -6; }
-        memcpy(c->binds[i].param->grad, gn->runtime_data, c->binds[i].param->n * sizeof(double));
+        if (!gn || !gn->rt->buffer) { fprintf(stderr, "grpo step -6 (bind %d)\n", i); return -6; }
+        memcpy(c->binds[i].param->grad, gn->rt->buffer, c->binds[i].param->n * sizeof(double));
     }
     *loss_out = loss;
     return 0;
@@ -332,7 +332,7 @@ static void log_cb(void* ctx, long step, double loss, double lr) {
 static void clear_activations(lancius_graph* g) {
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* n = g->nodes[i];
-        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->runtime_data = NULL; n->runtime_data_f32 = NULL; }
+        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->rt->buffer = NULL; n->rt->buffer_f32 = NULL; }
     }
 }
 

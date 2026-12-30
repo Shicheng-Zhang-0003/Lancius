@@ -73,8 +73,8 @@ int main(int argc, char** argv) {
         lancius_graph_destroy(g);
         return 1;
     }
-    input_node->runtime_data = (double *)(void *)calloc(in_size, sizeof(double));
-    if (!input_node->runtime_data) {
+    input_node->rt->buffer = (double *)(void *)calloc(in_size, sizeof(double));
+    if (!input_node->rt->buffer) {
         printf("FATAL: OOM input buffer.\n");
         free(flat_buffer);
         if (plan) lancius_memory_plan_destroy(plan);
@@ -82,26 +82,26 @@ int main(int argc, char** argv) {
         lancius_graph_destroy(g);
         return 1;
     }
-    lancius_node_bind_external(input_node, input_node->runtime_data);
+    lancius_node_bind_external(input_node, input_node->rt->buffer);
 
     // Fill with random noise to simulate a batch of images
-    for(size_t i=0; i<in_size; i++) input_node->runtime_data[i] = ((double)rand()/RAND_MAX) - 0.5;
+    for(size_t i=0; i<in_size; i++) input_node->rt->buffer[i] = ((double)rand()/RAND_MAX) - 0.5;
 
     // V11: Quantize Input Noise on the fly for INT8 Conv2D
     double max_in = 0.5;
     input_node->scale = max_in / 127.0;
-    input_node->runtime_data_int8 = (int8_t*)malloc(in_size ? in_size : 1);
-    if (!input_node->runtime_data_int8) {
+    input_node->rt->buffer_int8 = (int8_t*)malloc(in_size ? in_size : 1);
+    if (!input_node->rt->buffer_int8) {
         printf("FATAL: OOM int8 input buffer.\n");
-        free(input_node->runtime_data); input_node->runtime_data = NULL;
+        free(input_node->rt->buffer); input_node->rt->buffer = NULL;
         free(flat_buffer);
         if (plan) lancius_memory_plan_destroy(plan);
         lancius_schedule_destroy(sched);
         lancius_graph_destroy(g);
         return 1;
     }
-    lancius_node_bind_external_int8(input_node, input_node->runtime_data_int8);
-    for(size_t i=0; i<in_size; i++) input_node->runtime_data_int8[i] = (int8_t)round(input_node->runtime_data[i] / input_node->scale);
+    lancius_node_bind_external_int8(input_node, input_node->rt->buffer_int8);
+    for(size_t i=0; i<in_size; i++) input_node->rt->buffer_int8[i] = (int8_t)round(input_node->rt->buffer[i] / input_node->scale);
     input_node->dtype = LANCIUS_DTYPE_INT8;
 
     // Execute
@@ -111,37 +111,37 @@ int main(int argc, char** argv) {
     /* Despot truth: NULL output printed FAIL but returned 0 (masked failure). */
     if (output_node->ndim != 2) {
         printf("  ❌ Inference Failed: output is not 2D.\n");
-        free(input_node->runtime_data); input_node->runtime_data = NULL;
-        free(input_node->runtime_data_int8); input_node->runtime_data_int8 = NULL;
+        free(input_node->rt->buffer); input_node->rt->buffer = NULL;
+        free(input_node->rt->buffer_int8); input_node->rt->buffer_int8 = NULL;
         free(flat_buffer);
         if (plan) lancius_memory_plan_destroy(plan);
         lancius_schedule_destroy(sched);
         lancius_graph_destroy(g);
         return 1;
     }
-    if (output_node->runtime_data) {
+    if (output_node->rt->buffer) {
         printf("  ✅ Inference Successful!\n");
         size_t num_classes = output_node->shape[1];
         printf("  Output Logits for Image 0 (Raw Scores for %zu Classes):\n  [", num_classes);
         // Output shape is [Batch, Classes], so the first 'num_classes' elements belong to Image 0
         for(size_t i=0; i<num_classes; i++) {
-            printf("%.4f ", output_node->runtime_data[i]);
+            printf("%.4f ", output_node->rt->buffer[i]);
         }
         printf("]\n");
 
         // Argmax for Image 0
         int pred = 0; double max_v = -1e9;
         for(size_t i=0; i<num_classes; i++) {
-            if(output_node->runtime_data[i] > max_v) {
-                max_v = output_node->runtime_data[i];
+            if(output_node->rt->buffer[i] > max_v) {
+                max_v = output_node->rt->buffer[i];
                 pred = i;
             }
         }
         printf("  🏆 Predicted Class for Image 0: %d (Confidence: %.4f)\n", pred, max_v);
     } else {
         printf("  ❌ Inference Failed: Output buffer is NULL.\n");
-        free(input_node->runtime_data); input_node->runtime_data = NULL;
-        free(input_node->runtime_data_int8); input_node->runtime_data_int8 = NULL;
+        free(input_node->rt->buffer); input_node->rt->buffer = NULL;
+        free(input_node->rt->buffer_int8); input_node->rt->buffer_int8 = NULL;
         free(flat_buffer);
         if (plan) lancius_memory_plan_destroy(plan);
         lancius_schedule_destroy(sched);
@@ -150,8 +150,8 @@ int main(int argc, char** argv) {
     }
 
     // Cleanup
-    free(input_node->runtime_data); input_node->runtime_data = NULL;
-    free(input_node->runtime_data_int8); input_node->runtime_data_int8 = NULL;
+    free(input_node->rt->buffer); input_node->rt->buffer = NULL;
+    free(input_node->rt->buffer_int8); input_node->rt->buffer_int8 = NULL;
     if (plan) lancius_memory_plan_destroy(plan);
     lancius_schedule_destroy(sched);
     lancius_graph_destroy(g);

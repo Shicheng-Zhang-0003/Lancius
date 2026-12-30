@@ -31,15 +31,15 @@ int main(void) {
     lancius_node* S1 = lancius_softmax(g, A1); // -> (1, 10)
 
     // Allocate dummy data
-    size_t x_sz = 1*3*8*8; X->runtime_data = (double*)calloc(x_sz, sizeof(double));
-    size_t w1_sz = 4*3*3*3; W1->runtime_data = (double*)calloc(w1_sz, sizeof(double));
-    size_t w2_sz = 64*10; W2->runtime_data = (double*)calloc(w2_sz, sizeof(double));
-    size_t b1_sz = 1*10; b1->runtime_data = (double*)calloc(b1_sz, sizeof(double));
+    size_t x_sz = 1*3*8*8; X->rt->buffer = (double*)calloc(x_sz, sizeof(double));
+    size_t w1_sz = 4*3*3*3; W1->rt->buffer = (double*)calloc(w1_sz, sizeof(double));
+    size_t w2_sz = 64*10; W2->rt->buffer = (double*)calloc(w2_sz, sizeof(double));
+    size_t b1_sz = 1*10; b1->rt->buffer = (double*)calloc(b1_sz, sizeof(double));
 
-    for(size_t i=0; i<x_sz; i++) X->runtime_data[i] = 0.1;
-    for(size_t i=0; i<w1_sz; i++) W1->runtime_data[i] = 0.05;
-    for(size_t i=0; i<w2_sz; i++) W2->runtime_data[i] = 0.02;
-    for(size_t i=0; i<b1_sz; i++) b1->runtime_data[i] = 0.0;
+    for(size_t i=0; i<x_sz; i++) X->rt->buffer[i] = 0.1;
+    for(size_t i=0; i<w1_sz; i++) W1->rt->buffer[i] = 0.05;
+    for(size_t i=0; i<w2_sz; i++) W2->rt->buffer[i] = 0.02;
+    for(size_t i=0; i<b1_sz; i++) b1->rt->buffer[i] = 0.0;
 
     /* Ownership rebind: replacing a graph-owned heap buffer with external
      * storage must free the old allocation, not leak it. */
@@ -49,7 +49,7 @@ int main(void) {
     if (owned_probe) *owned_probe = 2.0;
     lancius_node_bind_owned_heap(own_probe, owned_probe);
     lancius_node_bind_external(own_probe, &external_probe);
-    int bind_ok = own_probe->runtime_data == &external_probe &&
+    int bind_ok = own_probe->rt->buffer == &external_probe &&
                   lancius_node_get_owner(own_probe) == LANCIUS_MEMORY_EXTERNAL;
 
     printf("[1/3] Compiling Schedule & Profiling Topology...\n");
@@ -86,17 +86,17 @@ int main(void) {
     printf("[3/3] Inspecting Output Logits & Precision...\n");
     printf("  Softmax Probabilities: [");
     for(int i=0; i<10; i++) {
-        printf("%.6f ", S1->runtime_data[i]);
+        printf("%.6f ", S1->rt->buffer[i]);
     }
     printf("]\n");
     printf("  Sum of Probabilities: ");
     double sum = 0;
-    for(int i=0; i<10; i++) sum += S1->runtime_data[i];
+    for(int i=0; i<10; i++) sum += S1->rt->buffer[i];
     printf("%.15f (Should be exactly 1.0)\n", sum);
 
     /* v12R1: this audit runs in `make check`, so its claim must be executable.
        Softmax rows must sum to 1 within tight tolerance, or the gate fails. */
-    int internals_pass = (S1->runtime_data != NULL) && (fabs(sum - 1.0) < 1e-9) && bind_ok;
+    int internals_pass = (S1->rt->buffer != NULL) && (fabs(sum - 1.0) < 1e-9) && bind_ok;
     if (internals_pass) printf("  ✅ Softmax normalization and ownership rebind verified.\n");
     else printf("  ❌ Softmax normalization or ownership rebind violated.\n");
 
@@ -104,7 +104,7 @@ int main(void) {
     printf("  INTERNAL X-RAY COMPLETE. INSPECT THE NUMBERS.                \n");
     printf("================================================================\n");
 
-    free(X->runtime_data); free(W1->runtime_data); free(W2->runtime_data); free(b1->runtime_data);
+    free(X->rt->buffer); free(W1->rt->buffer); free(W2->rt->buffer); free(b1->rt->buffer);
     lancius_schedule_destroy(sched);
     lancius_graph_destroy(g);
     lancius_arena_destroy(scratch);

@@ -20,7 +20,7 @@ static int test_extreme_values(void) {
     for(int i=4; i<10; i++) x_data[i] = 1.0;
     for(int i=0; i<100; i++) w_data[i] = 1.0;
 
-    X->runtime_data = x_data; W1->runtime_data = w_data;
+    X->rt->buffer = x_data; W1->rt->buffer = w_data;
 
     lancius_schedule* sched = lancius_ir_schedule(g);
     lancius_arena* scratch = lancius_arena_create(1024 * 1024);

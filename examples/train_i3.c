@@ -175,7 +175,7 @@ static int warm_start(model* m, const char* path){
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* nd = g->nodes[i];
         if (!nd || nd->op != LANCIUS_OP_INPUT || nd->ndim != 2) continue;
-        if (!nd->runtime_data) continue;   /* never execute a dead input */
+        if (!nd->rt->buffer) continue;   /* never execute a dead input */
         for (int k = 0; k < 6; k++) {
             if (nd->shape[0] != want[k].a || nd->shape[1] != want[k].b) continue;
             foundmask |= 1 << k;
@@ -189,12 +189,12 @@ static int warm_start(model* m, const char* path){
         lancius_graph_destroy(g);
         return -1;
     }
-    memcpy(m->W1, found[0]->runtime_data, (size_t)FEAT*H1*sizeof(double));
-    memcpy(m->b1, found[1]->runtime_data, H1*sizeof(double));
-    memcpy(m->W2, found[2]->runtime_data, H1*H2*sizeof(double));
-    memcpy(m->b2, found[3]->runtime_data, H2*sizeof(double));
-    memcpy(m->W3, found[4]->runtime_data, H2*(size_t)NCLASS*sizeof(double));
-    memcpy(m->b3, found[5]->runtime_data, (size_t)NCLASS*sizeof(double));
+    memcpy(m->W1, found[0]->rt->buffer, (size_t)FEAT*H1*sizeof(double));
+    memcpy(m->b1, found[1]->rt->buffer, H1*sizeof(double));
+    memcpy(m->W2, found[2]->rt->buffer, H1*H2*sizeof(double));
+    memcpy(m->b2, found[3]->rt->buffer, H2*sizeof(double));
+    memcpy(m->W3, found[4]->rt->buffer, H2*(size_t)NCLASS*sizeof(double));
+    memcpy(m->b3, found[5]->rt->buffer, (size_t)NCLASS*sizeof(double));
     /* evidence the trunk really arrived (fresh inits leave b*=0) */
     double nrm[6] = {0,0,0,0,0,0};
     for(size_t i=0;i<(size_t)FEAT*H1;i++) nrm[0]+=m->W1[i]*m->W1[i];
@@ -257,8 +257,8 @@ static void step_model(model* m, size_t rows){
         fprintf(stderr,"bwd err=%s\n",lancius_error_string(lancius_get_error())); exit(2);
     }
 #define H2G(dst,node,cnt) do{ lancius_node* g_=tg->grad_nodes[(node)->id]; \
-    if(!g_||!g_->runtime_data){ fprintf(stderr,"FATAL: missing grad\n"); exit(2);} \
-    memcpy((dst),g_->runtime_data,(cnt)*sizeof(double)); }while(0)
+    if(!g_||!g_->rt->buffer){ fprintf(stderr,"FATAL: missing grad\n"); exit(2);} \
+    memcpy((dst),g_->rt->buffer,(cnt)*sizeof(double)); }while(0)
     H2G(m->gW1,W1n,(size_t)FEAT*H1); H2G(m->gb1,b1n,H1);
     H2G(m->gW2,W2n,H1*H2);           H2G(m->gb2,b2n,H2);
     H2G(m->gW3,W3n,H2*(size_t)NCLASS); H2G(m->gb3,b3n,(size_t)NCLASS);
@@ -447,7 +447,7 @@ static int verify_lancius(const char* path, const model* m,
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* nd = g->nodes[i];
         if (nd && nd->op == LANCIUS_OP_INPUT && nd->ndim == 2 &&
-            nd->shape[1] == (size_t)FEAT && nd->runtime_data == NULL) {
+            nd->shape[1] == (size_t)FEAT && nd->rt->buffer == NULL) {
             if (n != nd->shape[0]) {
                 fprintf(stderr, "verify: saved batch is %zu, asked for %zu; "
                         "re-export with --lancius-rows %zu\n",
@@ -474,7 +474,7 @@ static int verify_lancius(const char* path, const model* m,
     lancius_node* out = NULL;
     for (uint32_t i = 0; i < g->node_count && !out; i++) {
         lancius_node* nd = g->nodes[i];
-        if (!nd || !nd->runtime_data || nd->ndim != 2) continue;
+        if (!nd || !nd->rt->buffer || nd->ndim != 2) continue;
         if (nd->op == LANCIUS_OP_INPUT || nd->op == LANCIUS_OP_CONST) continue;
         if (nd->shape[0] != n || nd->shape[1] != (size_t)NCLASS) continue;
         int consumed = 0;
@@ -497,7 +497,7 @@ static int verify_lancius(const char* path, const model* m,
         double* ref = (double *)(void *)malloc(n*NCLASS*sizeof(double));
         fwd_logits(m, X, n, ref);
         for (size_t i = 0; i < n*NCLASS; i++) {
-            double d = fabs(ref[i] - out->runtime_data[i]);
+            double d = fabs(ref[i] - out->rt->buffer[i]);
             if (d > worst) worst = d;
         }
         free(ref);
@@ -558,7 +558,7 @@ static void gradcheck(void){
     lancius_schedule_execute(bs,ar);
     lancius_node* gW2=tg->grad_nodes[W2n->id];
     double* GW=(double *)(void *)xcalloc(H1*H2,sizeof(double),"gcGW");
-    memcpy(GW,gW2->runtime_data,H1*H2*sizeof(double));
+    memcpy(GW,gW2->rt->buffer,H1*H2*sizeof(double));
     lancius_schedule_destroy(bs); lancius_training_graph_destroy(tg);
     lancius_schedule_destroy(fs); lancius_graph_destroy(g); lancius_arena_destroy(ar);
 

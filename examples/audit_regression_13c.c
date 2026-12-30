@@ -63,10 +63,10 @@ static void test_ownership_contract(void) {
 
     lancius_graph_release_owned(g);
 
-    CHECK(ext->runtime_data == ext_buf,
+    CHECK(ext->rt->buffer == ext_buf,
           "external buffer preserved after release_owned");
 
-    CHECK(owned->runtime_data == NULL,
+    CHECK(owned->rt->buffer == NULL,
           "owned buffer cleared after release_owned");
 
     CHECK(lancius_node_get_owner(owned) == LANCIUS_MEMORY_EXTERNAL,
@@ -87,7 +87,7 @@ static void test_ownership_contract(void) {
 
     lancius_graph_release_owned(g2);
 
-    CHECK(owned8->runtime_data_int8 == NULL,
+    CHECK(owned8->rt->buffer_int8 == NULL,
           "int8 owned buffer cleared after release_owned");
 
     CHECK(owned8->rt && owned8->rt->int8_owner == LANCIUS_MEMORY_EXTERNAL,
@@ -141,10 +141,10 @@ static void test_serialization_roundtrip(void) {
 
     double out_orig[4] = {0.0, 0.0, 0.0, 0.0};
 
-    CHECK(Y && Y->runtime_data, "original output allocated");
+    CHECK(Y && Y->rt->buffer, "original output allocated");
 
-    if (Y && Y->runtime_data) {
-        memcpy(out_orig, Y->runtime_data, sizeof(out_orig));
+    if (Y && Y->rt->buffer) {
+        memcpy(out_orig, Y->rt->buffer, sizeof(out_orig));
     }
 
     uint32_t node_count = g->node_count;
@@ -167,7 +167,7 @@ static void test_serialization_roundtrip(void) {
             lancius_node* n = gl->nodes[i];
 
             if (n->op == LANCIUS_OP_INPUT &&
-                n->runtime_data == NULL &&
+                n->rt->buffer == NULL &&
                 n->shape[0] == 2 &&
                 n->shape[1] == 2) {
                 Xl = n;
@@ -189,13 +189,13 @@ static void test_serialization_roundtrip(void) {
 
             lancius_schedule_execute(sl, scratchl);
 
-            CHECK(Yl->runtime_data != NULL, "loaded output allocated");
+            CHECK(Yl->rt->buffer != NULL, "loaded output allocated");
 
             int match = 1;
 
-            if (Yl->runtime_data) {
+            if (Yl->rt->buffer) {
                 for (int i = 0; i < 4; i++) {
-                    if (!close_d(out_orig[i], Yl->runtime_data[i], 1e-12)) {
+                    if (!close_d(out_orig[i], Yl->rt->buffer[i], 1e-12)) {
                         match = 0;
                         break;
                     }
@@ -315,8 +315,8 @@ static void test_deterministic_reexecute(void) {
 
         double first[16] = {0};
 
-        if (Y && Y->runtime_data) {
-            memcpy(first, Y->runtime_data, sizeof(first));
+        if (Y && Y->rt->buffer) {
+            memcpy(first, Y->rt->buffer, sizeof(first));
         } else {
             CHECK(0, "determinism output allocated on first run");
         }
@@ -325,9 +325,9 @@ static void test_deterministic_reexecute(void) {
 
         int match = 1;
 
-        if (Y && Y->runtime_data) {
+        if (Y && Y->rt->buffer) {
             for (int i = 0; i < 16; i++) {
-                if (!close_d(first[i], Y->runtime_data[i], 0.0)) {
+                if (!close_d(first[i], Y->rt->buffer[i], 0.0)) {
                     match = 0;
                     break;
                 }

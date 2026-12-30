@@ -82,13 +82,13 @@ static void test_scheduler_fp32_matmul(void) {
 
     lancius_schedule_execute(s, scratch);
 
-    CHECK(C->runtime_data_f32 != NULL, "fp32 output allocated");
+    CHECK(C->rt->buffer_f32 != NULL, "fp32 output allocated");
 
-    if (C->runtime_data_f32) {
-        CHECK(close_f(C->runtime_data_f32[0], 4.0f, 1e-6f), "fp32 matmul [0]");
-        CHECK(close_f(C->runtime_data_f32[1], 4.0f, 1e-6f), "fp32 matmul [1]");
-        CHECK(close_f(C->runtime_data_f32[2], 5.0f, 1e-6f), "fp32 matmul [2]");
-        CHECK(close_f(C->runtime_data_f32[3], 5.0f, 1e-6f), "fp32 matmul [3]");
+    if (C->rt->buffer_f32) {
+        CHECK(close_f(C->rt->buffer_f32[0], 4.0f, 1e-6f), "fp32 matmul [0]");
+        CHECK(close_f(C->rt->buffer_f32[1], 4.0f, 1e-6f), "fp32 matmul [1]");
+        CHECK(close_f(C->rt->buffer_f32[2], 5.0f, 1e-6f), "fp32 matmul [2]");
+        CHECK(close_f(C->rt->buffer_f32[3], 5.0f, 1e-6f), "fp32 matmul [3]");
     }
 
     lancius_schedule_destroy(s);
@@ -137,7 +137,7 @@ static void test_serialization_fp32(void) {
                 n->shape[0] == 2 &&
                 n->shape[1] == 2 &&
                 n->dtype == LANCIUS_DTYPE_FP32 &&
-                n->runtime_data_f32 != NULL) {
+                n->rt->buffer_f32 != NULL) {
                 Wl = n;
                 break;
             }
@@ -145,11 +145,11 @@ static void test_serialization_fp32(void) {
 
         CHECK(Wl != NULL, "fp32 weight tensor loaded");
 
-        if (Wl && Wl->runtime_data_f32) {
-            CHECK(close_f(Wl->runtime_data_f32[0], 1.5f, 0.0f), "fp32 weight [0]");
-            CHECK(close_f(Wl->runtime_data_f32[1], -2.5f, 0.0f), "fp32 weight [1]");
-            CHECK(close_f(Wl->runtime_data_f32[2], 3.25f, 0.0f), "fp32 weight [2]");
-            CHECK(close_f(Wl->runtime_data_f32[3], 4.75f, 0.0f), "fp32 weight [3]");
+        if (Wl && Wl->rt->buffer_f32) {
+            CHECK(close_f(Wl->rt->buffer_f32[0], 1.5f, 0.0f), "fp32 weight [0]");
+            CHECK(close_f(Wl->rt->buffer_f32[1], -2.5f, 0.0f), "fp32 weight [1]");
+            CHECK(close_f(Wl->rt->buffer_f32[2], 3.25f, 0.0f), "fp32 weight [2]");
+            CHECK(close_f(Wl->rt->buffer_f32[3], 4.75f, 0.0f), "fp32 weight [3]");
         }
 
         lancius_graph_destroy(gl);
@@ -219,10 +219,10 @@ static void test_int8_matmul(void) {
     double ad[SA * SK], wd[SK * SN];
     fill_det(ad, SA * SK, 303);
     fill_det(wd, SK * SN, 304);
-    A->runtime_data = ad;
-    W->runtime_data = wd;
+    A->rt->buffer = ad;
+    W->rt->buffer = wd;
     lancius_quantize_graph(g);
-    CHECK(W->dtype == LANCIUS_DTYPE_INT8 && W->runtime_data_int8 != NULL && W->scale > 0.0,
+    CHECK(W->dtype == LANCIUS_DTYPE_INT8 && W->rt->buffer_int8 != NULL && W->scale > 0.0,
           "2D matmul weight is quantized");
     CHECK(A->dtype == LANCIUS_DTYPE_FP64, "activation input stays FP64");
 
@@ -236,7 +236,7 @@ static void test_int8_matmul(void) {
         double refm[SA * SN];
         kernel_matmul(refm, ad, wd, SA, SK, SN);
         double n2 = 0.0, d2 = 0.0;
-        const double* got = C->runtime_data;
+        const double* got = C->rt->buffer;
         CHECK(got != NULL, "INT8 matmul produced output");
         if (got) {
             for (size_t i = 0; i < SA * SN; i++) { n2 += (got[i] - refm[i]) * (got[i] - refm[i]); d2 += refm[i] * refm[i]; }
@@ -249,7 +249,7 @@ static void test_int8_matmul(void) {
         for (uint32_t w = 0; w < s->wave_count; w++)
             for (uint32_t k = 0; k < s->waves[w].node_count; k++) {
                 lancius_node* nn = s->waves[w].nodes[k];
-                if (nn->op != LANCIUS_OP_INPUT && nn->op != LANCIUS_OP_CONST) nn->runtime_data = NULL;
+                if (nn->op != LANCIUS_OP_INPUT && nn->op != LANCIUS_OP_CONST) nn->rt->buffer = NULL;
             }
         lancius_arena_reset(ar);
         lancius_clear_error();
@@ -381,14 +381,14 @@ static void test_native_f32_sdpa(void) {
         lancius_node* A = (Q && K && V && M) ? lancius_attention_sdpa(g, Q, K, V, M) : NULL;
         CHECK(A != NULL, "sdpa chain graph builds");
         if (A && Q && K && V && M) {
-            Q->runtime_data = qd; K->runtime_data = kd; V->runtime_data = vd; M->runtime_data = maskd;
+            Q->rt->buffer = qd; K->rt->buffer = kd; V->rt->buffer = vd; M->rt->buffer = maskd;
             lancius_schedule* sc = lancius_ir_schedule(g);
             lancius_arena* ar = lancius_arena_create(8 * 1024 * 1024);
             if (sc && ar) {
                 lancius_clear_error();
                 lancius_schedule_execute(sc, ar);
                 CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "sdpa chain executes in FP64");
-                if (A->runtime_data) memcpy(ref, A->runtime_data, sizeof(ref));
+                if (A->rt->buffer) memcpy(ref, A->rt->buffer, sizeof(ref));
             } else {
                 CHECK(0, "sdpa chain schedules");
             }
@@ -424,11 +424,11 @@ static void test_native_f32_sdpa(void) {
                 lancius_clear_error();
                 lancius_schedule_execute(sc, ar);
                 CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "sdpa chain executes in FP32");
-                CHECK(A->runtime_data_f32 != NULL, "sdpa chain output is FP32");
+                CHECK(A->rt->buffer_f32 != NULL, "sdpa chain output is FP32");
                 int ok = 1;
-                if (A->runtime_data_f32)
+                if (A->rt->buffer_f32)
                     for (int i = 0; i < S * H * D; i++)
-                        if (fabs((double)A->runtime_data_f32[i] - ref[i]) > 1e-5 * (1.0 + fabs(ref[i]))) ok = 0;
+                        if (fabs((double)A->rt->buffer_f32[i] - ref[i]) > 1e-5 * (1.0 + fabs(ref[i]))) ok = 0;
                 CHECK(ok, "native FP32 sdpa chain matches the FP64 twin");
             } else {
                 CHECK(0, "sdpa chain schedules (fp32)");
@@ -547,6 +547,209 @@ static void test_native_f32_attention_bwd(void) {
     CHECK(ok, "kernel_attention_bwd_v_f32 matches FP64");
 }
 
+/* FP16 is a storage dtype: 2 bytes per element, exact FP64 compute. */
+static void test_fp16_storage(void) {
+    /* round-trip sanity over a few key values */
+    float vals[] = {0.0f, -0.0f, 1.0f, -2.0f, 0.5f, 65504.0f, 0.00006103515625f};
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(vals)/sizeof(vals[0]); i++) {
+        uint16_t h = lancius_f32_to_fp16(vals[i]);
+        float back = lancius_fp16_to_f32(h);
+        if (back != vals[i]) ok = 0;
+    }
+    CHECK(ok, "fp16 round-trip exact for representative finite values");
+    CHECK(lancius_f32_to_fp16(1.0f) == 0x3C00u, "1.0 encodes as 0x3C00");
+    CHECK(lancius_fp16_to_f32(0x3C00u) == 1.0f, "0x3C00 decodes to 1.0");
+    CHECK(lancius_dtype_size(LANCIUS_DTYPE_FP16) == 2, "fp16 is two bytes");
+
+    enum { R = 4, C = 8 };
+    double xd[R * C], gd[C];
+    for (int i = 0; i < R * C; i++) xd[i] = sin((double)i * 0.5) * 1.2;
+    for (int i = 0; i < C; i++) gd[i] = 0.7 + 0.05 * i;
+
+    double ref[R * C];
+    {
+        lancius_graph* g = lancius_graph_create();
+        lancius_node* X = lancius_input(g, R, C);
+        lancius_node* GM = lancius_input(g, 1, C);
+        lancius_node* sm = X ? lancius_softmax(g, X) : NULL;
+        lancius_node* ge = sm ? lancius_gelu(g, sm) : NULL;
+        lancius_node* rn = (ge && GM) ? lancius_rmsnorm(g, ge, GM) : NULL;
+        CHECK(rn != NULL, "fp16 twin graph builds");
+        if (rn && X && GM) {
+            X->rt->buffer = xd;
+            GM->rt->buffer = gd;
+            lancius_schedule* sc = lancius_ir_schedule(g);
+            lancius_arena* ar = lancius_arena_create(4 * 1024 * 1024);
+            if (sc && ar) {
+                lancius_clear_error();
+                lancius_schedule_execute(sc, ar);
+                CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "FP64 twin executes (fp16)");
+                memcpy(ref, rn->rt->buffer, sizeof(ref));
+            }
+            if (sc) lancius_schedule_destroy(sc);
+            if (ar) lancius_arena_destroy(ar);
+        }
+        lancius_graph_destroy(g);
+    }
+
+    {
+        lancius_graph* g = lancius_graph_create();
+        lancius_node* X = lancius_input(g, R, C);
+        lancius_node* GM = lancius_input(g, 1, C);
+        lancius_node* sm = X ? lancius_softmax(g, X) : NULL;
+        lancius_node* ge = sm ? lancius_gelu(g, sm) : NULL;
+        lancius_node* rn = (ge && GM) ? lancius_rmsnorm(g, ge, GM) : NULL;
+        CHECK(rn != NULL, "fp16 chain builds");
+        if (rn) {
+            CHECK(lancius_graph_set_activation_dtype(g, LANCIUS_DTYPE_FP16) == 3,
+                  "fp16 storage policy marks the activations");
+            X->rt->buffer = xd;
+            GM->rt->buffer = gd;
+            lancius_schedule* sc = lancius_ir_schedule(g);
+            lancius_arena* ar = lancius_arena_create(4 * 1024 * 1024);
+            if (sc && ar) {
+                lancius_clear_error();
+                lancius_schedule_execute(sc, ar);
+                CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "fp16 chain executes");
+                CHECK(rn->rt->buffer_fp16 != NULL && rn->rt->buffer == NULL,
+                      "the result lives in the fp16 buffer");
+                int ok2 = 1;
+                if (rn->rt->buffer_fp16)
+                    for (int i = 0; i < R * C; i++) {
+                        double got = (double)lancius_fp16_to_f32(rn->rt->buffer_fp16[i]);
+                        if (fabs(got - ref[i]) > 0.01 * (1.0 + fabs(ref[i]))) ok2 = 0;
+                    }
+                CHECK(ok2, "fp16 storage matches the FP64 twin within fp16 precision");
+                size_t fp_bytes = 0, f64_bytes = 0;
+                (void)lancius_node_bytes_checked(rn, &fp_bytes);
+                rn->dtype = LANCIUS_DTYPE_FP64;
+                (void)lancius_node_bytes_checked(rn, &f64_bytes);
+                rn->dtype = LANCIUS_DTYPE_FP16;
+                CHECK(fp_bytes * 4 == f64_bytes, "fp16 uses a quarter of the FP64 bytes");
+            } else {
+                CHECK(0, "fp16 chain schedules");
+            }
+            if (sc) lancius_schedule_destroy(sc);
+            if (ar) lancius_arena_destroy(ar);
+        }
+        lancius_graph_destroy(g);
+    }
+
+    /* Native half compute (small elementwise ops): compare to FP64 twin. */
+    {
+        double xv[4] = {0.5, 1.0, 1.5, 2.0};
+        double yv[4] = {2.0, 4.0, 0.5, 1.0};
+        double ref_log[4], ref_div[4];
+        /* FP64 reference */
+        {
+            lancius_graph* g = lancius_graph_create();
+            lancius_node* X = lancius_input(g, 1, 4);
+            lancius_node* Y = lancius_input(g, 1, 4);
+            lancius_node* L = (X && Y) ? lancius_log(g, X) : NULL;
+            lancius_node* D = (X && Y) ? lancius_div(g, X, Y) : NULL;
+            CHECK(L && D, "fp16 log/div ref graph builds");
+            if (L && D && X && Y) {
+                X->rt->buffer = xv; Y->rt->buffer = yv;
+                lancius_schedule* sc = lancius_ir_schedule(g);
+                lancius_arena* ar = lancius_arena_create(1024 * 1024);
+                if (sc && ar) {
+                    lancius_clear_error(); lancius_schedule_execute(sc, ar);
+                    CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "fp16 log/div ref executes");
+                    memcpy(ref_log, L->rt->buffer, sizeof(ref_log));
+                    memcpy(ref_div, D->rt->buffer, sizeof(ref_div));
+                } else { CHECK(0, "fp16 log/div ref schedules"); }
+                if (sc) lancius_schedule_destroy(sc);
+                if (ar) lancius_arena_destroy(ar);
+            }
+            lancius_graph_destroy(g);
+        }
+        /* FP16 native compute */
+        {
+            lancius_graph* g = lancius_graph_create();
+            lancius_node* X = lancius_input(g, 1, 4);
+            lancius_node* Y = lancius_input(g, 1, 4);
+            lancius_node* L = (X && Y) ? lancius_log(g, X) : NULL;
+            lancius_node* D = (X && Y) ? lancius_div(g, X, Y) : NULL;
+            CHECK(L && D, "fp16 log/div native graph builds");
+            if (L && D && X && Y) {
+                CHECK(lancius_graph_set_activation_dtype(g, LANCIUS_DTYPE_FP16) == 2,
+                      "fp16 log/div policy marks activations");
+                X->rt->buffer = xv; Y->rt->buffer = yv;
+                lancius_schedule* sc = lancius_ir_schedule(g);
+                lancius_arena* ar = lancius_arena_create(1024 * 1024);
+                if (sc && ar) {
+                    lancius_clear_error(); lancius_schedule_execute(sc, ar);
+                    CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "fp16 log/div executes");
+                    int ok_log = 1, ok_div = 1;
+                    for (int i = 0; i < 4; i++) {
+                        double gl = (double)lancius_fp16_to_f32(L->rt->buffer_fp16[i]);
+                        double gd = (double)lancius_fp16_to_f32(D->rt->buffer_fp16[i]);
+                        if (fabs(gl - ref_log[i]) > 0.01 * (1.0 + fabs(ref_log[i]))) ok_log = 0;
+                        if (fabs(gd - ref_div[i]) > 0.01 * (1.0 + fabs(ref_div[i]))) ok_div = 0;
+                    }
+                    CHECK(ok_log, "fp16 native log matches FP64 within fp16 precision");
+                    CHECK(ok_div, "fp16 native div matches FP64 within fp16 precision");
+                } else { CHECK(0, "fp16 log/div schedules"); }
+                if (sc) lancius_schedule_destroy(sc);
+                if (ar) lancius_arena_destroy(ar);
+            }
+            lancius_graph_destroy(g);
+        }
+    }
+
+    /* Native half GELU: compare to FP64 twin. */
+    {
+        double xv[5] = {-2.0, -0.5, 0.0, 0.5, 2.0};
+        double ref[5];
+        {
+            lancius_graph* g = lancius_graph_create();
+            lancius_node* X = lancius_input(g, 1, 5);
+            lancius_node* Y = X ? lancius_gelu(g, X) : NULL;
+            CHECK(Y != NULL, "fp16 gelu ref graph builds");
+            if (Y && X) {
+                X->rt->buffer = xv;
+                lancius_schedule* sc = lancius_ir_schedule(g);
+                lancius_arena* ar = lancius_arena_create(1024 * 1024);
+                if (sc && ar) {
+                    lancius_clear_error(); lancius_schedule_execute(sc, ar);
+                    CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "fp16 gelu ref executes");
+                    memcpy(ref, Y->rt->buffer, sizeof(ref));
+                } else { CHECK(0, "fp16 gelu ref schedules"); }
+                if (sc) lancius_schedule_destroy(sc);
+                if (ar) lancius_arena_destroy(ar);
+            }
+            lancius_graph_destroy(g);
+        }
+        {
+            lancius_graph* g = lancius_graph_create();
+            lancius_node* X = lancius_input(g, 1, 5);
+            lancius_node* Y = X ? lancius_gelu(g, X) : NULL;
+            CHECK(Y != NULL, "fp16 gelu native graph builds");
+            if (Y && X) {
+                CHECK(lancius_graph_set_activation_dtype(g, LANCIUS_DTYPE_FP16) == 1,
+                      "fp16 gelu policy marks activation");
+                X->rt->buffer = xv;
+                lancius_schedule* sc = lancius_ir_schedule(g);
+                lancius_arena* ar = lancius_arena_create(1024 * 1024);
+                if (sc && ar) {
+                    lancius_clear_error(); lancius_schedule_execute(sc, ar);
+                    CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "fp16 gelu executes");
+                    int ok_g = 1;
+                    for (int i = 0; i < 5; i++) {
+                        double gg = (double)lancius_fp16_to_f32(Y->rt->buffer_fp16[i]);
+                        if (fabs(gg - ref[i]) > 0.01 * (1.0 + fabs(ref[i]))) ok_g = 0;
+                    }
+                    CHECK(ok_g, "fp16 native gelu matches FP64 within fp16 precision");
+                } else { CHECK(0, "fp16 gelu schedules"); }
+                if (sc) lancius_schedule_destroy(sc);
+                if (ar) lancius_arena_destroy(ar);
+            }
+            lancius_graph_destroy(g);
+        }
+    }
+}
+
 /* BF16 is a storage dtype: 2 bytes per element, exact FP64 compute. */
 static void test_bf16_storage(void) {
     int ident = 1;
@@ -574,15 +777,15 @@ static void test_bf16_storage(void) {
         lancius_node* rn = (ge && GM) ? lancius_rmsnorm(g, ge, GM) : NULL;
         CHECK(rn != NULL, "bf16 twin graph builds");
         if (rn && X && GM) {
-            X->runtime_data = xd;
-            GM->runtime_data = gd;
+            X->rt->buffer = xd;
+            GM->rt->buffer = gd;
             lancius_schedule* sc = lancius_ir_schedule(g);
             lancius_arena* ar = lancius_arena_create(4 * 1024 * 1024);
             if (sc && ar) {
                 lancius_clear_error();
                 lancius_schedule_execute(sc, ar);
                 CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "FP64 twin executes");
-                memcpy(ref, rn->runtime_data, sizeof(ref));
+                memcpy(ref, rn->rt->buffer, sizeof(ref));
             }
             if (sc) lancius_schedule_destroy(sc);
             if (ar) lancius_arena_destroy(ar);
@@ -601,20 +804,20 @@ static void test_bf16_storage(void) {
         if (rn) {
             CHECK(lancius_graph_set_activation_dtype(g, LANCIUS_DTYPE_BF16) == 3,
                   "bf16 storage policy marks the activations");
-            X->runtime_data = xd;
-            GM->runtime_data = gd;
+            X->rt->buffer = xd;
+            GM->rt->buffer = gd;
             lancius_schedule* sc = lancius_ir_schedule(g);
             lancius_arena* ar = lancius_arena_create(4 * 1024 * 1024);
             if (sc && ar) {
                 lancius_clear_error();
                 lancius_schedule_execute(sc, ar);
                 CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "bf16 chain executes");
-                CHECK(rn->runtime_data_bf16 != NULL && rn->runtime_data == NULL,
+                CHECK(rn->rt->buffer_bf16 != NULL && rn->rt->buffer == NULL,
                       "the result lives in the bf16 buffer");
                 int ok = 1;
-                if (rn->runtime_data_bf16)
+                if (rn->rt->buffer_bf16)
                     for (int i = 0; i < R * C; i++) {
-                        double got = (double)lancius_bf16_to_f32(rn->runtime_data_bf16[i]);
+                        double got = (double)lancius_bf16_to_f32(rn->rt->buffer_bf16[i]);
                         if (fabs(got - ref[i]) > 0.05 * (1.0 + fabs(ref[i]))) ok = 0;
                     }
                 CHECK(ok, "bf16 storage matches the FP64 twin within bf16 precision");
@@ -653,15 +856,15 @@ static void test_native_f32_scheduler(void) {
         CHECK(rn != NULL, "fp32 chain graph builds (FP64 twin)");
         CHECK(X != NULL && GM != NULL, "fp32 chain inputs exist");
         if (rn && X && GM) {
-            X->runtime_data = xd;
-            GM->runtime_data = gd;
+            X->rt->buffer = xd;
+            GM->rt->buffer = gd;
             lancius_schedule* s = lancius_ir_schedule(g);
             lancius_arena* ar = lancius_arena_create(4 * 1024 * 1024);
             if (s && ar) {
                 lancius_clear_error();
                 lancius_schedule_execute(s, ar);
                 CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "FP64 twin executes");
-                memcpy(ref_final, rn->runtime_data, sizeof(ref_final));
+                memcpy(ref_final, rn->rt->buffer, sizeof(ref_final));
             } else {
                 CHECK(0, "FP64 twin schedules");
             }
@@ -693,11 +896,11 @@ static void test_native_f32_scheduler(void) {
                 lancius_clear_error();
                 lancius_schedule_execute(s, ar);
                 CHECK(lancius_get_error() == LANCIUS_ERROR_OK, "native FP32 chain executes");
-                CHECK(rn->runtime_data_f32 != NULL, "FP32 chain output is in runtime_data_f32");
+                CHECK(rn->rt->buffer_f32 != NULL, "FP32 chain output is in runtime_data_f32");
                 int ok = 1;
-                if (rn->runtime_data_f32)
+                if (rn->rt->buffer_f32)
                     for (int i = 0; i < R * C; i++)
-                        if (fabs((double)rn->runtime_data_f32[i] - ref_final[i]) > 1e-4 * (1.0 + fabs(ref_final[i]))) ok = 0;
+                        if (fabs((double)rn->rt->buffer_f32[i] - ref_final[i]) > 1e-4 * (1.0 + fabs(ref_final[i]))) ok = 0;
                 CHECK(ok, "native FP32 chain matches the FP64 twin");
             } else {
                 CHECK(0, "native FP32 chain schedules");
@@ -721,6 +924,7 @@ int main(void) {
     before = failures; test_serialization_fp32();    report("FP32 serialization roundtrip", before);
     before = failures; test_int8_matmul();           report("INT8 matmul kernel + scheduler", before);
     before = failures; test_bf16_storage();          report("bf16 storage", before);
+    before = failures; test_fp16_storage();          report("fp16 storage", before);
     before = failures; test_native_f32_kernels();    report("native FP32 kernels", before);
     before = failures; test_native_f32_scheduler();  report("native FP32 scheduler chain", before);
     before = failures; test_native_f32_sdpa();       report("native FP32 sdpa chain", before);

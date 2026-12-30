@@ -48,13 +48,13 @@ static int micro_step(void* ctxv, const void* batch_rows, size_t nrows,
     lancius_arena_reset(c->arena);
     lancius_schedule_execute(c->bwd_sched, c->arena);
     if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); return -1; }
-    if (!c->tg->loss_node || !c->tg->loss_node->runtime_data) return -2;
-    double loss = c->tg->loss_node->runtime_data[0];
+    if (!c->tg->loss_node || !c->tg->loss_node->rt->buffer) return -2;
+    double loss = c->tg->loss_node->rt->buffer[0];
     if (!isfinite(loss)) return -3;
     for (int i = 0; i < c->nbinds; i++) {
         lancius_node* gn = c->tg->grad_nodes[c->binds[i].node->id];
-        if (!gn || !gn->runtime_data) return -4;
-        memcpy(c->binds[i].param->grad, gn->runtime_data,
+        if (!gn || !gn->rt->buffer) return -4;
+        memcpy(c->binds[i].param->grad, gn->rt->buffer,
                c->binds[i].param->n * sizeof(double));
     }
     *loss_out = loss;
@@ -75,13 +75,13 @@ static double eval_loss(micro_ctx_t* c, const double* X, const double* T, size_t
         }
         for (uint32_t i = 0; i < c->g->node_count; i++) {
             lancius_node* n = c->g->nodes[i];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
         lancius_arena_reset(c->arena);
         lancius_schedule_execute(c->fwd_sched, c->arena);
         if (lancius_get_error() != LANCIUS_ERROR_OK) { lancius_clear_error(); return NAN; }
         for (size_t r = 0; r < nb; r++) {
-            double d = c->out->runtime_data[r] - T[done + r];
+            double d = c->out->rt->buffer[r] - T[done + r];
             total += d * d;
         }
         done += nb;

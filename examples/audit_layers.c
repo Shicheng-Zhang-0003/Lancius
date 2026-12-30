@@ -120,16 +120,16 @@ static int run_out(lancius_schedule* sched, lancius_arena* ar, lancius_node* out
     for (uint32_t w = 0; w < sched->wave_count; w++)
         for (uint32_t i = 0; i < sched->waves[w].node_count; i++) {
             lancius_node* n = sched->waves[w].nodes[i];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
     lancius_clear_error();
     lancius_schedule_execute(sched, ar);
-    if (lancius_get_error() != LANCIUS_ERROR_OK || !out->runtime_data) return -1;
+    if (lancius_get_error() != LANCIUS_ERROR_OK || !out->rt->buffer) return -1;
     size_t elems = 0;
     if (!lancius_node_elements_checked(out, &elems) || elems == 0) return -1;
     *data = (double*)malloc(elems * sizeof(double));
     if (!*data) return -1;
-    memcpy(*data, out->runtime_data, elems * sizeof(double));
+    memcpy(*data, out->rt->buffer, elems * sizeof(double));
     return 0;
 }
 
@@ -137,12 +137,12 @@ static int run_loss_value(lancius_schedule* sched, lancius_arena* ar, lancius_no
     for (uint32_t w = 0; w < sched->wave_count; w++)
         for (uint32_t i = 0; i < sched->waves[w].node_count; i++) {
             lancius_node* n = sched->waves[w].nodes[i];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
     lancius_clear_error();
     lancius_schedule_execute(sched, ar);
-    if (lancius_get_error() != LANCIUS_ERROR_OK || !out->runtime_data) return -1;
-    *value = out->runtime_data[0];
+    if (lancius_get_error() != LANCIUS_ERROR_OK || !out->rt->buffer) return -1;
+    *value = out->rt->buffer[0];
     return 0;
 }
 
@@ -156,7 +156,7 @@ static double grad_max_rel(lancius_graph* g, lancius_node* loss, lancius_node* p
     for (uint32_t w = 0; w < bwd->wave_count; w++)
         for (uint32_t i = 0; i < bwd->waves[w].node_count; i++) {
             lancius_node* n = bwd->waves[w].nodes[i];
-            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+            if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
         }
     lancius_clear_error();
     lancius_schedule_execute(bwd, ar);
@@ -168,28 +168,28 @@ static double grad_max_rel(lancius_graph* g, lancius_node* loss, lancius_node* p
     lancius_node* gn = tg->grad_nodes[param->id];
     size_t ne = 0;
     (void)lancius_node_elements_checked(param, &ne);
-    if (!gn || !gn->runtime_data || ne == 0) {
+    if (!gn || !gn->rt->buffer || ne == 0) {
         lancius_schedule_destroy(bwd);
         lancius_training_graph_destroy(tg);
         return -1.0;
     }
     double* ag = (double*)malloc(ne * sizeof(double));
     if (!ag) { lancius_schedule_destroy(bwd); lancius_training_graph_destroy(tg); return -1.0; }
-    memcpy(ag, gn->runtime_data, ne * sizeof(double));
+    memcpy(ag, gn->rt->buffer, ne * sizeof(double));
     lancius_arena_reset(ar);
 
     const double eps = 1e-6;
     double worst = 0.0;
     for (size_t i = 0; i < ne; i++) {
-        double orig = param->runtime_data[i];
+        double orig = param->rt->buffer[i];
         double lp = 0.0, lm = 0.0;
-        param->runtime_data[i] = orig + eps;
+        param->rt->buffer[i] = orig + eps;
         int okp = run_loss_value(fwd, ar, loss, &lp) == 0;
         lancius_arena_reset(ar);
-        param->runtime_data[i] = orig - eps;
+        param->rt->buffer[i] = orig - eps;
         int okm = run_loss_value(fwd, ar, loss, &lm) == 0;
         lancius_arena_reset(ar);
-        param->runtime_data[i] = orig;
+        param->rt->buffer[i] = orig;
         if (!okp || !okm) { worst = 1e9; break; }
         double fd = (lp - lm) / (2.0 * eps);
         /* Scale-aware absolute metric: finite differences carry ~1e-10
@@ -235,8 +235,8 @@ int main(void) {
         lancius_schedule* s = lancius_ir_schedule(g);
         lancius_arena* ar = lancius_arena_create(16 * 1024 * 1024);
         if (out && s && ar) {
-            X->runtime_data = x; WQ->runtime_data = wq; WK->runtime_data = wk;
-            WV->runtime_data = wv; WO->runtime_data = wo;
+            X->rt->buffer = x; WQ->rt->buffer = wq; WK->rt->buffer = wk;
+            WV->rt->buffer = wv; WO->rt->buffer = wo;
             double* got = NULL;
             check(run_out(s, ar, out, &got) == 0, "MHA executes");
             if (got) {
@@ -278,8 +278,8 @@ int main(void) {
         lancius_schedule* s = lancius_ir_schedule(g);
         lancius_arena* ar = lancius_arena_create(16 * 1024 * 1024);
         if (out && s && ar) {
-            X->runtime_data = x; KV->runtime_data = kv;
-            WQ->runtime_data = wq; WK->runtime_data = wk; WV->runtime_data = wv; WO->runtime_data = wo;
+            X->rt->buffer = x; KV->rt->buffer = kv;
+            WQ->rt->buffer = wq; WK->rt->buffer = wk; WV->rt->buffer = wv; WO->rt->buffer = wo;
             double* got = NULL;
             check(run_out(s, ar, out, &got) == 0, "cross-MHA executes");
             if (got) {
@@ -319,9 +319,9 @@ int main(void) {
               "transformer block preserves the shape");
         if (blk) {
             lancius_node* loss = lancius_sum(g, blk);
-            X->runtime_data = x; G1->runtime_data = gamma1; G2->runtime_data = gamma2;
-            WQ->runtime_data = wq; WK->runtime_data = wk; WV->runtime_data = wv; WO->runtime_data = wo;
-            W1->runtime_data = w1; W2->runtime_data = w2;
+            X->rt->buffer = x; G1->rt->buffer = gamma1; G2->rt->buffer = gamma2;
+            WQ->rt->buffer = wq; WK->rt->buffer = wk; WV->rt->buffer = wv; WO->rt->buffer = wo;
+            W1->rt->buffer = w1; W2->rt->buffer = w2;
             lancius_schedule* f = lancius_ir_schedule(g);
             lancius_arena* ar = lancius_arena_create(64 * 1024 * 1024);
             check(loss != NULL && f != NULL && ar != NULL, "block loss and schedule build");
@@ -349,8 +349,8 @@ int main(void) {
         check(out != NULL && out->shape[0] == S && out->shape[1] == D, "GQA layer preserves the shape");
         if (out) {
             lancius_node* loss = lancius_sum(g, out);
-            X->runtime_data = x; WQ->runtime_data = wq; WK->runtime_data = wk;
-            WV->runtime_data = wv; WO->runtime_data = wo;
+            X->rt->buffer = x; WQ->rt->buffer = wq; WK->rt->buffer = wk;
+            WV->rt->buffer = wv; WO->rt->buffer = wo;
             lancius_schedule* f = lancius_ir_schedule(g);
             lancius_arena* ar = lancius_arena_create(64 * 1024 * 1024);
             if (loss && f && ar) {
@@ -400,11 +400,11 @@ int main(void) {
               "decoder block preserves the shape");
         if (out) {
             lancius_node* loss = lancius_sum(g, out);
-            X->runtime_data = x; MEM->runtime_data = mem;
-            G1->runtime_data = gamma1; G2->runtime_data = gamma2; G3->runtime_data = gamma1;
-            WQ->runtime_data = wq; WK->runtime_data = wk; WV->runtime_data = wv; WO->runtime_data = wo;
-            CWQ->runtime_data = cwq; CWK->runtime_data = cwk; CWV->runtime_data = cwv; CWO->runtime_data = cwo;
-            W1->runtime_data = w1; W2->runtime_data = w2;
+            X->rt->buffer = x; MEM->rt->buffer = mem;
+            G1->rt->buffer = gamma1; G2->rt->buffer = gamma2; G3->rt->buffer = gamma1;
+            WQ->rt->buffer = wq; WK->rt->buffer = wk; WV->rt->buffer = wv; WO->rt->buffer = wo;
+            CWQ->rt->buffer = cwq; CWK->rt->buffer = cwk; CWV->rt->buffer = cwv; CWO->rt->buffer = cwo;
+            W1->rt->buffer = w1; W2->rt->buffer = w2;
             lancius_schedule* f = lancius_ir_schedule(g);
             lancius_arena* ar = lancius_arena_create(64 * 1024 * 1024);
             if (loss && f && ar) {
@@ -457,8 +457,8 @@ int main(void) {
             lancius_arena* a1 = lancius_arena_create(16 * 1024 * 1024);
             lancius_arena* a2 = lancius_arena_create(16 * 1024 * 1024);
             if (o1 && o2 && s1 && s2 && a1 && a2) {
-                X1->runtime_data = x;
-                X2->runtime_data = x;
+                X1->rt->buffer = x;
+                X2->rt->buffer = x;
                 double* d1 = NULL;
                 double* d2 = NULL;
                 int r1 = run_out(s1, a1, o1, &d1);

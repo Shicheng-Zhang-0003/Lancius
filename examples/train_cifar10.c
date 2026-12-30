@@ -172,14 +172,14 @@ int main(void) {
     double* grad_w4 = (double *)(void *)calloc(120*10, sizeof(double)); CIFAR_NEED(grad_w4, "grad_w4");
     double* grad_b2 = (double *)(void *)calloc(10, sizeof(double)); CIFAR_NEED(grad_b2, "grad_b2");
 
-    X->runtime_data = x_batch;
-    Y->runtime_data = y_batch;
-    W1->runtime_data = w1;
-    W2->runtime_data = w2;
-    W3->runtime_data = w3;
-    b1->runtime_data = b1_d;
-    W4->runtime_data = w4;
-    b2->runtime_data = b2_d;
+    X->rt->buffer = x_batch;
+    Y->rt->buffer = y_batch;
+    W1->rt->buffer = w1;
+    W2->rt->buffer = w2;
+    W3->rt->buffer = w3;
+    b1->rt->buffer = b1_d;
+    W4->rt->buffer = w4;
+    b2->rt->buffer = b2_d;
 
     printf("[3/5] Compiling Backward Pass & Scheduling Waves...\n");
     printf("[V10S] Running Graph Optimizations...\n");
@@ -229,12 +229,12 @@ int main(void) {
             for(uint32_t w=0; w<sched->wave_count; w++) {
                 for(uint32_t k=0; k<sched->waves[w].node_count; k++) {
                     lancius_node* n = sched->waves[w].nodes[k];
-                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                    if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
                 }
             }
             for(uint32_t k=0; k<tg->graph->node_count; k++) {
                 lancius_node* n = tg->graph->nodes[k];
-                if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
             }
 
             lancius_schedule_execute(sched, scratch);
@@ -244,12 +244,12 @@ int main(void) {
             memset(grad_w3, 0, 2048*120*sizeof(double)); memset(grad_w4, 0, 120*10*sizeof(double));
             memset(grad_b1, 0, 120*sizeof(double));  memset(grad_b2, 0, 10*sizeof(double));
 
-            if(tg->grad_nodes[W1->id] && tg->grad_nodes[W1->id]->runtime_data) memcpy(grad_w1, tg->grad_nodes[W1->id]->runtime_data, 16*3*5*5*sizeof(double));
-            if(tg->grad_nodes[W2->id] && tg->grad_nodes[W2->id]->runtime_data) memcpy(grad_w2, tg->grad_nodes[W2->id]->runtime_data, 32*16*5*5*sizeof(double));
-            if(tg->grad_nodes[W3->id] && tg->grad_nodes[W3->id]->runtime_data) memcpy(grad_w3, tg->grad_nodes[W3->id]->runtime_data, 2048*120*sizeof(double));
-            if(tg->grad_nodes[W4->id] && tg->grad_nodes[W4->id]->runtime_data) memcpy(grad_w4, tg->grad_nodes[W4->id]->runtime_data, 120*10*sizeof(double));
-            if(tg->grad_nodes[b1->id] && tg->grad_nodes[b1->id]->runtime_data) memcpy(grad_b1, tg->grad_nodes[b1->id]->runtime_data, 120*sizeof(double));
-            if(tg->grad_nodes[b2->id] && tg->grad_nodes[b2->id]->runtime_data) memcpy(grad_b2, tg->grad_nodes[b2->id]->runtime_data, 10*sizeof(double));
+            if(tg->grad_nodes[W1->id] && tg->grad_nodes[W1->id]->rt->buffer) memcpy(grad_w1, tg->grad_nodes[W1->id]->rt->buffer, 16*3*5*5*sizeof(double));
+            if(tg->grad_nodes[W2->id] && tg->grad_nodes[W2->id]->rt->buffer) memcpy(grad_w2, tg->grad_nodes[W2->id]->rt->buffer, 32*16*5*5*sizeof(double));
+            if(tg->grad_nodes[W3->id] && tg->grad_nodes[W3->id]->rt->buffer) memcpy(grad_w3, tg->grad_nodes[W3->id]->rt->buffer, 2048*120*sizeof(double));
+            if(tg->grad_nodes[W4->id] && tg->grad_nodes[W4->id]->rt->buffer) memcpy(grad_w4, tg->grad_nodes[W4->id]->rt->buffer, 120*10*sizeof(double));
+            if(tg->grad_nodes[b1->id] && tg->grad_nodes[b1->id]->rt->buffer) memcpy(grad_b1, tg->grad_nodes[b1->id]->rt->buffer, 120*sizeof(double));
+            if(tg->grad_nodes[b2->id] && tg->grad_nodes[b2->id]->rt->buffer) memcpy(grad_b2, tg->grad_nodes[b2->id]->rt->buffer, 10*sizeof(double));
 
             double* grad_tensors[6] = {grad_w1, grad_w2, grad_w3,
                                        grad_w4, grad_b1, grad_b2};
@@ -266,8 +266,8 @@ int main(void) {
 
             /* Despot truth: track raw loss honestly; clamped average is censored.
              * Accumulate raw for the abort gate, clamped only for display. */
-            if (tg->loss_node && tg->loss_node->runtime_data) {
-                double l_raw = tg->loss_node->runtime_data[0];
+            if (tg->loss_node && tg->loss_node->rt->buffer) {
+                double l_raw = tg->loss_node->rt->buffer[0];
                 double l = l_raw;
                 if (l < 0.0 || isnan(l) || l > 1000.0) l = 2.3025;
                 if (l != l_raw) fprintf(stderr, "[TRAIN] clamped loss raw=%g -> %g\n", l_raw, l);
@@ -312,7 +312,7 @@ int main(void) {
         for(uint32_t w=0; w<sched->wave_count; w++) {
             for(uint32_t k=0; k<sched->waves[w].node_count; k++) {
                 lancius_node* n = sched->waves[w].nodes[k];
-                if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+                if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
             }
         }
         lancius_schedule_execute(sched, scratch);
@@ -321,11 +321,11 @@ int main(void) {
 
         /* Despot truth: break on missing logits still counted stale pred=0 as
          * correct when label was 0 (was: inflated accuracy). Skip instead. */
-        if (!P_node || !P_node->runtime_data) continue;
+        if (!P_node || !P_node->rt->buffer) continue;
         for(int b=0; b<rows; b++) {
             int pred = 0; double max_logit = -1e9;
             for(int c=0; c<10; c++) {
-                if(P_node->runtime_data[b*10 + c] > max_logit) { max_logit = P_node->runtime_data[b*10 + c]; pred = c; }
+                if(P_node->rt->buffer[b*10 + c] > max_logit) { max_logit = P_node->rt->buffer[b*10 + c]; pred = c; }
             }
             if(pred == te_Y[i+b]) correct++;
             evaluated++;
