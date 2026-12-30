@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   gate:
-    name: make check + long + sanitizers + oracle + ubstrict
+    name: make check + long + sanitizers + oracle + physics + ubstrict + 2mc
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -64,6 +64,11 @@ jobs:
       # Independent recomputation in NumPy / PyTorch / closed form.
       - name: make check-oracle
         run: make check-oracle
+
+      # 2MC creation contract: checker semantics, prompt audit, GRPO gradient
+      # sign, conformal calibration and the 2MC4 round-trip oracle.
+      - name: make check-2mc
+        run: make check-2mc
 
       # The physics/numerics substrate (IEEE 754, libm accuracy, GELU/attention/
       # RoPE constants, FMA contraction, kernel + scheduler determinism, pool

@@ -198,7 +198,7 @@ static uint64_t run_schedule(lancius_schedule* sched, lancius_arena* arena,
     else lancius_schedule_execute(sched, arena);
     uint64_t h = 1469598103934665603ULL;
     for (int i = 0; i < nout; i++) {
-        uint64_t o = fnv_bits((const double*)outs[i]->runtime_data, 64 * 64);
+        uint64_t o = fnv_bits((const double*)outs[i]->rt->buffer, 64 * 64);
         h ^= o;
         h *= 1099511628211ULL;
     }

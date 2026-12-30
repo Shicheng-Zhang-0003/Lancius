@@ -13,8 +13,13 @@ ops it exercises. This script proves source-level agreement for ALL ops:
   4. Every BACKWARD row is rejected by the loader (never PERSISTABLE).
   5. The IR enum id and lancius_model_op id agree for every op the model
      format knows about.
+  6. Every PERSISTABLE op has a shape-inference rule in
+     lancius_shape_infer.c (so dynamic-shape propagation covers it).
+  7. Every op names a runtime execution site. The two plain KV-cache
+     opcodes are documented placeholders: they must stay non-persistable,
+     non-differentiable and absent from the executor (fail loud).
 
-Exit 0 iff all five hold. No arguments, no external dependencies.
+Exit 0 iff all seven hold. No arguments, no external dependencies.
 """
 import re
 import sys
@@ -83,7 +88,27 @@ def main():
         if "BACKWARD" in r["flags"] and "PERSISTABLE" in r["flags"]:
             errors.append(f"{r['op']}: both BACKWARD and PERSISTABLE")
 
+    # 1b. Every persistable (forward) op must have a clone case in
+    #     clone_forward_node, so autodiff can rebuild it.
+    autodiff = read("src/math/lancius_autodiff.c")
+    clone_marker = "static lancius_node* clone_forward_node"
+    if clone_marker in autodiff:
+        clone_end = autodiff.index("static lancius_training_graph* autodiff_build", autodiff.index(clone_marker))
+        clone_text = autodiff[autodiff.index(clone_marker):clone_end]
+    else:
+        clone_text = ""
+        errors.append("clone_forward_node not found (script is stale)")
+    for r in table:
+        if "PERSISTABLE" in r["flags"]:
+            if f"case LANCIUS_OP_{r['op']}:" not in clone_text and \
+               f"case LANCIUS_OP_{r['op']} " not in clone_text:
+                errors.append(
+                    f"{r['op']}: persistable but no clone_forward_node case"
+                )
+
     # 2. Every differentiable op must be handled after the VJP phase begins.
+    #    Accepted evidence: the op name appears in the VJP phase (inline branch)
+    #    or is registered in the vjp_handlers table (table-driven dispatch).
     autodiff = read("src/math/lancius_autodiff.c")
     marker = "grad_map[loss_node->id] ="
     if marker not in autodiff:
@@ -93,7 +118,10 @@ def main():
         vjp_text = autodiff[autodiff.index(marker):]
     for r in table:
         if "DIFFERENTIABLE" in r["flags"]:
-            if f"LANCIUS_OP_{r['op']}" not in vjp_text:
+            op = f"LANCIUS_OP_{r['op']}"
+            in_table = re.search(rf"\[\s*{re.escape(op)}\s*\]\s*=", autodiff) is not None
+            in_vjp = op in vjp_text
+            if not (in_table or in_vjp):
                 errors.append(
                     f"{r['op']}: marked DIFFERENTIABLE but absent from the VJP phase"
                 )
@@ -137,6 +165,37 @@ def main():
             errors.append(
                 f"{op}: model id {mid} != IR id {table_ops.index(op)}"
             )
+
+    # 6. Every persistable (forward) op must have a shape-inference rule so
+    #    dynamic shapes (lancius_graph_propagate_shapes) work for it.
+    shape_infer = read("src/ir/lancius_shape_infer.c")
+    for r in table:
+        if "PERSISTABLE" in r["flags"] and f"LANCIUS_OP_{r['op']}" not in shape_infer:
+            errors.append(f"{r['op']}: persistable but no shape-inference rule")
+
+    # 7. Every op must name a runtime execution site. Ops with no runtime
+    #    branch are allowed only if they are the known KV-cache placeholders:
+    #    not persistable, not differentiable, and rejected by the executor.
+    PLACEHOLDER_OPS = {"KV_CACHE_READ", "KV_CACHE_WRITE"}
+    runtime_files = [
+        "src/runtime/lancius_scheduler_dispatch.c",
+        "src/runtime/lancius_vision_ops.c",
+        "src/runtime/lancius_transformer.c",
+        "src/runtime/lancius_scheduler.c",
+        "src/runtime/lancius_scheduler_waves.c",
+    ]
+    runtime = "\n".join(read(p) for p in runtime_files)
+    for r in table:
+        op_ref = f"LANCIUS_OP_{r['op']}"
+        if op_ref in runtime:
+            continue
+        if r["op"] in PLACEHOLDER_OPS:
+            if "DIFFERENTIABLE" in r["flags"] or "PERSISTABLE" in r["flags"]:
+                errors.append(
+                    f"{r['op']}: placeholder op must not be differentiable or persistable"
+                )
+            continue
+        errors.append(f"{r['op']}: no runtime execution site in {runtime_files}")
 
     if errors:
         print("OP REGISTRY AUDIT: FAILED")

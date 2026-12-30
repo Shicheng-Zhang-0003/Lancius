@@ -167,10 +167,14 @@ try "stable api: graph destroy forgets tensor handles" \
     '            handle_unregister_tensor(t->handle);' \
     '            /* mutation: handle_unregister_tensor(t->handle); */'
 
-try "kernels: matmul wrong stride (b[k*N+c] -> b[k*N+c+1])" \
+try "kernels: matmul wrong column index (c -> (c+1) % cn)" \
     src/math/lancius_kernels.c \
-    'out[r*N + c] += val * b[k*N + c];' \
-    'out[r*N + c] += val * b[k*N + c + 1];'
+    '                        for(size_t c=0; c<cn; c++) {
+                            orow[c] += val * brow[c];
+                        }' \
+    '                        for(size_t c=0; c<cn; c++) {
+                            orow[c] += val * brow[(c + 1) % cn];
+                        }'
 
 try "kernels: layernorm uses SAMPLE variance (n-1)" \
     src/math/lancius_kernels.c \
@@ -197,10 +201,14 @@ try "kernels: GELU coefficient 0.044715 -> 0.0447151" \
     '0.5 * x * (1.0 + tanh(sqrt_2_over_pi * (x + 0.044715 * x * x * x)));' \
     '0.5 * x * (1.0 + tanh(sqrt_2_over_pi * (x + 0.0447151 * x * x * x)));'
 
-try "kernels: RoPE theta base 10000 -> 1000" \
+try "kernels: RoPE theta base 10000 -> 1000 (forward)" \
     src/math/lancius_kernels.c \
-    'double freq = 1.0 / pow(10000.0, (double)d / (double)head_dim);' \
-    'double freq = 1.0 / pow(1000.0, (double)d / (double)head_dim);'
+    '            for(size_t h=0; h<n_heads; h++) {
+                for(size_t d=0; d<head_dim; d+=2) {
+                    double freq = 1.0 / pow(10000.0, (double)d / (double)head_dim);' \
+    '            for(size_t h=0; h<n_heads; h++) {
+                for(size_t d=0; d<head_dim; d+=2) {
+                    double freq = 1.0 / pow(1000.0, (double)d / (double)head_dim);'
 
 try "kernels: INT8 conv accumulator narrowed to int32" \
     src/math/lancius_kernels.c \
@@ -238,13 +246,13 @@ try "scheduler: SUM_AXIS_ND loses its terminating return (V7 defect)" \
 
 try "scheduler: softmax forgets the max-subtraction" \
     src/runtime/lancius_scheduler.c \
-    'for(size_t c=0; c<C; c++) { n->runtime_data[r*C+c] = exp(a[r*C+c] - max_val); sum += n->runtime_data[r*C+c]; }' \
-    'for(size_t c=0; c<C; c++) { n->runtime_data[r*C+c] = exp(a[r*C+c]); sum += n->runtime_data[r*C+c]; }'
+    'for(size_t c=0; c<C; c++) { n->rt->buffer[r*C+c] = exp(a[r*C+c] - max_val); sum += n->rt->buffer[r*C+c]; }' \
+    'for(size_t c=0; c<C; c++) { n->rt->buffer[r*C+c] = exp(a[r*C+c]); sum += n->rt->buffer[r*C+c]; }'
 
 try "scheduler: SUM_AXIS0 sums along the wrong axis" \
     src/runtime/lancius_scheduler.c \
-    'for(size_t r=0; r<R; r++) for(size_t c=0; c<C; c++) n->runtime_data[c] += a[r*C + c];' \
-    'for(size_t r=0; r<R; r++) for(size_t c=0; c<C; c++) n->runtime_data[c] += a[r*C + (C - 1 - c)];'
+    'for(size_t r=0; r<R; r++) for(size_t c=0; c<C; c++) n->rt->buffer[c] += a[r*C + c];' \
+    'for(size_t r=0; r<R; r++) for(size_t c=0; c<C; c++) n->rt->buffer[c] += a[r*C + (C - 1 - c)];'
 
 try "train: AdamW decoupled decay becomes coupled" \
     src/train/lancius_train.c \
@@ -253,12 +261,12 @@ try "train: AdamW decoupled decay becomes coupled" \
 
 try "train: clip_global_norm rescales when it should not" \
     src/train/lancius_train.c \
-    'if (norm > max_norm) {
-        double scale = max_norm / norm;
-        for (t = 0; t < ntensors; ++t) {' \
-    'if (norm > 0.0) {
-        double scale = max_norm / norm;
-        for (t = 0; t < ntensors; ++t) {'
+    '        if (scale > max_norm / root_ssq) {
+            double clipped_scale = max_norm / root_ssq;
+            for (t = 0; t < ntensors; ++t) {' \
+    '        if (scale > 0.0) {
+            double clipped_scale = max_norm / root_ssq;
+            for (t = 0; t < ntensors; ++t) {'
 
 try "arena: DEFAULT alignment 32B -> 16B (breaks the AVX2 contract)" \
     src/core/lancius_arena.c \
@@ -300,14 +308,10 @@ try "optimizer: fusion fires even when shapes differ" \
     'if (memcmp(conv->shape, n->shape, 4 * sizeof(size_t)) != 0) continue;' \
     'if (0) continue;'
 
-try "trainer: global-norm clip uses L1 instead of L2" \
+try "trainer: global-norm clip uses L4 instead of L2" \
     src/train/lancius_train.c \
-    'sum += g[i] * g[i];
-    }
-    norm = sqrt(sum);' \
-    'sum += g[i] * g[i];
-    }
-    norm = sum;'
+    '            else lassq_add(gs[t][i], &scale, &ssq);' \
+    '            else lassq_add(fabs(gs[t][i]) * fabs(gs[t][i]), &scale, &ssq);'
 
 echo
 echo "=== summary ==="

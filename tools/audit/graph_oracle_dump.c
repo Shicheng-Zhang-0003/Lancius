@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
         bind(in, z);
         REQUIRE(run(g), "softmax executed");
         wd("softmax_in.bin", z, R*C);
-        wd("softmax_out.bin", sm->runtime_data, R*C);
+        wd("softmax_out.bin", sm->rt->buffer, R*C);
         lancius_graph_destroy(g);
         {
             /* fresh graph: shift-invariance must hold for the SAME logits+7.5 */
@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
             lancius_node* s2 = lancius_softmax(g2, i2);
             bind(i2, z2);
             REQUIRE(run(g2), "softmax executed (shifted)");
-            wd("softmax_out2.bin", s2->runtime_data, R*C);
+            wd("softmax_out2.bin", s2->rt->buffer, R*C);
             lancius_graph_destroy(g2);
         }
         free(z); free(z2);
@@ -140,8 +140,8 @@ int main(int argc, char** argv) {
             char n[64];
             snprintf(n, sizeof(n), "%s_z.bin", tag);   wd(n, z, R*C);
             snprintf(n, sizeof(n), "%s_dy.bin", tag);  wd(n, dy, R*C);
-            snprintf(n, sizeof(n), "%s_y.bin", tag);   wd(n, sm->runtime_data, R*C);
-            snprintf(n, sizeof(n), "%s_dx.bin", tag);  wd(n, bw->runtime_data, R*C);
+            snprintf(n, sizeof(n), "%s_y.bin", tag);   wd(n, sm->rt->buffer, R*C);
+            snprintf(n, sizeof(n), "%s_dx.bin", tag);  wd(n, bw->rt->buffer, R*C);
             lancius_graph_destroy(g);
             free(z); free(dy);
         }
@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
         REQUIRE(run(g), "cross_entropy executed");
         wd("ce_logits.bin", lg, R*C);
         wi("ce_labels.bin", lab, R);
-        wd("ce_loss.bin", ce->runtime_data, 1);
+        wd("ce_loss.bin", ce->rt->buffer, 1);
         lancius_graph_destroy(g);
         free(lg); free(lb); free(oh);
     }
@@ -187,7 +187,7 @@ int main(int argc, char** argv) {
         REQUIRE(m != NULL, "mse node built");
         REQUIRE(run(g), "mse executed");
         wd("mse_p.bin", p, R*C); wd("mse_y.bin", y, R*C);
-        wd("mse_loss.bin", m->runtime_data, 1);
+        wd("mse_loss.bin", m->rt->buffer, 1);
         lancius_graph_destroy(g);
         free(p); free(y);
     }
@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
         REQUIRE(o != NULL, "3D broadcast add built");
         REQUIRE(run(g), "3D broadcast add executed");
         wd("bcast_a.bin", a, 8); wd("bcast_b.bin", b, 24);
-        wd("bcast_out.bin", o->runtime_data, 24);
+        wd("bcast_out.bin", o->rt->buffer, 24);
         lancius_graph_destroy(g); free(a); free(b);
     }
     {
@@ -219,7 +219,7 @@ int main(int argc, char** argv) {
         REQUIRE(o != NULL, "2D mul built");
         REQUIRE(run(g), "2D mul executed");
         wd("bcast2_a.bin", a, N*C); wd("bcast2_b.bin", b, N*C);
-        wd("bcast2_out.bin", o->runtime_data, N*C);
+        wd("bcast2_out.bin", o->rt->buffer, N*C);
         lancius_graph_destroy(g); free(a); free(b);
     }
     {
@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
         REQUIRE(o != NULL, "4D broadcast sub built");
         REQUIRE(run(g), "4D broadcast sub executed");
         wd("bcast4_a.bin", a, N*W); wd("bcast4_b.bin", b, N*C*H*W);
-        wd("bcast4_out.bin", o->runtime_data, N*C*H*W);
+        wd("bcast4_out.bin", o->rt->buffer, N*C*H*W);
         lancius_graph_destroy(g); free(a); free(b);
     }
 
@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
             REQUIRE(run(g), cases[ci].tag);
             char nm[128];
             snprintf(nm, sizeof(nm), "%s_in.bin", cases[ci].tag);  wd(nm, x, nelem);
-            snprintf(nm, sizeof(nm), "%s_out.bin", cases[ci].tag); wd(nm, o->runtime_data, oe);
+            snprintf(nm, sizeof(nm), "%s_out.bin", cases[ci].tag); wd(nm, o->rt->buffer, oe);
             lancius_graph_destroy(g); free(x);
         }
     }
@@ -284,7 +284,7 @@ int main(int argc, char** argv) {
         REQUIRE(o != NULL, "matmul_batched built");
         REQUIRE(run(g), "matmul_batched executed");
         wd("mmb_a.bin", a, B*M*K); wd("mmb_w.bin", b, B*K*N);
-        wd("mmb_out.bin", o->runtime_data, B*M*N);
+        wd("mmb_out.bin", o->rt->buffer, B*M*N);
         wm("mmb.meta", (size_t[]){B,M,K,N}, 4);
         lancius_graph_destroy(g); free(a); free(b);
     }
@@ -302,7 +302,7 @@ int main(int argc, char** argv) {
         REQUIRE(o != NULL, "permute built");
         REQUIRE(run(g), "permute executed");
         wd("perm_in.bin", x, N*C*H*W);
-        wd("perm_out.bin", o->runtime_data, N*C*H*W);
+        wd("perm_out.bin", o->rt->buffer, N*C*H*W);
         lancius_graph_destroy(g); free(x);
     }
 
@@ -331,8 +331,8 @@ int main(int argc, char** argv) {
         wd("convbwd_in.bin", in, N*Cin*Hin*Win);
         wd("convbwd_w.bin", w, Cout*Cin*Kh*Kw);
         wd("convbwd_g.bin", g, N*Cout*Hout*Wout);
-        wd("convbwd_din.bin", dgi->runtime_data, N*Cin*Hin*Win);
-        wd("convbwd_dw.bin", dgw->runtime_data, Cout*Cin*Kh*Kw);
+        wd("convbwd_din.bin", dgi->rt->buffer, N*Cin*Hin*Win);
+        wd("convbwd_dw.bin", dgw->rt->buffer, Cout*Cin*Kh*Kw);
         lancius_graph_destroy(gph); free(in); free(w); free(g);
     }
 
@@ -350,7 +350,7 @@ int main(int argc, char** argv) {
         REQUIRE(o != NULL, "maxpool2d built");
         REQUIRE(run(g), "maxpool2d forward executed");
         wd("pool_in.bin", x, N*C*H*W);
-        wd("pool_out.bin", o->runtime_data, N*C*(H/pool)*(W/pool));
+        wd("pool_out.bin", o->rt->buffer, N*C*(H/pool)*(W/pool));
         wd("pool_grad.bin", gp, N*C*(H/pool)*(W/pool));
         lancius_clear_error();
         {
@@ -365,7 +365,7 @@ int main(int argc, char** argv) {
             lancius_node* d2 = lancius_maxpool2d_bwd(gb, gb2, ib, pool, pool);
             REQUIRE(d2 != NULL, "maxpool2d_bwd built");
             REQUIRE(run(gb), "maxpool2d bwd executed");
-            wd("pool_dx.bin", d2->runtime_data, N*C*H*W);
+            wd("pool_dx.bin", d2->rt->buffer, N*C*H*W);
             lancius_graph_destroy(gb);
         }
         lancius_graph_destroy(g); free(x); free(gp);
@@ -386,13 +386,13 @@ int main(int argc, char** argv) {
         lancius_node* c = lancius_conv2d(gf, in_n, w_n, st, pad);
         lancius_node* r = lancius_relu(gf, c);
         REQUIRE(run(gf), "separate conv->relu executed");
-        wd("fused_sep.bin", r->runtime_data, N*Cout*Hout*Wout);
+        wd("fused_sep.bin", r->rt->buffer, N*Cout*Hout*Wout);
         lancius_optimize_fusion(gf);
         REQUIRE(c->op == LANCIUS_OP_NOP, "conv demoted to NOP by fusion");
         REQUIRE(r->op == LANCIUS_OP_CONV2D_RELU_FUSED, "relu became fused node");
         lancius_clear_error();
         REQUIRE(run(gf), "fused graph executed");
-        wd("fused_out.bin", r->runtime_data, N*Cout*Hout*Wout);
+        wd("fused_out.bin", r->rt->buffer, N*Cout*Hout*Wout);
         wm("fused.meta", (size_t[]){N,Cin,Hin,Win,Cout,Kh,Kw,st,pad,Hout,Wout}, 11);
         wd("fused_in.bin", in, N*Cin*Hin*Win);
         wd("fused_w.bin", w, Cout*Cin*Kh*Kw);
@@ -441,7 +441,7 @@ int main(int argc, char** argv) {
             #define DUMPGRAD(var, node, cnt) do { \
                 lancius_node* gn = ((node)->id < tg->max_id) ? tg->grad_nodes[(node)->id] : NULL; \
                 checks++; \
-                if (gn && gn->runtime_data) { snprintf(nm,sizeof(nm),"%s.bin",var); wd(nm, gn->runtime_data, cnt); } \
+                if (gn && gn->rt->buffer) { snprintf(nm,sizeof(nm),"%s.bin",var); wd(nm, gn->rt->buffer, cnt); } \
                 else { failures++; printf("  PROBE FAIL: missing grad %s\\n", var); } } while (0)
             DUMPGRAD("ad_dx", xn, Bn*In);
             DUMPGRAD("ad_dw1", w1, In*H1);
