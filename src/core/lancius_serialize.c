@@ -135,7 +135,7 @@ __attribute__((unused)) static int lancius_graph_save_v1_legacy(lancius_graph* g
             CHECKED_WRITE(&source_id_le, sizeof(uint32_t), 1, f);
         }
 
-        has_weights = (n->op == LANCIUS_OP_INPUT && (n->runtime_data != NULL || n->runtime_data_int8 != NULL || n->runtime_data_f32 != NULL)) ? 1 : 0;
+        has_weights = (n->op == LANCIUS_OP_INPUT && (n->rt->buffer != NULL || n->rt->buffer_int8 != NULL || n->rt->buffer_f32 != NULL)) ? 1 : 0;
         CHECKED_WRITE(&has_weights, sizeof(uint8_t), 1, f);
         if (has_weights) {
             /* Despot truth: never abort() from a library save path. */
@@ -148,28 +148,28 @@ __attribute__((unused)) static int lancius_graph_save_v1_legacy(lancius_graph* g
             double scale_le = ser_to_le_double(n->scale);
             CHECKED_WRITE(&scale_le, sizeof(double), 1, f);
             if (dtype == LANCIUS_DTYPE_INT8) {
-                if (!n->runtime_data_int8) goto wfail;
-                CHECKED_WRITE(n->runtime_data_int8, sizeof(int8_t), elems, f);
+                if (!n->rt->buffer_int8) goto wfail;
+                CHECKED_WRITE(n->rt->buffer_int8, sizeof(int8_t), elems, f);
             } else if (dtype == LANCIUS_DTYPE_FP32) {
                 /* Despot V6 truth: FP32 weights persist (were dropped as no-weights). */
-                if (!n->runtime_data_f32) goto wfail;
+                if (!n->rt->buffer_f32) goto wfail;
                 if (ser_is_little_endian()) {
-                    CHECKED_WRITE(n->runtime_data_f32, sizeof(float), elems, f);
+                    CHECKED_WRITE(n->rt->buffer_f32, sizeof(float), elems, f);
                 } else {
                     for (size_t j = 0; j < elems; j++) {
-                        uint32_t u; memcpy(&u, &n->runtime_data_f32[j], 4);
+                        uint32_t u; memcpy(&u, &n->rt->buffer_f32[j], 4);
                         u = ser_to_le32(u);
                         CHECKED_WRITE(&u, 4, 1, f);
                     }
                 }
             } else {
-                if (!n->runtime_data) goto wfail;
+                if (!n->rt->buffer) goto wfail;
                 if (ser_is_little_endian()) {
-                    CHECKED_WRITE(n->runtime_data, sizeof(double), elems, f);
+                    CHECKED_WRITE(n->rt->buffer, sizeof(double), elems, f);
                 } else {
                     /* v12R1 fix: byte-swap FP64 payload on big-endian hosts. */
                     for (size_t j = 0; j < elems; j++) {
-                        double sv = ser_bswap_double(n->runtime_data[j]);
+                        double sv = ser_bswap_double(((double*)n->rt->buffer)[j]);
                         CHECKED_WRITE(&sv, sizeof(double), 1, f);
                     }
                 }
@@ -398,37 +398,37 @@ lancius_graph* lancius_graph_load(const char* path) {
                     if (!(n->scale > 0.0)) { free(in_ids); goto fail; }
                 }
                 if (n->dtype == LANCIUS_DTYPE_INT8) {
-                    n->runtime_data_int8 = (int8_t*)malloc(elems ? elems : 1);
-                    if (!n->runtime_data_int8) { free(in_ids); goto fail; }
+                    n->rt->buffer_int8 = (int8_t*)malloc(elems ? elems : 1);
+                    if (!n->rt->buffer_int8) { free(in_ids); goto fail; }
                     /* Despot V9 truth: truncated payload leaked the just-malloced
                      * buffer (was free(in_ids)+goto fail without free(buf);
                      * buffer not yet bound OWNED so destroy could not reclaim).
                      * Free before fail on every short-read. */
-                    if (fread(n->runtime_data_int8, sizeof(int8_t), elems, f) != elems) { free(n->runtime_data_int8); n->runtime_data_int8 = NULL; free(in_ids); goto fail; }
-                    lancius_node_bind_owned_heap_int8(n, n->runtime_data_int8); /* A2 */
+                    if (fread(n->rt->buffer_int8, sizeof(int8_t), elems, f) != elems) { free(n->rt->buffer_int8); n->rt->buffer_int8 = NULL; free(in_ids); goto fail; }
+                    lancius_node_bind_owned_heap_int8(n, n->rt->buffer_int8); /* A2 */
                 } else if (n->dtype == LANCIUS_DTYPE_FP32) {
                     /* Despot V6 truth: FP32 payload loads (was coerced to FP64). */
-                    n->runtime_data_f32 = (float*)malloc(elems ? elems * sizeof(float) : 1);
-                    if (!n->runtime_data_f32) { free(in_ids); goto fail; }
-                    if (fread(n->runtime_data_f32, sizeof(float), elems, f) != elems) { free(n->runtime_data_f32); n->runtime_data_f32 = NULL; free(in_ids); goto fail; }
+                    n->rt->buffer_f32 = (float*)malloc(elems ? elems * sizeof(float) : 1);
+                    if (!n->rt->buffer_f32) { free(in_ids); goto fail; }
+                    if (fread(n->rt->buffer_f32, sizeof(float), elems, f) != elems) { free(n->rt->buffer_f32); n->rt->buffer_f32 = NULL; free(in_ids); goto fail; }
                     if (!ser_is_little_endian()) {
                         for (size_t j = 0; j < elems; j++) {
-                            uint32_t u; memcpy(&u, &n->runtime_data_f32[j], 4);
+                            uint32_t u; memcpy(&u, &n->rt->buffer_f32[j], 4);
                             u = ser_from_le32(u);
-                            memcpy(&n->runtime_data_f32[j], &u, 4);
+                            memcpy(&n->rt->buffer_f32[j], &u, 4);
                         }
                     }
-                    lancius_node_bind_owned_heap_f32(n, n->runtime_data_f32);
+                    lancius_node_bind_owned_heap_f32(n, n->rt->buffer_f32);
                 } else {
-                    n->runtime_data = (double*)malloc(elems ? elems * sizeof(double) : 1);
-                    if (!n->runtime_data) { free(in_ids); goto fail; }
-                    if (fread(n->runtime_data, sizeof(double), elems, f) != elems) { free(n->runtime_data); n->runtime_data = NULL; free(in_ids); goto fail; }
+                    n->rt->buffer = (double*)malloc(elems ? elems * sizeof(double) : 1);
+                    if (!n->rt->buffer) { free(in_ids); goto fail; }
+                    if (fread(n->rt->buffer, sizeof(double), elems, f) != elems) { free(n->rt->buffer); n->rt->buffer = NULL; free(in_ids); goto fail; }
                     if (!ser_is_little_endian()) {
                         /* v12R1 fix: byte-swap FP64 payload on big-endian hosts. */
                         for (size_t j = 0; j < elems; j++)
-                            n->runtime_data[j] = ser_bswap_double(n->runtime_data[j]);
+                            ((double*)n->rt->buffer)[j] = ser_bswap_double(((double*)n->rt->buffer)[j]);
                     }
-                    lancius_node_bind_owned_heap(n, n->runtime_data); /* A2 */
+                    lancius_node_bind_owned_heap(n, n->rt->buffer); /* A2 */
                 }
             }
         }

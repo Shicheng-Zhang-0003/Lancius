@@ -43,6 +43,8 @@ SRCS = src/core/lancius_arena.c \
        src/ir/lancius_layers.c \
        src/ir/lancius_shape_cache.c \
        src/runtime/lancius_scheduler.c \
+       src/runtime/lancius_scheduler_waves.c \
+       src/runtime/lancius_scheduler_dispatch.c \
        src/runtime/lancius_memory_planner.c \
        src/math/lancius_autodiff.c \
        src/math/lancius_kernels.c \
@@ -60,6 +62,7 @@ SRCS = src/core/lancius_arena.c \
        src/train/lancius_train.c \
        src/train/lancius_losses.c \
        src/train/lancius_framework.c \
+       src/train/lancius_exact.c \
        src/runtime/lancius_sandbox.c \
        src/runtime/lancius_distributed.c \
        src/runtime/lancius_grammar.c \
@@ -119,6 +122,8 @@ $(eval $(call LINK,audit_fault_injection,examples/audit_fault_injection.c,-fopen
 $(eval $(call LINK,audit_despot_probe,examples/audit_despot_probe.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_train_lib,examples/audit_train_lib.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_train_framework,examples/audit_train_framework.c,-fopenmp -lpthread))
+$(eval $(call LINK,audit_exact_train,examples/audit_exact_train.c,-fopenmp -lpthread))
+$(eval $(call LINK,train_exact6,examples/train_exact6.c,-fopenmp -lpthread))
 $(eval $(call LINK,train_seq_copy,examples/train_seq_copy.c,-fopenmp -lpthread))
 $(eval $(call LINK,trainlib_dump,tools/audit/trainlib_dump.c,-fopenmp -lpthread))
 $(eval $(call LINK,audit_sandbox,examples/audit_sandbox.c,-fopenmp -lpthread))
@@ -191,7 +196,7 @@ BINS = $(addprefix $(BIN)/,lancius train_mnist train_cifar10 fuzz_lancius \
         audit_known_answer audit_regression_13c \
         audit_transformer_known_answer audit_fp32_path \
         audit_fault_injection audit_despot_probe train_verifier_head \
-        distill_prm800k audit_train_lib audit_train_framework train_seq_copy trainlib_dump audit_sandbox \
+        distill_prm800k audit_train_lib audit_train_framework audit_exact_train train_exact6 train_seq_copy trainlib_dump audit_sandbox \
         train_micromodel eval_verifier audit_sum_axis_nd audit_train_bwd \
         audit_train_converge audit_v7_hardening train_i3 train_i4 train_i5 train_i6 train_verifier train_create audit_embedding_bwd train_unified audit_avx_dot eval_batch batch_verdicts prm_extract_c make_synthetic_corpus_c compact_corpus audit_creation_ops train_generate train_text_lm train_create_judge audit_mixed_precision serve_lancius audit_checkpointing audit_distributed audit_dynamic_shapes audit_layers train_grpo train_dpo train_ppo audit_profiler audit_metrics)
 
@@ -212,8 +217,8 @@ clean:
 	rm -f temp/audit/physics_probe_out.txt
 	@echo "build tree, legacy root binaries and gate scratch removed."
 
-.PHONY: all clean help env check check-long check-sanitizers \
-        check-oracle check-mutation \
+.PHONY: all clean help env check check-code check-train check-long check-sanitizers \
+        check-oracle check-2mc check-mutation \
         check-ubstrict check-physics bench_kernels install uninstall
 
 # ---- terminal friendliness: know where things are without searching -----
@@ -237,10 +242,13 @@ help:
 	@echo
 	@echo "language gates:"
 	@echo "  make check                     full suite + CLI self-test"
+	@echo "  make check-code                code/contract gate only (no trainer convergence)"
+	@echo "  make check-train               trainer convergence + training audits"
 	@echo "  make check-long                + soak_fuzz, fuzz_lancius"
 	@echo "  make check-sanitizers          instrumented lib + all audits under ASan/UBSan/LSan"
 	@echo "  make check-ubstrict            strict UBSan sweep (abort on first finding)"
 	@echo "  make check-oracle              external NumPy/torch oracle"
+	@echo "  make check-2mc                 2MC series gate (2MC contract + 2MC5 + 2MC6 exact primitives)"
 	@echo "  make check-physics             independent IEEE/libm/CRC reference"
 	@echo "  make check-mutation            injects defects, demands red"
 	@echo
@@ -292,7 +300,7 @@ test_ubsan: stress_test test_torture fuzz_lancius
 stress_test fuzz_lancius test_torture soak_fuzz: %: $(BIN)/%
 	@true
 
-check: all
+check-code: all
 	$(BIN)/stress_test
 	$(BIN)/test_torture
 	$(BIN)/test_path_bg
@@ -319,16 +327,34 @@ check: all
 	$(BIN)/audit_metrics
 	$(BIN)/audit_fault_injection
 	$(BIN)/audit_despot_probe
-	$(BIN)/train_verifier_head
-	$(BIN)/distill_prm800k --selftest
-	$(BIN)/audit_train_lib
-	$(BIN)/audit_train_framework
 	$(BIN)/audit_sum_axis_nd
 	$(BIN)/audit_train_bwd
 	$(BIN)/audit_train_converge
 	$(BIN)/audit_sandbox
 	$(BIN)/audit_v7_hardening
 	$(BIN)/audit_creation_ops
+	python3 tools/audit/audit_text_pipeline.py
+	python3 tools/audit/audit_abi.py
+	python3 tools/audit/audit_binding_smoke.py
+	python3 tools/audit/audit_op_registry.py
+	python3 tools/audit/test_2mc_contract.py
+	python3 tools/audit/test_2mc5_contract.py
+	python3 tools/audit/test_2mc6_contract.py
+	python3 tools/audit/audit_safetensors.py
+	python3 tools/audit/audit_serve.py
+	tools/audit/audit_cli_generate.sh
+	$(BIN)/lancius info test_model.lancius
+	$(BIN)/lancius run test_model.lancius --mode static --fill zero
+	$(BIN)/lancius eval test_model.lancius --mode static
+	@echo "code check complete."
+
+check-train: all
+	$(BIN)/train_verifier_head
+	$(BIN)/distill_prm800k --selftest
+	$(BIN)/audit_train_lib
+	$(BIN)/audit_train_framework
+	$(BIN)/audit_exact_train
+	$(BIN)/train_exact6
 	$(BIN)/train_generate
 	$(BIN)/train_text_lm
 	$(BIN)/train_create_judge
@@ -337,17 +363,10 @@ check: all
 	$(BIN)/train_ppo
 	$(BIN)/train_micromodel
 	$(BIN)/eval_verifier
-	python3 tools/audit/audit_text_pipeline.py
-	python3 tools/audit/audit_abi.py
-	python3 tools/audit/audit_binding_smoke.py
-	python3 tools/audit/audit_op_registry.py
-	python3 tools/audit/audit_safetensors.py
-	python3 tools/audit/audit_serve.py
-	tools/audit/audit_cli_generate.sh
-	$(BIN)/lancius info test_model.lancius
-	$(BIN)/lancius run test_model.lancius --mode static --fill zero
-	$(BIN)/lancius eval test_model.lancius --mode static
-	@echo "V1.3-RC1 check complete."
+	@echo "training check complete."
+
+check: check-code check-train
+	@echo "check complete."
 
 check-long: check
 	$(BIN)/soak_fuzz
@@ -366,7 +385,7 @@ SAN_AUDITS = stress_test test_torture fuzz_lancius test_path_bg test_grad_check 
              audit_known_answer audit_regression_13c \
              audit_transformer_known_answer audit_fp32_path audit_mixed_precision audit_checkpointing audit_distributed audit_dynamic_shapes audit_layers audit_profiler audit_metrics \
              audit_fault_injection audit_despot_probe audit_train_lib \
-             audit_sum_axis_nd audit_train_bwd audit_train_converge \
+             audit_exact_train audit_sum_axis_nd audit_train_bwd audit_train_converge \
              audit_sandbox audit_v7_hardening train_micromodel eval_verifier \
              train_verifier_head audit_creation_ops train_text_lm train_create_judge train_grpo train_dpo train_ppo
 # Despot V9: distill_prm800k is standalone (no liblancius.a) so it is not part
@@ -410,6 +429,15 @@ check-ubstrict:
 # NumPy/PyTorch/closed form and compares. Fails nonzero on any divergence. ---
 check-oracle:
 	@./tools/audit/oracle_gate.sh
+
+# --- 2MC contract gate: checker semantics (nonzero components, projective
+# distinctness), wild prompt audit, expert-seed validity, GRPO policy-gradient
+# sign vs finite differences (incl. KL), conformal calibration, 2MC4 oracle;
+# 2MC5 language/checkers/policies; 2MC6 exact-structure primitives ---
+check-2mc:
+	@python3 tools/audit/test_2mc_contract.py
+	@python3 tools/audit/test_2mc5_contract.py
+	@python3 tools/audit/test_2mc6_contract.py
 
 # --- V7: mutation gate. Injects real defects and requires the gate to go red.
 # A gate that cannot fail is decoration; this proves it can. ---

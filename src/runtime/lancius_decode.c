@@ -294,7 +294,7 @@ int lancius_decode_session_reset_at(lancius_decode_session* s, size_t index) {
 static void clear_outputs(lancius_graph* g) {
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* n = g->nodes[i];
-        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->runtime_data = NULL;
+        if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) n->rt->buffer = NULL;
     }
 }
 
@@ -325,8 +325,8 @@ int lancius_decode_session_step_batched(lancius_decode_session* s,
     lancius_clear_error();
     lancius_schedule_execute(s->sched, s->arena);
     if (lancius_get_error() != LANCIUS_ERROR_OK) return -1;
-    if (!s->out->runtime_data) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
-    memcpy(logits_out, s->out->runtime_data, s->vocab * s->batch * sizeof(double));
+    if (!s->out->rt->buffer) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    memcpy(logits_out, s->out->rt->buffer, s->vocab * s->batch * sizeof(double));
     return 0;
 }
 

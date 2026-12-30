@@ -149,25 +149,25 @@ int lancius_sandbox_check_weights(const lancius_graph *g)
         if (elems == 0u) {
             continue;
         }
-        if (n->runtime_data != NULL &&
-            sandbox_scan_f64(n->runtime_data, elems) != 0) {
+        if (n->rt->buffer != NULL &&
+            sandbox_scan_f64(n->rt->buffer, elems) != 0) {
             lancius_set_error(LANCIUS_ERROR_NUMERICAL);
             return -1;
         }
-        if (n->runtime_data_f32 != NULL &&
-            sandbox_scan_f32(n->runtime_data_f32, elems) != 0) {
+        if (n->rt->buffer_f32 != NULL &&
+            sandbox_scan_f32(n->rt->buffer_f32, elems) != 0) {
             lancius_set_error(LANCIUS_ERROR_NUMERICAL);
             return -1;
         }
         if (n->rt != NULL) {
             rt_buf = (const double *)n->rt->buffer;
             rt_f32 = (const float *)n->rt->buffer_f32;
-            if (rt_buf != NULL && rt_buf != n->runtime_data &&
+            if (rt_buf != NULL && rt_buf != n->rt->buffer &&
                 sandbox_scan_f64(rt_buf, elems) != 0) {
                 lancius_set_error(LANCIUS_ERROR_NUMERICAL);
                 return -1;
             }
-            if (rt_f32 != NULL && rt_f32 != n->runtime_data_f32 &&
+            if (rt_f32 != NULL && rt_f32 != n->rt->buffer_f32 &&
                 sandbox_scan_f32(rt_f32, elems) != 0) {
                 lancius_set_error(LANCIUS_ERROR_NUMERICAL);
                 return -1;

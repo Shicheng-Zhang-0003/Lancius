@@ -58,7 +58,7 @@ static lancius_node* alloc_node(lancius_graph* g, lancius_opcode op, uint8_t ndi
 size_t lancius_graph_set_activation_dtype(lancius_graph* g, lancius_dtype dtype) {
     if (!g) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return 0; }
     if (dtype != LANCIUS_DTYPE_FP64 && dtype != LANCIUS_DTYPE_FP32 &&
-        dtype != LANCIUS_DTYPE_BF16) {
+        dtype != LANCIUS_DTYPE_BF16 && dtype != LANCIUS_DTYPE_FP16) {
         lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_DTYPE);
         return 0;
     }
@@ -422,11 +422,19 @@ lancius_node* lancius_broadcast(lancius_graph* g, const lancius_node* a, size_t 
     if (lancius_validate_shape(out, 2) != LANCIUS_ERROR_OK) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
     size_t ae = 0;
     if (!lancius_node_elements_checked(a, &ae)) { lancius_set_error(LANCIUS_ERROR_LIMIT); return NULL; }
-    if (a->ndim != 2 && ae != 1) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
     if (ae != 1) {
-        size_t in_R = a->shape[0], in_C = a->shape[1];
-        int ok = (in_R == 1 && in_C == c) || (in_C == 1 && in_R == r) || (in_R == r && in_C == c);
-        if (!ok) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+        /* Trailing-rank compatibility, matching lancius_broadcast_to_shape
+         * and the BROADCAST executor: a lower-rank source is aligned to the
+         * trailing dims of [r, c] (missing leading dims are 1), and each
+         * aligned source dim must be 1 or equal to the target dim. This
+         * subsumes the old 3-case rule and also admits 1-D sources. */
+        uint8_t nd_a = a->ndim;
+        if (nd_a == 0 || nd_a > 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+        int lead = 2 - (int)nd_a;
+        size_t da0 = (lead > 0) ? 1u : a->shape[0];
+        size_t da1 = (lead > 1) ? 1u : a->shape[(lead > 0) ? 0 : 1];
+        if (!(da0 == 1 || da0 == r)) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+        if (!(da1 == 1 || da1 == c)) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
     }
     lancius_node* n = alloc_node(g, LANCIUS_OP_BROADCAST, 2, 1);
     if (n) { n->shape[0] = r; n->shape[1] = c; n->inputs[0] = a; } return n;
@@ -446,6 +454,22 @@ lancius_node* lancius_softmax_bwd(lancius_graph* g, const lancius_node* grad, co
     if (!grad || !fwd_y) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
     lancius_node* n = alloc_node(g, LANCIUS_OP_SOFTMAX_BWD, grad->ndim, 2);
     if (n) { memcpy(n->shape, grad->shape, sizeof(size_t)*grad->ndim); n->inputs[0] = grad; n->inputs[1] = fwd_y; } return n;
+}
+lancius_node* lancius_log_softmax(lancius_graph* g, const lancius_node* a) {
+    if (!g || !a) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (a->ndim < 1 || a->ndim > 4) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_LOG_SOFTMAX, a->ndim, 1);
+    if (n) { memcpy(n->shape, a->shape, sizeof(size_t)*a->ndim); n->inputs[0] = a; } return n;
+}
+lancius_node* lancius_log_softmax_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_logp) {
+    if (!g || !grad || !fwd_logp) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
+    if (grad->ndim < 1 || grad->ndim > 4 || grad->ndim != fwd_logp->ndim) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL;
+    }
+    for (uint8_t i = 0; i < grad->ndim; i++)
+        if (grad->shape[i] != fwd_logp->shape[i]) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
+    lancius_node* n = alloc_node(g, LANCIUS_OP_LOG_SOFTMAX_BWD, grad->ndim, 2);
+    if (n) { memcpy(n->shape, grad->shape, sizeof(size_t)*grad->ndim); n->inputs[0] = grad; n->inputs[1] = fwd_logp; } return n;
 }
 /* v12R2 generic trainable primitives. Same-shape activation; MSE reduces to
  * scalar with exact-shape pred/target. Framework only: no truth semantics. */
@@ -1102,30 +1126,22 @@ lancius_runtime_state* lancius_node_rt(const lancius_node* n) {
     return n->rt;
 }
 
+/* Legacy sync hooks: kept as no-ops because runtime buffers now live only
+ * in n->rt. Callers may still invoke them. */
 void lancius_runtime_sync_from_legacy(lancius_node* n) {
     if (!n || !n->rt) return;
-
-    n->rt->buffer = n->runtime_data;
-    n->rt->buffer_int8 = n->runtime_data_int8;
-    n->rt->buffer_f32 = n->runtime_data_f32;
-    n->rt->buffer_bf16 = n->runtime_data_bf16;
     n->rt->dtype = n->dtype;
     n->rt->scale = n->scale;
 }
 
 void lancius_runtime_sync_to_legacy(lancius_node* n) {
     if (!n || !n->rt) return;
-
-    n->runtime_data = (double*)(uintptr_t)n->rt->buffer;
-    n->runtime_data_int8 = (int8_t*)(uintptr_t)n->rt->buffer_int8;
-    n->runtime_data_f32 = (float*)(uintptr_t)n->rt->buffer_f32;
     n->dtype = n->rt->dtype;
     n->scale = n->rt->scale;
 }
 
 void lancius_graph_sync_runtime_to_legacy(lancius_graph* g) {
     if (!g) return;
-
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_runtime_sync_to_legacy(g->nodes[i]);
     }
@@ -1135,7 +1151,6 @@ void lancius_graph_sync_runtime_to_legacy(lancius_graph* g) {
 
 void lancius_node_set_owner(lancius_node* n, lancius_memory_owner owner) {
     if (!n || !n->rt) return;
-
     n->rt->owner = owner;
     n->rt->buffer_owner = owner;
     if (n->dtype == LANCIUS_DTYPE_FP32) n->rt->f32_owner = owner;
@@ -1148,163 +1163,106 @@ lancius_memory_owner lancius_node_get_owner(const lancius_node* n) {
 }
 
 void lancius_node_bind_external(lancius_node* n, const void* data) {
-    if (!n) return;
-
-    /* Rebinding must not orphan a graph-owned allocation. */
-    if (n->rt && n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP &&
-        n->runtime_data && n->runtime_data != data) {
-        free((void*)(uintptr_t)n->runtime_data);
+    if (!n || !n->rt) return;
+    if (n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->rt->buffer && n->rt->buffer != data) {
+        free(n->rt->buffer);
     }
-    n->runtime_data = (double*)(uintptr_t)data;
-
-    if (n->rt) {
-        n->rt->buffer = (void*)(uintptr_t)data;
-        n->rt->buffer_owner = LANCIUS_MEMORY_EXTERNAL;
-        n->rt->owner = LANCIUS_MEMORY_EXTERNAL;
-        n->rt->dtype = n->dtype; /* A3 external */
-    }
+    n->rt->buffer = (void*)(uintptr_t)data;
+    n->rt->buffer_owner = LANCIUS_MEMORY_EXTERNAL;
+    n->rt->owner = LANCIUS_MEMORY_EXTERNAL;
+    n->rt->dtype = n->dtype;
 }
 
 void lancius_node_bind_external_int8(lancius_node* n, const int8_t* data) {
-    if (!n) return;
-
-    if (n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP &&
-        n->runtime_data_int8 && n->runtime_data_int8 != data) {
-        free((void*)(uintptr_t)n->runtime_data_int8);
+    if (!n || !n->rt) return;
+    if (n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->rt->buffer_int8 && n->rt->buffer_int8 != data) {
+        free(n->rt->buffer_int8);
     }
-    n->runtime_data_int8 = (int8_t*)(uintptr_t)data;
-
-    if (n->rt) {
-        n->rt->buffer_int8 = data;
-        n->rt->int8_owner = LANCIUS_MEMORY_EXTERNAL;
-    }
+    n->rt->buffer_int8 = (int8_t*)(uintptr_t)data;
+    n->rt->int8_owner = LANCIUS_MEMORY_EXTERNAL;
 }
 
 void lancius_node_bind_owned_heap(lancius_node* n, void* data) {
-    if (!n) return;
-
-    if (!data) {
-        lancius_node_bind_external(n, NULL);
-        return;
+    if (!n || !n->rt) return;
+    if (!data) { lancius_node_bind_external(n, NULL); return; }
+    if (n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->rt->buffer && n->rt->buffer != data) {
+        free(n->rt->buffer);
     }
-
-    if (n->rt && n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP &&
-        n->runtime_data && n->runtime_data != data) {
-        free((void*)(uintptr_t)n->runtime_data);
-    }
-    n->runtime_data = (double*)(uintptr_t)data;
-
-    if (n->rt) {
-        n->rt->buffer = data;
-        n->rt->buffer_owner = LANCIUS_MEMORY_OWNED_HEAP;
-        n->rt->owner = LANCIUS_MEMORY_OWNED_HEAP;
-        n->rt->dtype = n->dtype; /* A3 owned */
-    }
+    n->rt->buffer = data;
+    n->rt->buffer_owner = LANCIUS_MEMORY_OWNED_HEAP;
+    n->rt->owner = LANCIUS_MEMORY_OWNED_HEAP;
+    n->rt->dtype = n->dtype;
 }
 
 void lancius_node_bind_owned_heap_int8(lancius_node* n, int8_t* data) {
-    if (!n) return;
-
-    if (!data) {
-        lancius_node_bind_external_int8(n, NULL);
-        return;
+    if (!n || !n->rt) return;
+    if (!data) { lancius_node_bind_external_int8(n, NULL); return; }
+    if (n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->rt->buffer_int8 && n->rt->buffer_int8 != data) {
+        free(n->rt->buffer_int8);
     }
-
-    if (n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP &&
-        n->runtime_data_int8 && n->runtime_data_int8 != data) {
-        free((void*)(uintptr_t)n->runtime_data_int8);
-    }
-    n->runtime_data_int8 = (int8_t*)(uintptr_t)data;
-
-    if (n->rt) {
-        n->rt->buffer_int8 = data;
-        n->rt->int8_owner = LANCIUS_MEMORY_OWNED_HEAP;
-        if (n->dtype == LANCIUS_DTYPE_INT8) n->rt->dtype = LANCIUS_DTYPE_INT8; /* A3 int8 */
-    }
+    n->rt->buffer_int8 = data;
+    n->rt->int8_owner = LANCIUS_MEMORY_OWNED_HEAP;
+    if (n->dtype == LANCIUS_DTYPE_INT8) n->rt->dtype = LANCIUS_DTYPE_INT8;
 }
 
 void lancius_node_bind_external_f32(lancius_node* n, float* data) {
-    if (!n) return;
-
-    if (n->rt && n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP &&
-        n->runtime_data_f32 && n->runtime_data_f32 != data) {
-        free((void*)(uintptr_t)n->runtime_data_f32);
+    if (!n || !n->rt) return;
+    if (n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->rt->buffer_f32 && n->rt->buffer_f32 != data) {
+        free(n->rt->buffer_f32);
     }
-    n->runtime_data_f32 = data;
-
-    if (n->rt) {
-        n->rt->buffer_f32 = data;
-        n->rt->f32_owner = LANCIUS_MEMORY_EXTERNAL;
-        if (data) n->rt->dtype = LANCIUS_DTYPE_FP32;
-    }
-
-    if (data) n->dtype = LANCIUS_DTYPE_FP32;
+    n->rt->buffer_f32 = data;
+    n->rt->f32_owner = LANCIUS_MEMORY_EXTERNAL;
+    if (data) { n->rt->dtype = LANCIUS_DTYPE_FP32; n->dtype = LANCIUS_DTYPE_FP32; }
 }
 
 void lancius_node_bind_owned_heap_f32(lancius_node* n, float* data) {
-    if (!n) return;
-
-    if (!data) {
-        lancius_node_bind_external_f32(n, NULL);
-        return;
+    if (!n || !n->rt) return;
+    if (!data) { lancius_node_bind_external_f32(n, NULL); return; }
+    if (n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP &&
+        n->rt->buffer_f32 && n->rt->buffer_f32 != data) {
+        free(n->rt->buffer_f32);
     }
-
-    if (n->rt && n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP &&
-        n->runtime_data_f32 && n->runtime_data_f32 != data) {
-        free((void*)(uintptr_t)n->runtime_data_f32);
-    }
-    n->runtime_data_f32 = data;
-
-    if (n->rt) {
-        n->rt->buffer_f32 = data;
-        n->rt->f32_owner = LANCIUS_MEMORY_OWNED_HEAP;
-        n->rt->dtype = LANCIUS_DTYPE_FP32;
-    }
-
+    n->rt->buffer_f32 = data;
+    n->rt->f32_owner = LANCIUS_MEMORY_OWNED_HEAP;
+    n->rt->dtype = LANCIUS_DTYPE_FP32;
     n->dtype = LANCIUS_DTYPE_FP32;
 }
 
 void lancius_node_release_owned(lancius_node* n) {
-    if (!n) return;
+    if (!n || !n->rt) return;
 
-    if (n->rt) {
-        if (n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP && n->runtime_data) {
-            free((void*)(uintptr_t)n->runtime_data);
-            n->runtime_data = NULL;
-            n->rt->buffer = NULL;
-            n->rt->buffer_owner = LANCIUS_MEMORY_EXTERNAL;
-        }
-
-        if (n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP && n->runtime_data_int8) {
-            free((void*)(uintptr_t)n->runtime_data_int8);
-            n->runtime_data_int8 = NULL;
-            n->rt->buffer_int8 = NULL;
-            n->rt->int8_owner = LANCIUS_MEMORY_EXTERNAL;
-        }
-
-        /* Despot truth: f32 has its own owner (was aliased to buffer_owner,
-         * leaking owned f32 or freeing external fp64). */
-        if (n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP && n->runtime_data_f32) {
-            free((void*)(uintptr_t)n->runtime_data_f32);
-            n->runtime_data_f32 = NULL;
-            n->rt->buffer_f32 = NULL;
-            n->rt->f32_owner = LANCIUS_MEMORY_EXTERNAL;
-        }
-
-        /* v12R1: per-channel quantization scales are a plain heap allocation. */
-        if (n->rt->scale_per_channel) {
-            free(n->rt->scale_per_channel);
-            n->rt->scale_per_channel = NULL;
-            n->rt->scale_channels = 0;
-        }
-
-        if (
-            n->rt->buffer_owner == LANCIUS_MEMORY_EXTERNAL &&
-            n->rt->int8_owner == LANCIUS_MEMORY_EXTERNAL &&
-            n->rt->f32_owner == LANCIUS_MEMORY_EXTERNAL
-        ) {
-            n->rt->owner = LANCIUS_MEMORY_EXTERNAL;
-        }
+    if (n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP && n->rt->buffer) {
+        free(n->rt->buffer);
+        n->rt->buffer = NULL;
+        n->rt->buffer_owner = LANCIUS_MEMORY_EXTERNAL;
+    }
+    if (n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP && n->rt->buffer_int8) {
+        free(n->rt->buffer_int8);
+        n->rt->buffer_int8 = NULL;
+        n->rt->int8_owner = LANCIUS_MEMORY_EXTERNAL;
+    }
+    /* Despot truth: f32 has its own owner (was aliased to buffer_owner,
+     * leaking owned f32 or freeing external fp64). */
+    if (n->rt->f32_owner == LANCIUS_MEMORY_OWNED_HEAP && n->rt->buffer_f32) {
+        free(n->rt->buffer_f32);
+        n->rt->buffer_f32 = NULL;
+        n->rt->f32_owner = LANCIUS_MEMORY_EXTERNAL;
+    }
+    /* v12R1: per-channel quantization scales are a plain heap allocation. */
+    if (n->rt->scale_per_channel) {
+        free(n->rt->scale_per_channel);
+        n->rt->scale_per_channel = NULL;
+        n->rt->scale_channels = 0;
+    }
+    if (n->rt->buffer_owner == LANCIUS_MEMORY_EXTERNAL &&
+        n->rt->int8_owner == LANCIUS_MEMORY_EXTERNAL &&
+        n->rt->f32_owner == LANCIUS_MEMORY_EXTERNAL) {
+        n->rt->owner = LANCIUS_MEMORY_EXTERNAL;
     }
 }
 

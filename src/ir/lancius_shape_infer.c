@@ -68,6 +68,7 @@ static int infer_node(lancius_node* n) {
         case LANCIUS_OP_RELU: case LANCIUS_OP_GELU: case LANCIUS_OP_EXP:
         case LANCIUS_OP_LOG: case LANCIUS_OP_SIGMOID: case LANCIUS_OP_TANH:
         case LANCIUS_OP_SOFTMAX: case LANCIUS_OP_DROPOUT: case LANCIUS_OP_ROPE:
+        case LANCIUS_OP_LOG_SOFTMAX:
             return same_as_input(n, in0);
 
         case LANCIUS_OP_ADD: case LANCIUS_OP_SUB: case LANCIUS_OP_MUL:

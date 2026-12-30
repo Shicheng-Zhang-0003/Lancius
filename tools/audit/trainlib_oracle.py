@@ -163,10 +163,128 @@ def audit_lr():
                   f"lancius={got:.17g} lrmin={lrmin:g} HF_would_give={ref_hf_plain:.17g}")
 
 
+def _log_softmax(x):
+    m = x.max(axis=1, keepdims=True)
+    z = x - m
+    return z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+
+
+def _nll_rows(logits, ids):
+    return -_log_softmax(logits)[np.arange(len(ids)), ids]
+
+
+def audit_rl():
+    """Loss-library functions vs independent NumPy formulas.
+
+    The C probe only emits numbers; every reference below is recomputed from
+    the mathematical definition (stable log-softmax, clipped surrogates,
+    softplus preference loss, GAE recursion), never from Lancius code.
+    """
+    path = f"{DUMPS}.rl"
+    if not os.path.exists(path):
+        check("RL loss dump present", False, f"missing {path}")
+        return
+    got = {}
+    for line in open(path):
+        parts = line.split()
+        if len(parts) == 3:
+            got[(parts[0], int(parts[1]))] = float(parts[2])
+
+    def close(tag, want, tol=1e-11):
+        val = got.get((tag, -1), float("nan"))
+        err = abs(val - want)
+        check(f"RL {tag} matches NumPy reference", np.isfinite(val) and err <= tol * (1.0 + abs(want)),
+              f"lancius={val:.17g} want={want:.17g} |diff|={err:.3e}")
+
+    # --- KL rows [3,4], row 0 has a 2000-logit gap (finite by log-softmax)
+    P = np.array([[0.0, 1000.0, -1000.0, 2.0],
+                  [3.0, 1.0, -1.0, 0.0],
+                  [500.0, 500.0, 499.0, 1.0]])
+    Q = np.array([[0.0, -1000.0, 1000.0, -2.0],
+                  [-1.0, 2.0, 0.0, 3.0],
+                  [-500.0, 1.0, 0.0, -499.0]])
+    lp, lq = _log_softmax(P), _log_softmax(Q)
+    want_kl = (np.exp(lp) * (lp - lq)).sum(axis=1)
+    for r in range(3):
+        val = got.get(("kl", r), float("nan"))
+        check(f"RL kl_rows row {r} matches independent stable log-softmax KL",
+              np.isfinite(val) and abs(val - want_kl[r]) <= 1e-9 * (1.0 + abs(want_kl[r])),
+              f"lancius={val:.17g} want={want_kl[r]:.17g}")
+
+    # --- advantage CE and GRPO
+    LG = np.array([[0.5, -0.2, 1.0, 0.3],
+                   [-0.7, 0.4, 0.2, 0.9],
+                   [1.2, -0.5, 0.1, 0.0]])
+    RF = np.array([[0.1, 0.3, -0.4, 0.8],
+                   [0.6, -0.5, 0.2, 0.0],
+                   [0.2, 0.1, 0.4, -0.3]])
+    ids = np.array([1, 3, 0])
+    adv = np.array([0.8, -0.4, 0.25])
+    lp, lrf = _log_softmax(LG), _log_softmax(RF)
+    want_ace = float(np.mean(adv * (-lp[np.arange(3), ids])))
+    close("advantage_ce", want_ace)
+    kl_rows = (np.exp(lp) * (lp - lrf)).sum(axis=1)
+    close("grpo", want_ace + 0.3 * float(kl_rows.mean()))
+
+    # --- PPO-clipped surrogate
+    nll = -lp[np.arange(3), ids]
+    old_nll = np.array([1.2, 0.7, -1.0])
+    ratio = np.exp(old_nll - nll)
+    clipped = np.clip(ratio, 0.8, 1.2)
+    want_ppo = float(-np.mean(np.minimum(ratio * adv, clipped * adv)))
+    close("ppo", want_ppo)
+
+    # --- DPO pairwise preference
+    PC = np.array([[0.5, -0.2, 1.0, 0.3], [-0.7, 0.4, 0.2, 0.9]])
+    PR = np.array([[0.1, 0.3, -0.4, 0.8], [0.6, -0.5, 0.2, 0.0]])
+    RC = np.array([[0.2, 0.1, 0.5, -0.1], [-0.3, 0.2, 0.1, 0.4]])
+    RR = np.array([[0.0, 0.2, -0.1, 0.3], [0.4, -0.2, 0.0, 0.1]])
+    cid = np.array([1, 3])
+    rid = np.array([2, 0])
+    lp_c = -_nll_rows(PC, cid)
+    lp_r = -_nll_rows(PR, rid)
+    lp_ref_c = -_nll_rows(RC, cid)
+    lp_ref_r = -_nll_rows(RR, rid)
+    margin = 0.1 * ((lp_c - lp_r) - (lp_ref_c - lp_ref_r))
+    want_dpo = float(np.mean(np.logaddexp(0.0, -margin)))
+    close("dpo", want_dpo)
+
+    # --- clipped value loss
+    v = np.array([0.5, -0.6, 0.2])
+    old_v = np.array([0.1, -0.2, 0.9])
+    ret = np.array([0.5, 0.3, 0.0])
+    v_clip = np.clip(v, old_v - 0.2, old_v + 0.2)
+    want_val = float(np.mean(np.maximum((v - ret) ** 2, (v_clip - ret) ** 2)))
+    close("value", want_val)
+
+    # --- GAE closed form
+    rewards = np.array([1.0, 0.5, -0.2, 2.0])
+    values = np.array([0.3, -0.1, 0.4, 0.2])
+    gae_adv = np.zeros(4)
+    gae_ret = np.zeros(4)
+    gamma, lam = 0.9, 0.8
+    for t in range(4):
+        want = 0.0
+        disc = 1.0
+        for l in range(4 - t):
+            vn = values[t + l + 1] if t + l + 1 < 4 else 0.0
+            want += disc * (rewards[t + l] + gamma * vn - values[t + l])
+            disc *= gamma * lam
+        gae_adv[t] = want
+        gae_ret[t] = want + values[t]
+    for t in range(4):
+        for tag, ref in (("gae_adv", gae_adv), ("gae_ret", gae_ret)):
+            val = got.get((tag, t), float("nan"))
+            check(f"RL {tag}[{t}] matches closed-form GAE",
+                  abs(val - ref[t]) <= 1e-13 * (1.0 + abs(ref[t])),
+                  f"lancius={val:.17g} want={ref[t]:.17g}")
+
+
 def main():
     audit_sgd()
     audit_clip()
     audit_lr()
+    audit_rl()
     npass = sum(1 for _, ok, _ in results if ok)
     nfail = len(results) - npass
     for name, ok, detail in results:

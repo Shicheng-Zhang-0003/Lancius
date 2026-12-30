@@ -1599,6 +1599,61 @@ int kernel_ce_tokens_rows_bwd(double* dlogits, const double* logits, const doubl
     return 0;
 }
 
+/* Row-wise log-softmax over the last axis.  The subtraction of the row
+ * maximum happens on the logits; log(softmax(x)) is never evaluated, so an
+ * entry whose probability underflows to 0 still has a finite log-probability
+ * (x - lse) and 0 * log p stays 0 instead of 0 * -inf = NaN. */
+int kernel_log_softmax(double* out, const double* in, size_t rows, size_t cols) {
+    if (!out || !in) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (rows == 0 || cols == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    for (size_t r = 0; r < rows; r++) {
+        const double* x = in + r * cols;
+        double* y = out + r * cols;
+        double m = x[0];
+        if (!isfinite(m)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        for (size_t c = 1; c < cols; c++) {
+            if (!isfinite(x[c])) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+            if (x[c] > m) m = x[c];
+        }
+        double sum = 0.0;
+        for (size_t c = 0; c < cols; c++) sum += exp(x[c] - m);
+        if (!(sum > 0.0) || !isfinite(sum)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        double lse = m + log(sum);
+        if (!isfinite(lse)) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        for (size_t c = 0; c < cols; c++) {
+            y[c] = x[c] - lse;
+            if (!isfinite(y[c])) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        }
+    }
+    return 0;
+}
+
+/* VJP of log_softmax: dx = dy - softmax(x) * sum_c dy, with
+ * softmax(x) = exp(logp) taken from the forward log-probabilities. */
+int kernel_log_softmax_bwd(double* out, const double* grad, const double* logp,
+                           size_t rows, size_t cols) {
+    if (!out || !grad || !logp) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return -1; }
+    if (rows == 0 || cols == 0) { lancius_set_error(LANCIUS_ERROR_INVALID_SHAPE); return -1; }
+    for (size_t r = 0; r < rows; r++) {
+        const double* dy = grad + r * cols;
+        const double* lp = logp + r * cols;
+        double* d = out + r * cols;
+        double sum = 0.0;
+        for (size_t c = 0; c < cols; c++) {
+            if (!isfinite(dy[c]) || !isfinite(lp[c])) {
+                lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1;
+            }
+            sum += dy[c];
+        }
+        for (size_t c = 0; c < cols; c++) {
+            double p = exp(lp[c]);
+            d[c] = dy[c] - p * sum;
+            if (!isfinite(d[c])) { lancius_set_error(LANCIUS_ERROR_NUMERICAL); return -1; }
+        }
+    }
+    return 0;
+}
+
 int kernel_ce_tokens_bwd(double* dlogits, const double* logits, const double* ids,
                          size_t rows, size_t classes, double grad_out,
                          double ignore_index) {

@@ -68,8 +68,9 @@ lancius_node* lancius_advantage_ce(lancius_graph* g,
  *
  * Use it as the reference-model term of a policy objective:
  * loss = advantage_ce(...) + beta * mean(KL(policy || reference)).
- * Note: it is the softmax-then-log form, so it is finite while the logit
- * gaps stay below the underflow range (~700); extreme logits make 0 * -inf.
+ * log p and log q come from a stable log-softmax over the row, so the row
+ * is finite for every finite logit pair (a probability that underflows to 0
+ * multiplies a finite log-probability: 0 * finite = 0).
  */
 lancius_node* lancius_kl_rows(lancius_graph* g,
                               const lancius_node* logits_p,

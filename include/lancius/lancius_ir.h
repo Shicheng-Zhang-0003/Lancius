@@ -93,7 +93,11 @@ typedef enum {
      * separate so advantages, weights or pairwise margins can scale rows
      * before the reduction. _BWD is a training artifact. */
     LANCIUS_OP_CE_TOKENS_ROWS,
-    LANCIUS_OP_CE_TOKENS_ROWS_BWD
+    LANCIUS_OP_CE_TOKENS_ROWS_BWD,
+    /* Numerically stable row-wise log-softmax (loss building block).
+     * LOG_SOFTMAX is persistable; LOG_SOFTMAX_BWD is a training artifact. */
+    LANCIUS_OP_LOG_SOFTMAX,
+    LANCIUS_OP_LOG_SOFTMAX_BWD
 } lancius_opcode;
 
 typedef struct lancius_node {
@@ -106,14 +110,10 @@ typedef struct lancius_node {
     const struct lancius_node** inputs;
     uint32_t input_count;
     double attr_val;
-    double* runtime_data;
     lancius_dtype dtype;
     double scale;
-    int8_t* runtime_data_int8;
-    float* runtime_data_f32;
-    uint16_t* runtime_data_bf16;
 
-    /* A1: separated mutable runtime state. Legacy fields above remain temporary compatibility mirrors. */
+    /* A1: separated mutable runtime state. Runtime buffers live in rt. */
     lancius_runtime_state* rt;
     // V9.5 TENSOR VIEW FIELDS (Zero-Copy Reshape/Permute/Flatten)
     uint8_t is_view;                    // 1 if this node is a view (no owned memory)
@@ -145,15 +145,14 @@ typedef struct lancius_graph {
 
 /*
  * Despot truth: abort() in a library is wrong (CONTRIBUTING.md: "no abort/exit
- * in library"). This function now returns 0 and sets LANCIUS_ERROR_INTERNAL
- * on invalid rank or overflow. Callers that need to distinguish error from
- * a valid 0-element tensor should use lancius_node_elements_checked().
+ * in library"). This function is a pure accessor: it returns 0 on a NULL or
+ * invalid node and sets no error. Callers that need to distinguish an error
+ * from a valid 0-element tensor should use lancius_node_elements_checked().
  */
 static inline size_t lancius_node_elements(const lancius_node* n) {
     if (!n) return 0;
 
     if (n->ndim > 4) {
-        lancius_set_error(LANCIUS_ERROR_INTERNAL);
         return 0;
     }
 
@@ -168,7 +167,6 @@ static inline size_t lancius_node_elements(const lancius_node* n) {
         }
 
         if (dim > LANCIUS_MAX_TENSOR_ELEMS || e > LANCIUS_MAX_TENSOR_ELEMS / dim) {
-            lancius_set_error(LANCIUS_ERROR_INTERNAL);
             return 0;
         }
 
@@ -271,6 +269,8 @@ size_t lancius_graph_symbol(const lancius_graph* g, const char* name, int* found
 lancius_node* lancius_input(lancius_graph* g, size_t r, size_t c);
 lancius_node* lancius_input_4d(lancius_graph* g, size_t n, size_t c, size_t h, size_t w);
 lancius_node* lancius_input_3d(lancius_graph* g, size_t d0, size_t d1, size_t d2);
+/* 2D constant [r,c]. For rank-1/3/4 scalars use lancius_const_scalar; the
+ * scalar result convention of SUM/MSE/CE is a 2D [1,1] node. */
 lancius_node* lancius_const(lancius_graph* g, double val, size_t r, size_t c);
 lancius_node* lancius_add(lancius_graph* g, const lancius_node* a, const lancius_node* b);
 lancius_node* lancius_sub(lancius_graph* g, const lancius_node* a, const lancius_node* b);
@@ -292,6 +292,11 @@ lancius_node* lancius_flatten(lancius_graph* g, const lancius_node* in);
 
 lancius_node* lancius_relu_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_a);
 lancius_node* lancius_softmax_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_y);
+/* Row-wise log-softmax over the last axis: out = x - max(x) - log(sum(exp(x - max(x)))).
+ * Finite for every finite input; never takes log(softmax(x)). */
+lancius_node* lancius_log_softmax(lancius_graph* g, const lancius_node* a);
+/* VJP: dx = dy - exp(logp) * sum_last_axis(dy). */
+lancius_node* lancius_log_softmax_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_logp);
 /* v12R2 generic trainable primitives (bounded activation + regression loss) */
 lancius_node* lancius_tanh(lancius_graph* g, const lancius_node* a);
 lancius_node* lancius_tanh_bwd(lancius_graph* g, const lancius_node* grad, const lancius_node* fwd_y);

@@ -196,6 +196,13 @@ int kernel_ce_tokens_rows_fwd(double* out_rows, const double* logits, const doub
 int kernel_ce_tokens_rows_bwd(double* dlogits, const double* logits, const double* ids,
                               const double* grad_rows, size_t rows, size_t classes,
                               double ignore_index);
+/* Row-wise log-softmax over the last axis. Computed from shifted logits
+ * (x - max - log sum exp(x - max)); a component that underflows to a zero
+ * probability keeps a finite log-probability. */
+int kernel_log_softmax(double* out, const double* in, size_t rows, size_t cols);
+/* VJP of log_softmax: out[r,c] = grad[r,c] - exp(logp[r,c]) * sum_c grad[r,c]. */
+int kernel_log_softmax_bwd(double* out, const double* grad, const double* logp,
+                           size_t rows, size_t cols);
 
 
 

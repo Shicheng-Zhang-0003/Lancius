@@ -200,21 +200,21 @@ int lancius_graph_save_v2(lancius_graph* g, const char* path) {
         if (n->op == LANCIUS_OP_INPUT) {
             size_t ne = 0;
             if (!lancius_node_elements_checked(n, &ne)) { fclose(f); unlink(tmp); lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
-            if (rn.dtype == LANCIUS_DTYPE_INT8 && n->runtime_data_int8) {
+            if (rn.dtype == LANCIUS_DTYPE_INT8 && n->rt->buffer_int8) {
                 rn.has_weights = 1;
-                data = n->runtime_data_int8;
+                data = n->rt->buffer_int8;
                 elem_size = sizeof(int8_t);
                 elems = ne;
-            } else if (rn.dtype == LANCIUS_DTYPE_FP32 && n->runtime_data_f32) {
+            } else if (rn.dtype == LANCIUS_DTYPE_FP32 && n->rt->buffer_f32) {
                 rn.has_weights = 1;
                 rn.dtype = LANCIUS_DTYPE_FP32;
-                data = n->runtime_data_f32;
+                data = n->rt->buffer_f32;
                 elem_size = sizeof(float);
                 elems = ne;
-            } else if (n->runtime_data) {
+            } else if (n->rt->buffer) {
                 rn.has_weights = 1;
                 rn.dtype = LANCIUS_DTYPE_FP64;
-                data = n->runtime_data;
+                data = n->rt->buffer;
                 elem_size = sizeof(double);
                 elems = ne;
             }
@@ -351,7 +351,7 @@ lancius_graph* lancius_graph_load_v2(const char* path) {
         if (rn.input_count > 16u) goto fail;
         if (rn.weight_elems > 100000000ull) goto fail;
         if (!lancius_dtype_is_valid(rn.dtype)) goto fail;
-        if (rn.op > LANCIUS_MODEL_OP_CE_TOKENS_ROWS) goto fail; /* last persistable */
+        if (rn.op > LANCIUS_MODEL_OP_LOG_SOFTMAX) goto fail; /* last persistable */
         if (!lancius_op_is_persistable((lancius_opcode)rn.op)) goto fail;
         if (rn.dtype != LANCIUS_DTYPE_FP64 && rn.dtype != LANCIUS_DTYPE_INT8 && rn.dtype != LANCIUS_DTYPE_FP32) goto fail;
         // Hostile fix: bound sparse id (DoS via 10M-pointer realloc + O(n^2))
@@ -628,6 +628,10 @@ break;
                 n = lancius_cross_entropy_tokens_rows(g, in0, in1, rn.attr);
                 break;
 
+            case LANCIUS_MODEL_OP_LOG_SOFTMAX:
+                n = lancius_log_softmax(g, in0);
+                break;
+
             case LANCIUS_MODEL_OP_WHERE:
                 n = lancius_where(g, in0, in1, in2);
                 break;
@@ -695,7 +699,7 @@ break;
                         goto fail;
                     }
 
-                    n->runtime_data_int8 = buf;
+                    n->rt->buffer_int8 = buf;
                     lancius_node_bind_owned_heap_int8(n, buf);
                 } else if (rn.dtype == LANCIUS_DTYPE_FP32) {
                     float* buf = (float*)malloc(bytes);
@@ -704,7 +708,7 @@ break;
                         free(buf);
                         goto fail;
                     }
-                    n->runtime_data_f32 = buf;
+                    n->rt->buffer_f32 = buf;
                     lancius_node_bind_owned_heap_f32(n, buf);
                 } else {
                     double* buf = (double*)malloc(bytes);
@@ -715,7 +719,7 @@ break;
                         goto fail;
                     }
 
-                    n->runtime_data = buf;
+                    n->rt->buffer = buf;
                     lancius_node_bind_owned_heap(n, buf);
                 }
             } else {

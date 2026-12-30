@@ -571,7 +571,7 @@ LANCIUS_EXPORT lancius_status lancius_read_output(lancius_tensor_handle t, doubl
     lancius_node* n = unwrap_tensor(t);
     if (!n) { set_error(LANCIUS_ERR_INVALID_HANDLE); return LANCIUS_ERR_INVALID_HANDLE; }
     if (n->dtype != LANCIUS_DTYPE_FP64) { set_error(LANCIUS_ERR_UNSUPPORTED_OP); return LANCIUS_ERR_UNSUPPORTED_OP; }
-    if (!n->runtime_data) { set_error(LANCIUS_ERR_NULL_PTR); return LANCIUS_ERR_NULL_PTR; }
+    if (!n->rt->buffer) { set_error(LANCIUS_ERR_NULL_PTR); return LANCIUS_ERR_NULL_PTR; }
 
     if (buffer_size % sizeof(double) != 0) {
         set_error(LANCIUS_ERR_SHAPE_MISMATCH);
@@ -586,7 +586,7 @@ LANCIUS_EXPORT lancius_status lancius_read_output(lancius_tensor_handle t, doubl
         return LANCIUS_ERR_BUFFER_TOO_SMALL;
     }
     if (elems > SIZE_MAX / sizeof(double)) { set_error(LANCIUS_ERR_OOM); return LANCIUS_ERR_OOM; }
-    memcpy(out_buffer, n->runtime_data, elems * sizeof(double));
+    memcpy(out_buffer, n->rt->buffer, elems * sizeof(double));
     set_error(LANCIUS_OK);
     return LANCIUS_OK;
 }

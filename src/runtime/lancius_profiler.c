@@ -6,7 +6,7 @@
 #include <string.h>
 #include <time.h>
 
-#define PROF_MAX ((size_t)LANCIUS_OP_CE_TOKENS_ROWS_BWD + 1)
+#define PROF_MAX ((size_t)LANCIUS_OP_LOG_SOFTMAX_BWD + 1)
 
 struct lancius_profiler {
     uint64_t count[PROF_MAX];

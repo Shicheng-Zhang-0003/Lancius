@@ -27,6 +27,10 @@ _Static_assert((int)LANCIUS_OP_CE_TOKENS_ROWS == (int)LANCIUS_MODEL_OP_CE_TOKENS
                "CE_TOKENS_ROWS id drift between IR and model format");
 _Static_assert((int)LANCIUS_OP_CE_TOKENS_ROWS_BWD == (int)LANCIUS_MODEL_OP_CE_TOKENS_ROWS_BWD,
                "CE_TOKENS_ROWS_BWD id drift between IR and model format");
+_Static_assert((int)LANCIUS_OP_LOG_SOFTMAX == (int)LANCIUS_MODEL_OP_LOG_SOFTMAX,
+               "LOG_SOFTMAX id drift between IR and model format");
+_Static_assert((int)LANCIUS_OP_LOG_SOFTMAX_BWD == (int)LANCIUS_MODEL_OP_LOG_SOFTMAX_BWD,
+               "LOG_SOFTMAX_BWD id drift between IR and model format");
 _Static_assert((int)LANCIUS_OP_LINEAR_GELU == (int)LANCIUS_MODEL_OP_LINEAR_GELU,
                "last pre-generation op id drift between IR and model format");
 

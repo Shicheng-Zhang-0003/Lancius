@@ -94,10 +94,12 @@ lancius_node* lancius_kl_rows(lancius_graph* g,
     if (!g || !logits_p || !logits_q) { lancius_set_error(LANCIUS_ERROR_NULL_PTR); return NULL; }
     if (logits_p->ndim != 2 || logits_q->ndim != 2) { lancius_set_error(LANCIUS_ERROR_INVALID_RANK); return NULL; }
     if (!same_shape(logits_p, logits_q)) { lancius_set_error(LANCIUS_ERROR_SHAPE_MISMATCH); return NULL; }
-    lancius_node* sp = lancius_softmax(g, logits_p);
-    lancius_node* sq = lancius_softmax(g, logits_q);
-    lancius_node* lp = sp ? lancius_log(g, sp) : NULL;
-    lancius_node* lq = sq ? lancius_log(g, sq) : NULL;
+    /* KL(p || q) = sum_c p_c * (log p_c - log q_c), with log p and log q from
+     * the stable log-softmax.  p_c = exp(log p_c) may underflow to 0, but the
+     * log-probabilities stay finite, so the product is 0, never 0 * -inf. */
+    lancius_node* lp = lancius_log_softmax(g, logits_p);
+    lancius_node* lq = lancius_log_softmax(g, logits_q);
+    lancius_node* sp = lp ? lancius_exp(g, lp) : NULL;
     lancius_node* diff = (lp && lq) ? lancius_sub(g, lp, lq) : NULL;
     lancius_node* prod = (sp && diff) ? lancius_mul(g, sp, diff) : NULL;
     return prod ? lancius_sum_axis1(g, prod) : NULL;

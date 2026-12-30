@@ -27,14 +27,14 @@ void lancius_quantize_graph(lancius_graph* g) {
         lancius_node* n = g->nodes[i];
         if (!n) continue;
         // Quantize weights: 4D Conv2D filters and 2D matmul/linear matrices.
-        if (n->op == LANCIUS_OP_INPUT && n->runtime_data &&
+        if (n->op == LANCIUS_OP_INPUT && n->rt->buffer &&
             (n->ndim == 4 || (n->ndim == 2 && is_matmul_weight(g, n))) &&
             n->dtype == LANCIUS_DTYPE_FP64) {
             size_t elems = 0;
             if (!lancius_node_elements_checked(n, &elems) || elems == 0) continue;
             double max_val = 0.0;
             for(size_t j=0; j<elems; j++) {
-                double abs_v = fabs(n->runtime_data[j]);
+                double abs_v = fabs(n->rt->buffer[j]);
                 if (abs_v > max_val) max_val = abs_v;
             }
             /* Despot truth: all-zero stays FP64; non-finite max (Inf/NaN)
@@ -42,9 +42,9 @@ void lancius_quantize_graph(lancius_graph* g) {
             if (!(max_val > 0.0) || !isfinite(max_val)) continue;
             n->scale = max_val / 127.0;
             /* Despot truth: overwriting a prior owned int8 buffer leaks it. */
-            if (n->runtime_data_int8 && n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP) {
-                free(n->runtime_data_int8);
-                n->runtime_data_int8 = NULL;
+            if (n->rt->buffer_int8 && n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP) {
+                free(n->rt->buffer_int8);
+                n->rt->buffer_int8 = NULL;
                 n->rt->buffer_int8 = NULL;
                 n->rt->int8_owner = LANCIUS_MEMORY_EXTERNAL;
             }
@@ -52,7 +52,9 @@ void lancius_quantize_graph(lancius_graph* g) {
             int8_t* q = (int8_t*)malloc(elems ? elems : 1);
             if (!q) continue;
             for(size_t j=0; j<elems; j++) {
-                double v = round(n->runtime_data[j] / n->scale);
+                /* TFLite's roundWithTiesToEven: rint in the default
+                 * round-to-nearest mode rounds exact halves to even. */
+                double v = rint(n->rt->buffer[j] / n->scale);
                 if (v > 127.0) v = 127.0;
                 if (v < -128.0) v = -128.0;
                 q[j] = (int8_t)v;
@@ -63,10 +65,10 @@ void lancius_quantize_graph(lancius_graph* g) {
                 n->rt->scale_per_channel = NULL;
                 n->rt->scale_channels = 0;
             }
-            n->runtime_data_int8 = q;
+            n->rt->buffer_int8 = q;
             n->dtype = LANCIUS_DTYPE_INT8;
             /* A2: quantized INT8 weights are owned heap buffers */
-            lancius_node_bind_owned_heap_int8(n, n->runtime_data_int8);
+            lancius_node_bind_owned_heap_int8(n, n->rt->buffer_int8);
             /* Despot truth: rt->scale was left stale at 1.0, mis-scaling any
              * rt-based dequant path. Sync it. */
             if (n->rt) n->rt->scale = n->scale;
@@ -89,7 +91,7 @@ void lancius_quantize_graph_per_channel(lancius_graph* g) {
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* n = g->nodes[i];
         if (!n) continue;
-        if (n->op != LANCIUS_OP_INPUT || !n->runtime_data || n->ndim != 4 ||
+        if (n->op != LANCIUS_OP_INPUT || !n->rt->buffer || n->ndim != 4 ||
             n->dtype != LANCIUS_DTYPE_FP64) continue;
 
         size_t elems = 0;
@@ -105,7 +107,7 @@ void lancius_quantize_graph_per_channel(lancius_graph* g) {
         for (size_t c = 0; c < out_c && channel_ok; c++) {
             double max_val = 0.0;
             for (size_t j = 0; j < per_channel; j++) {
-                double abs_v = fabs(n->runtime_data[c * per_channel + j]);
+                double abs_v = fabs(n->rt->buffer[c * per_channel + j]);
                 if (abs_v > max_val) max_val = abs_v;
             }
             /* All-zero / non-finite channel: skip the whole tensor loud. */
@@ -115,9 +117,9 @@ void lancius_quantize_graph_per_channel(lancius_graph* g) {
         if (!channel_ok) { free(scales); continue; }
 
         /* Despot truth: overwriting a prior owned int8 buffer leaks it. */
-        if (n->runtime_data_int8 && n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP) {
-            free(n->runtime_data_int8);
-            n->runtime_data_int8 = NULL;
+        if (n->rt->buffer_int8 && n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP) {
+            free(n->rt->buffer_int8);
+            n->rt->buffer_int8 = NULL;
             n->rt->buffer_int8 = NULL;
             n->rt->int8_owner = LANCIUS_MEMORY_EXTERNAL;
         }
@@ -132,15 +134,16 @@ void lancius_quantize_graph_per_channel(lancius_graph* g) {
         if (!q) { free(scales); continue; }
         for (size_t c = 0; c < out_c; c++) {
             for (size_t j = 0; j < per_channel; j++) {
-                double v = round(n->runtime_data[c * per_channel + j] / scales[c]);
+                /* Ties to even, matching the TFLite roundWithTiesToEven spec. */
+                double v = rint(n->rt->buffer[c * per_channel + j] / scales[c]);
                 if (v > 127.0) v = 127.0;
                 if (v < -128.0) v = -128.0;
                 q[c * per_channel + j] = (int8_t)v;
             }
         }
-        n->runtime_data_int8 = q;
+        n->rt->buffer_int8 = q;
         n->dtype = LANCIUS_DTYPE_INT8;
-        lancius_node_bind_owned_heap_int8(n, n->runtime_data_int8);
+        lancius_node_bind_owned_heap_int8(n, n->rt->buffer_int8);
         if (n->rt) {
             n->rt->scale_per_channel = scales;
             n->rt->scale_channels = (uint32_t)out_c;
@@ -171,7 +174,7 @@ void lancius_dequantize_graph(lancius_graph* g) {
     for (uint32_t i = 0; i < g->node_count; i++) {
         lancius_node* n = g->nodes[i];
         if (!n) continue;
-        if (n->dtype != LANCIUS_DTYPE_INT8 || !n->runtime_data_int8) continue;
+        if (n->dtype != LANCIUS_DTYPE_INT8 || !n->rt->buffer_int8) continue;
 
         size_t elems = 0;
         if (!lancius_node_elements_checked(n, &elems) || elems == 0) continue;
@@ -190,22 +193,22 @@ void lancius_dequantize_graph(lancius_graph* g) {
                 if (!(s > 0.0) || !isfinite(s)) { free(deq); goto deq_next; }
                 for (size_t j = 0; j < per_channel; j++) {
                     deq[c * per_channel + j] =
-                        (double)n->runtime_data_int8[c * per_channel + j] * s;
+                        (double)n->rt->buffer_int8[c * per_channel + j] * s;
                 }
             }
         } else {
             double s = n->scale;
             if (!(s > 0.0) || !isfinite(s)) { free(deq); continue; }
             for (size_t j = 0; j < elems; j++) {
-                deq[j] = (double)n->runtime_data_int8[j] * s;
+                deq[j] = (double)n->rt->buffer_int8[j] * s;
             }
         }
 
         /* Release the INT8 buffer (owned heap) and per-channel scales. */
         if (n->rt && n->rt->int8_owner == LANCIUS_MEMORY_OWNED_HEAP) {
-            free(n->runtime_data_int8);
+            free(n->rt->buffer_int8);
         }
-        n->runtime_data_int8 = NULL;
+        n->rt->buffer_int8 = NULL;
         if (n->rt) {
             n->rt->buffer_int8 = NULL;
             n->rt->int8_owner = LANCIUS_MEMORY_EXTERNAL;
@@ -219,12 +222,12 @@ void lancius_dequantize_graph(lancius_graph* g) {
         n->scale = 1.0;
 
         /* Despot V6 truth: free stale owned FP64 before overwrite (was leak). */
-        if (n->rt && n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP && n->runtime_data) {
-            free(n->runtime_data);
-            n->runtime_data = NULL;
+        if (n->rt && n->rt->buffer_owner == LANCIUS_MEMORY_OWNED_HEAP && n->rt->buffer) {
+            free(n->rt->buffer);
+            n->rt->buffer = NULL;
             if (n->rt) n->rt->buffer = NULL;
         }
-        n->runtime_data = deq;
+        n->rt->buffer = deq;
         n->dtype = LANCIUS_DTYPE_FP64;
         lancius_node_bind_owned_heap(n, deq);
         lancius_runtime_sync_from_legacy(n);

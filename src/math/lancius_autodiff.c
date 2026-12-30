@@ -177,9 +177,9 @@ if (old->ndim == 4) n = lancius_input_4d(tg->graph, s[0], s[1], s[2], s[3]);
 else if (old->ndim == 3) n = lancius_input_3d(tg->graph, s[0], s[1], s[2]);
 else n = lancius_input(tg->graph, s[0], s[1]);
 if(n) {
-    n->runtime_data = old->runtime_data;
-    n->runtime_data_int8 = old->runtime_data_int8;
-    n->runtime_data_f32 = old->runtime_data_f32;
+    n->rt->buffer = old->rt->buffer;
+    n->rt->buffer_int8 = old->rt->buffer_int8;
+    n->rt->buffer_f32 = old->rt->buffer_f32;
     n->dtype = old->dtype; n->scale = old->scale;
     lancius_runtime_sync_from_legacy(n);
     if (n->rt) { n->rt->int8_owner = old->rt ? old->rt->int8_owner : LANCIUS_MEMORY_EXTERNAL; n->rt->f32_owner = old->rt ? old->rt->f32_owner : LANCIUS_MEMORY_EXTERNAL; }
@@ -219,6 +219,7 @@ break;
                 break;
             }
             case LANCIUS_OP_SOFTMAX: n = lancius_softmax(tg->graph, in0); break;
+            case LANCIUS_OP_LOG_SOFTMAX: n = lancius_log_softmax(tg->graph, in0); break;
             case LANCIUS_OP_CROSS_ENTROPY: n = lancius_cross_entropy(tg->graph, in0, in1); break;
             case LANCIUS_OP_TANH: n = lancius_tanh(tg->graph, in0); break;
             case LANCIUS_OP_LINEAR_TANH: {
@@ -333,7 +334,7 @@ break;
                     n->kernel_h = old->kernel_h; n->kernel_w = old->kernel_w; n->stride = old->stride; n->pad = old->pad;
                     n->dtype = LANCIUS_DTYPE_FP64;
                     n->scale = 1.0;
-                    n->runtime_data = NULL;
+                    n->rt->buffer = NULL;
                     lancius_runtime_sync_from_legacy(n);
                     // Track node in training graph
                     if (tg->graph->node_count >= tg->graph->node_cap) {
@@ -364,6 +365,799 @@ break;
         }
     return n;
 }
+
+/* ---- Registry-keyed VJP dispatch (incremental migration) ----
+ * Handlers for ops whose VJP is a straight-line sequence. Migrated ops are
+ * removed from the if/else chain below by the dispatch at the top of the
+ * loop body; un-migrated ops keep their existing branches. Each handler
+ * returns 1 on the neutral/success path; sticky errors from builders or
+ * accum_grad are converted to a hard abort by the dispatcher. */
+typedef int (*vjp_handler_fn)(lancius_training_graph* tg, lancius_node* fwd_n,
+                               lancius_node* grad_out, lancius_node** fwd_to_full,
+                               lancius_node** grad_map);
+
+static int vjp_add(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                   lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, grad_out, fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, grad_out, fwd_to_full);
+    return 1;
+}
+
+static int vjp_sub(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                   lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, grad_out, fwd_to_full);
+    lancius_node* neg = lancius_const_scalar(tg->graph, -1.0, grad_out ? grad_out->ndim : 2);
+    lancius_node* prod = (neg && grad_out) ? lancius_mul(tg->graph, grad_out, neg) : NULL;
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, prod, fwd_to_full);
+    return 1;
+}
+
+static int vjp_mul(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                   lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* B = fwd_to_full[fwd_n->inputs[1]->id];
+    lancius_node* gA = grad_out;
+    lancius_node* gB = grad_out;
+    {
+        size_t ge = 0;
+        if (gA && lancius_node_elements_checked(gA, &ge) && ge == 1 && A && A->ndim >= 1 && A->ndim <= 4) {
+            size_t ae = 0;
+            if (lancius_node_elements_checked(A, &ae) && ae > 1) {
+                if (A->ndim == 2) gA = lancius_broadcast(tg->graph, gA, A->shape[0], A->shape[1]);
+                else gA = lancius_broadcast_to_shape(tg->graph, gA, A->shape, A->ndim);
+            }
+        }
+        if (gB && lancius_node_elements_checked(gB, &ge) && ge == 1 && B && B->ndim >= 1 && B->ndim <= 4) {
+            size_t be = 0;
+            if (lancius_node_elements_checked(B, &be) && be > 1) {
+                if (B->ndim == 2) gB = lancius_broadcast(tg->graph, gB, B->shape[0], B->shape[1]);
+                else gB = lancius_broadcast_to_shape(tg->graph, gB, B->shape, B->ndim);
+            }
+        }
+    }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_mul(tg->graph, gA, B), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_mul(tg->graph, gB, A), fwd_to_full);
+    return 1;
+}
+
+static int vjp_relu(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                    lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_relu_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id]), fwd_to_full);
+    return 1;
+}
+
+static int vjp_tanh(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                    lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_tanh_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->id]), fwd_to_full);
+    return 1;
+}
+
+static int vjp_sigmoid(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                       lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_sigmoid_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->id]), fwd_to_full);
+    return 1;
+}
+
+static int vjp_exp(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                   lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_exp_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->id]), fwd_to_full);
+    return 1;
+}
+
+static int vjp_log(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                   lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_log_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id]), fwd_to_full);
+    return 1;
+}
+
+static int vjp_gelu(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                    lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_gelu_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id]), fwd_to_full);
+    return 1;
+}
+
+static int vjp_mse(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                   lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* P = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* T = fwd_to_full[fwd_n->inputs[1]->id];
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_mse_bwd(tg->graph, P, T, grad_out), fwd_to_full);
+    return 1;
+}
+
+static int vjp_div(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                   lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* B = fwd_to_full[fwd_n->inputs[1]->id];
+    (void)A;
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_div(tg->graph, grad_out, B), fwd_to_full);
+    lancius_node* bb = lancius_mul(tg->graph, B, B);
+    lancius_node* neg = lancius_const_scalar(tg->graph, -1.0, grad_out ? grad_out->ndim : 2);
+    lancius_node* num = (neg && A) ? lancius_mul(tg->graph, lancius_mul(tg->graph, grad_out, A), neg) : NULL;
+    lancius_node* dy = (bb && num) ? lancius_div(tg->graph, num, bb) : NULL;
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, dy, fwd_to_full);
+    return 1;
+}
+
+static int vjp_matmul(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                      lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* B = fwd_to_full[fwd_n->inputs[1]->id];
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_matmul(tg->graph, grad_out, lancius_transpose(tg->graph, B)), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_matmul(tg->graph, lancius_transpose(tg->graph, A), grad_out), fwd_to_full);
+    return 1;
+}
+
+static int vjp_softmax(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                       lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_softmax_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->id]), fwd_to_full);
+    return 1;
+}
+
+static int vjp_log_softmax(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                           lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_log_softmax_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->id]), fwd_to_full);
+    return 1;
+}
+
+static int vjp_transpose(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                         lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_transpose(tg->graph, grad_out), fwd_to_full);
+    return 1;
+}
+
+static int vjp_flatten(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                       lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* Flatten backward: reshape grad_out to input shape. */
+    lancius_node* in = fwd_to_full[fwd_n->inputs[0]->id];
+    if (!in) { lancius_set_error(LANCIUS_ERROR_INTERNAL); return 0; }
+    size_t s[4] = {1,1,1,1};
+    for (uint8_t _i = 0; _i < in->ndim && _i < 4; _i++) s[_i] = in->shape[_i];
+    lancius_node* rs = lancius_reshape(tg->graph, grad_out, in->ndim, s[0], s[1], s[2], s[3]);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, rs, fwd_to_full);
+    return 1;
+}
+
+static int vjp_reshape(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                       lancius_node** fwd_to_full, lancius_node** grad_map) {
+    if (!fwd_n->inputs || !fwd_n->inputs[0]) { lancius_set_error(LANCIUS_ERROR_INTERNAL); return 0; }
+    lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
+    if (!full_input) { lancius_set_error(LANCIUS_ERROR_INTERNAL); return 0; }
+    size_t s[4] = {1,1,1,1};
+    for (uint8_t _i = 0; _i < full_input->ndim && _i < 4; _i++) s[_i] = full_input->shape[_i];
+    lancius_node* rg = lancius_reshape(tg->graph, grad_out, full_input->ndim, s[0], s[1], s[2], s[3]);
+    if (!rg) { lancius_set_error(LANCIUS_ERROR_INTERNAL); return 0; }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, rg, fwd_to_full);
+    return 1;
+}
+
+static int vjp_maxpool2d(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                         lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_maxpool2d_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id], fwd_n->kernel_h, fwd_n->stride),
+               fwd_to_full);
+    return 1;
+}
+
+static int vjp_conv2d(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                      lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* W = fwd_to_full[fwd_n->inputs[1]->id];
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_conv2d_bwd(tg->graph, grad_out, A, W, fwd_n->stride, fwd_n->pad), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_conv2d_bwd_w(tg->graph, grad_out, A, fwd_n->kernel_h, fwd_n->kernel_w, fwd_n->stride, fwd_n->pad), fwd_to_full);
+    return 1;
+}
+
+static int vjp_conv2d_relu_fused(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                                 lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* W = fwd_to_full[fwd_n->inputs[1]->id];
+    lancius_node* fused_out = fwd_to_full[fwd_n->id];
+    lancius_node* masked_grad = lancius_relu_bwd(tg->graph, grad_out, fused_out);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_conv2d_bwd(tg->graph, masked_grad, A, W, fwd_n->stride, fwd_n->pad), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_conv2d_bwd_w(tg->graph, masked_grad, A, fwd_n->kernel_h, fwd_n->kernel_w, fwd_n->stride, fwd_n->pad), fwd_to_full);
+    return 1;
+}
+
+static int vjp_concat(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                      lancius_node** fwd_to_full, lancius_node** grad_map) {
+    uint32_t axis = fwd_n->axes[0];
+    uint32_t off = 0;
+    for (uint32_t _i = 0; _i < fwd_n->input_count; _i++) {
+        uint32_t len_i = (uint32_t)fwd_n->inputs[_i]->shape[axis];
+        lancius_node* sl = lancius_slice(tg->graph, grad_out, axis, off, len_i);
+        accum_grad(tg->graph, grad_map, fwd_n->inputs[_i]->id, sl, fwd_to_full);
+        off += len_i;
+    }
+    return 1;
+}
+
+static int vjp_slice(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                     lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_slice_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id],
+                                 fwd_n->axes[0], fwd_n->axes[1], fwd_n->axes[2]), fwd_to_full);
+    return 1;
+}
+
+static int vjp_dropout(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                       lancius_node** fwd_to_full, lancius_node** grad_map) {
+    uint64_t seed = ((uint64_t)fwd_n->kernel_w << 32) | (uint64_t)fwd_n->kernel_h;
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_dropout_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id],
+                                   fwd_n->attr_val, seed), fwd_to_full);
+    return 1;
+}
+
+static int vjp_embedding(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                         lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* IDX = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* W = fwd_to_full[fwd_n->inputs[1]->id];
+    if (!IDX || !W) { lancius_set_error(LANCIUS_ERROR_INTERNAL); return 0; }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_embedding_bwd(tg->graph, grad_out, IDX, W), fwd_to_full);
+    return 1;
+}
+
+static int vjp_cross_entropy(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                             lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* Y = fwd_to_full[fwd_n->inputs[1]->id];
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_cross_entropy_bwd(tg->graph, A, Y, grad_out), fwd_to_full);
+    return 1;
+}
+
+static int vjp_matmul_batched(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                              lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* B = fwd_to_full[fwd_n->inputs[1]->id];
+    lancius_node* Bt = lancius_transpose_batched(tg->graph, B);
+    lancius_node* At = lancius_transpose_batched(tg->graph, A);
+    if (!Bt || !At) { lancius_set_error(LANCIUS_ERROR_INTERNAL); return 0; }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_matmul_batched(tg->graph, grad_out, Bt), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_matmul_batched(tg->graph, At, grad_out), fwd_to_full);
+    return 1;
+}
+
+static int vjp_transpose_batched(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                                 lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* tb = lancius_transpose_batched(tg->graph, grad_out);
+    if (!tb) { lancius_set_error(LANCIUS_ERROR_INTERNAL); return 0; }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, tb, fwd_to_full);
+    return 1;
+}
+
+static int vjp_swiglu(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                      lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* G = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* U = fwd_to_full[fwd_n->inputs[1]->id];
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_swiglu_bwd_gate(tg->graph, grad_out, G, U), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_swiglu_bwd_up(tg->graph, grad_out, G, U), fwd_to_full);
+    return 1;
+}
+
+static int vjp_rope(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                    lancius_node** fwd_to_full, lancius_node** grad_map) {
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_rope_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id],
+                                fwd_n->shape[0], fwd_n->shape[1], fwd_n->shape[2] / 2), fwd_to_full);
+    return 1;
+}
+
+static int vjp_attention(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                         lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* Q = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* K = fwd_to_full[fwd_n->inputs[1]->id];
+    lancius_node* V = fwd_to_full[fwd_n->inputs[2]->id];
+    lancius_node* M = (fwd_n->input_count >= 4 && fwd_n->inputs && fwd_n->inputs[3])
+                    ? fwd_to_full[fwd_n->inputs[3]->id] : NULL;
+    if (M) {
+        accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_attention_bwd_q_masked(tg->graph, grad_out, Q, K, V, M), fwd_to_full);
+        accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_attention_bwd_k_masked(tg->graph, grad_out, Q, K, V, M), fwd_to_full);
+        accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, lancius_attention_bwd_v_masked(tg->graph, grad_out, Q, K, V, M), fwd_to_full);
+    } else {
+        accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_attention_bwd_q(tg->graph, grad_out, Q, K, V), fwd_to_full);
+        accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_attention_bwd_k(tg->graph, grad_out, Q, K, V), fwd_to_full);
+        accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, lancius_attention_bwd_v(tg->graph, grad_out, Q, K, V), fwd_to_full);
+    }
+    return 1;
+}
+
+static int vjp_gqa(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                   lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* Q = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* K = fwd_to_full[fwd_n->inputs[1]->id];
+    lancius_node* V = fwd_to_full[fwd_n->inputs[2]->id];
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_gqa_bwd_q(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_gqa_bwd_k(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, lancius_gqa_bwd_v(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
+    return 1;
+}
+
+static int vjp_ce_tokens(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                         lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* Sparse cross-entropy: dL/dlogits = (softmax - onehot)/valid.
+     * The id tensor is integer-valued and carries no gradient. */
+    lancius_node* logits_full = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* ids_full = fwd_to_full[fwd_n->inputs[1]->id];
+    if (!logits_full || !ids_full) {
+        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+        return 0;
+    }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_cross_entropy_tokens_bwd(tg->graph, logits_full, ids_full,
+                                                grad_out, fwd_n->attr_val),
+               fwd_to_full);
+    return 1;
+}
+
+static int vjp_ce_tokens_rows(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                              lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* Per-row NLL: dlogits[r,c] = (softmax - onehot) * grad_rows[r];
+     * the id tensor carries no gradient. */
+    lancius_node* logits_full = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* ids_full = fwd_to_full[fwd_n->inputs[1]->id];
+    if (!logits_full || !ids_full || !grad_out) {
+        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+        return 0;
+    }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_cross_entropy_tokens_rows_bwd(tg->graph, logits_full, ids_full,
+                                                     grad_out, fwd_n->attr_val),
+               fwd_to_full);
+    return 1;
+}
+
+static int vjp_where(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                     lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* out = cond ? a : b  =>  ga = where(cond, g, 0), gb = where(cond, 0, g) */
+    lancius_node* cond_full = fwd_to_full[fwd_n->inputs[0]->id];
+    if (!cond_full || !grad_out) {
+        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+        return 0;
+    }
+    lancius_node* zero_scalar = lancius_const_scalar(tg->graph, 0.0, grad_out->ndim);
+    if (!zero_scalar) {
+        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+        return 0;
+    }
+    lancius_node* zeros = lancius_broadcast_to_shape(tg->graph, zero_scalar,
+                                                     grad_out->shape, grad_out->ndim);
+    if (!zeros) {
+        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+        return 0;
+    }
+    lancius_node* ga = lancius_where(tg->graph, cond_full, grad_out, zeros);
+    lancius_node* gb = lancius_where(tg->graph, cond_full, zeros, grad_out);
+    if (!ga || !gb) {
+        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+        return 0;
+    }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, ga, fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, gb, fwd_to_full);
+    return 1;
+}
+
+static int vjp_linear_tanh(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                           lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* Fused linear+act: VJP through the decomposition
+     * (pre-activation grad via the activation BWD, then matmul
+     * adjoints; bias grad is the axis-0 reduction). */
+    lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* Wm = fwd_to_full[fwd_n->inputs[1]->id];
+    lancius_node* Y = fwd_to_full[fwd_n->id];
+    lancius_node* gpre = lancius_tanh_bwd(tg->graph, grad_out, Y);
+    if (!gpre || !A || !Wm) { lancius_set_error(LANCIUS_ERROR_INTERNAL); return 0; }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_matmul(tg->graph, gpre, lancius_transpose(tg->graph, Wm)), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id,
+               lancius_matmul(tg->graph, lancius_transpose(tg->graph, A), gpre), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id,
+               lancius_sum_axis0(tg->graph, gpre), fwd_to_full);
+    return 1;
+}
+
+static int vjp_linear_gelu(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                           lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* Fused linear+act: VJP through the decomposition
+     * (pre-activation grad via the activation BWD, then matmul
+     * adjoints; bias grad is the axis-0 reduction). */
+    lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* Wm = fwd_to_full[fwd_n->inputs[1]->id];
+    lancius_node* Y = fwd_to_full[fwd_n->id];
+    lancius_node* pre = (Y && Y->input_count > 0) ? (lancius_node*)Y->inputs[0] : NULL;
+    lancius_node* gpre = pre ? lancius_gelu_bwd(tg->graph, grad_out, pre) : NULL;
+    if (!gpre || !A || !Wm) { lancius_set_error(LANCIUS_ERROR_INTERNAL); return 0; }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
+               lancius_matmul(tg->graph, gpre, lancius_transpose(tg->graph, Wm)), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id,
+               lancius_matmul(tg->graph, lancius_transpose(tg->graph, A), gpre), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id,
+               lancius_sum_axis0(tg->graph, gpre), fwd_to_full);
+    return 1;
+}
+
+
+static int vjp_sum(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                   lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* Despot truth: SUM always reduces to scalar [1,1]; grad is scalar
+     * broadcast to input shape for any 1..4-D input. Exact math:
+     * d_input[i] = grad_out[0]. No [1,1]-for-3D lie. */
+    lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
+    size_t ge = 0;
+    bool is_scalar_grad = (lancius_node_elements_checked(grad_out, &ge) && ge == 1);
+    if (full_input && is_scalar_grad && full_input->ndim >= 1 && full_input->ndim <= 4) {
+        /* Despot truth: choose exact constructor directly; no trial that
+         * leaves sticky errors to poison the end-of-iteration gate. */
+        lancius_clear_error();
+        lancius_node* bcast = NULL;
+        if (full_input->ndim == 4) {
+            bcast = lancius_broadcast_4d(tg->graph, grad_out, full_input->shape[0], full_input->shape[1], full_input->shape[2], full_input->shape[3]);
+        } else if (full_input->ndim == 2) {
+            bcast = lancius_broadcast(tg->graph, grad_out, full_input->shape[0], full_input->shape[1]);
+        } else {
+            bcast = lancius_broadcast_to_shape(tg->graph, grad_out, full_input->shape, full_input->ndim);
+        }
+        if (!bcast) {
+            lancius_set_error(LANCIUS_ERROR_INTERNAL);
+            return 0;
+        }
+        accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, bcast, fwd_to_full);
+    } else {
+        accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, grad_out, fwd_to_full);
+    }
+    return 1;
+}
+
+static int vjp_permute(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                       lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* Despot truth: corrupt axes[i]>=4 wrote past inv_axes (stack OOB). */
+    uint32_t inv_axes[4] = {0,0,0,0};
+    if (lancius_validate_permutation(fwd_n->axes, 4) != LANCIUS_ERROR_OK) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_PERMUTATION);
+        return 0;
+    }
+    for (int ii = 0; ii < 4; ii++) inv_axes[fwd_n->axes[ii]] = ii;
+    {
+        lancius_node* pg = lancius_permute(tg->graph, grad_out, inv_axes[0], inv_axes[1], inv_axes[2], inv_axes[3]);
+        if (!pg || !accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, pg, fwd_to_full)) {
+            if (lancius_get_error() == LANCIUS_ERROR_OK) lancius_set_error(LANCIUS_ERROR_INTERNAL);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int vjp_sum_axis0(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                         lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* Despot truth: SUM_AXIS0 [R,C]->[1,C]; grad [1,C] broadcast to [R,C].
+     * Exact: d_input[r,c] = grad_out[0,c]. */
+    lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
+    if (!full_input || full_input->ndim != 2) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_RANK);
+        return 0;
+    }
+    lancius_node* b = lancius_broadcast(tg->graph, grad_out, full_input->shape[0], full_input->shape[1]);
+    if (!b) {
+        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+        return 0;
+    }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, b, fwd_to_full);
+    return 1;
+}
+
+static int vjp_sum_axis1(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                         lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* Despot truth: SUM_AXIS1 [R,C]->[R,1]; grad [R,1] broadcast to [R,C].
+     * Exact: d_input[r,c] = grad_out[r,0]. */
+    lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
+    if (!full_input || full_input->ndim != 2) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_RANK);
+        return 0;
+    }
+    lancius_node* b = lancius_broadcast(tg->graph, grad_out, full_input->shape[0], full_input->shape[1]);
+    if (!b) {
+        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+        return 0;
+    }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, b, fwd_to_full);
+    return 1;
+}
+
+static int vjp_sum_axis_nd(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                           lancius_node** fwd_to_full, lancius_node** grad_map) {
+    /* R3-1: y = sum_axis_nd(x, a); dy/dx broadcasts grad over axis a.
+     * Exact: d_input[i] = grad_out[proj(i)]. */
+    lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
+    if (!full_input || full_input->ndim < 1 || full_input->ndim > 4) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_RANK);
+        return 0;
+    }
+    lancius_node* b = lancius_broadcast_to_shape(tg->graph, grad_out, full_input->shape, full_input->ndim);
+    if (!b) {
+        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+        return 0;
+    }
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, b, fwd_to_full);
+    return 1;
+}
+
+static int vjp_layernorm(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                         lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* X = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* Gm = fwd_to_full[fwd_n->inputs[1]->id];
+    lancius_node* Bt = fwd_to_full[fwd_n->inputs[2]->id];
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_layernorm_bwd(tg->graph, grad_out, X, Gm, Bt), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_layernorm_bwd_gamma(tg->graph, grad_out, X, Gm), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, lancius_layernorm_bwd_beta(tg->graph, grad_out, Bt), fwd_to_full);
+    return 1;
+}
+
+static int vjp_rmsnorm(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                       lancius_node** fwd_to_full, lancius_node** grad_map) {
+    lancius_node* X = fwd_to_full[fwd_n->inputs[0]->id];
+    lancius_node* Gm = fwd_to_full[fwd_n->inputs[1]->id];
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_rmsnorm_bwd(tg->graph, grad_out, X, Gm), fwd_to_full);
+    accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_rmsnorm_bwd_gamma(tg->graph, grad_out, X, Gm), fwd_to_full);
+    return 1;
+}
+
+static int vjp_broadcast(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                         lancius_node** fwd_to_full, lancius_node** grad_map) {
+
+            /* Despot truth: BROADCAST backward must reduce grad_out over the
+             * broadcast dimensions. For y = broadcast(x, shape), dx = sum over
+             * dimensions where input_dim == 1 and output_dim > 1. */
+            if (!fwd_n->inputs || !fwd_n->inputs[0]) {
+                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                return 0;
+            }
+            lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
+            if (!full_input) {
+                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                return 0;
+            }
+            /* Pad input shape to 4D */
+            size_t in_shape[4] = {1,1,1,1};
+            for (uint8_t _i = 0; _i < full_input->ndim && _i < 4; _i++) in_shape[_i] = full_input->shape[_i];
+            /* Pad output shape to 4D */
+            size_t out_shape[4] = {1,1,1,1};
+            for (uint8_t _i = 0; _i < fwd_n->ndim && _i < 4; _i++) out_shape[_i] = fwd_n->shape[_i];
+            /* Reduce over dimensions where input_dim == 1 and output_dim > 1.
+             * Despot V6 truth: 4D partial reduction is exact via
+             * permute+reshape+sum_axis0/1. Math: for y=broadcast(x),
+             * dx[I] = sum_{J: bcast(J)=I} grad_out[J].
+             * d==0: [D0,R]->sum_axis0; d==3: [P,D3]->sum_axis1;
+             * d==1,2: permute axis to front, reduce, permute back.
+             * ndim!=2,4 with needed reduction fails loud (no SUM_AXIS_ND). */
+            lancius_node* grad = grad_out;
+            size_t cur_shape[4] = {out_shape[0], out_shape[1], out_shape[2], out_shape[3]};
+            for (int d = 3; d >= 0; d--) {
+                if (d < (int)fwd_n->ndim && in_shape[d] == 1 && out_shape[d] > 1) {
+                    if (fwd_n->ndim == 2) {
+                        if (!grad || grad->ndim != 2) {
+                            lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
+                            return 0;
+                        }
+                        if (d == 0) {
+                            grad = lancius_sum_axis0(tg->graph, grad);
+                            cur_shape[0] = 1;
+                        } else {
+                            grad = lancius_sum_axis1(tg->graph, grad);
+                            cur_shape[1] = 1;
+                        }
+                    } else if (fwd_n->ndim == 4) {
+                        if (!grad || grad->ndim != 4) {
+                            lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
+                            return 0;
+                        }
+                        if (grad->shape[0] != cur_shape[0] || grad->shape[1] != cur_shape[1] ||
+                            grad->shape[2] != cur_shape[2] || grad->shape[3] != cur_shape[3]) {
+                            lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                            return 0;
+                        }
+                        if (d == 0) {
+                            size_t rest = 0;
+                            if (!lancius_checked_product_shape(&cur_shape[1], 3, &rest) || rest == 0) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            lancius_node* reshaped = lancius_reshape(tg->graph, grad, 2, cur_shape[0], rest, 1, 1);
+                            if (!reshaped) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            lancius_node* summed = lancius_sum_axis0(tg->graph, reshaped);
+                            if (!summed) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            grad = lancius_reshape(tg->graph, summed, 4, 1, cur_shape[1], cur_shape[2], cur_shape[3]);
+                            cur_shape[0] = 1;
+                        } else if (d == 3) {
+                            size_t pre = 0;
+                            if (!lancius_checked_product_shape(cur_shape, 3, &pre) || pre == 0) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            lancius_node* reshaped = lancius_reshape(tg->graph, grad, 2, pre, cur_shape[3], 1, 1);
+                            if (!reshaped) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            lancius_node* summed = lancius_sum_axis1(tg->graph, reshaped);
+                            if (!summed) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            grad = lancius_reshape(tg->graph, summed, 4, cur_shape[0], cur_shape[1], cur_shape[2], 1);
+                            cur_shape[3] = 1;
+                        } else if (d == 1) {
+                            lancius_node* perm = lancius_permute(tg->graph, grad, 1, 0, 2, 3);
+                            if (!perm) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            size_t rest = cur_shape[0] * cur_shape[2] * cur_shape[3];
+                            if (cur_shape[0] != 0 && cur_shape[2] != 0 && cur_shape[3] != 0) {
+                                if (cur_shape[0] > SIZE_MAX / cur_shape[2] ||
+                                    cur_shape[0] * cur_shape[2] > SIZE_MAX / cur_shape[3]) rest = 0;
+                            }
+                            if (rest == 0) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            lancius_node* reshaped = lancius_reshape(tg->graph, perm, 2, cur_shape[1], rest, 1, 1);
+                            if (!reshaped) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            lancius_node* summed = lancius_sum_axis0(tg->graph, reshaped);
+                            if (!summed) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            lancius_node* tmp = lancius_reshape(tg->graph, summed, 4, 1, cur_shape[0], cur_shape[2], cur_shape[3]);
+                            if (!tmp) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            grad = lancius_permute(tg->graph, tmp, 1, 0, 2, 3);
+                            cur_shape[1] = 1;
+                        } else {
+                            lancius_node* perm = lancius_permute(tg->graph, grad, 2, 0, 1, 3);
+                            if (!perm) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            size_t rest = cur_shape[0] * cur_shape[1] * cur_shape[3];
+                            if (cur_shape[0] != 0 && cur_shape[1] != 0 && cur_shape[3] != 0) {
+                                if (cur_shape[0] > SIZE_MAX / cur_shape[1] ||
+                                    cur_shape[0] * cur_shape[1] > SIZE_MAX / cur_shape[3]) rest = 0;
+                            }
+                            if (rest == 0) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            lancius_node* reshaped = lancius_reshape(tg->graph, perm, 2, cur_shape[2], rest, 1, 1);
+                            if (!reshaped) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            lancius_node* summed = lancius_sum_axis0(tg->graph, reshaped);
+                            if (!summed) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            lancius_node* tmp = lancius_reshape(tg->graph, summed, 4, 1, cur_shape[0], cur_shape[1], cur_shape[3]);
+                            if (!tmp) {
+                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                return 0;
+                            }
+                            grad = lancius_permute(tg->graph, tmp, 1, 2, 0, 3);
+                            cur_shape[2] = 1;
+                        }
+                    } else {
+                        /* R3-1: general N-dim axis (ndim 1, 3, or any future
+                         * rank): reduce each broadcast axis directly. */
+                        if (!grad || grad->ndim != fwd_n->ndim) {
+                            lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
+                            return 0;
+                        }
+                        for (int dd = (int)fwd_n->ndim - 1; dd >= 0; dd--) {
+                            if (in_shape[dd] == 1 && out_shape[dd] > 1) {
+                                lancius_node* r = lancius_sum_axis_nd(tg->graph, grad, (uint32_t)dd);
+                                if (!r) {
+                                    lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                                    return 0;
+                                }
+                                grad = r;
+                                cur_shape[dd] = 1;
+                            }
+                        }
+                    }
+                    if (!grad) {
+                        lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                        return 0;
+                    }
+                }
+            }
+            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, grad, fwd_to_full);
+
+    return 1;
+}
+
+/* Default VJP: ops with no dedicated handler. Preserves the original
+ * error codes: KV-cache ops and unknown ops -> UNSUPPORTED_OP; a
+ * backward op that leaked into the forward graph -> INVALID_MODEL.
+ * Returning 0 aborts the build (caller checks sticky error). */
+static int vjp_default(lancius_training_graph* tg, lancius_node* fwd_n, lancius_node* grad_out,
+                       lancius_node** fwd_to_full, lancius_node** grad_map) {
+    (void)tg; (void)grad_out; (void)fwd_to_full; (void)grad_map;
+    if (fwd_n->op == LANCIUS_OP_KV_CACHE_READ ||
+        fwd_n->op == LANCIUS_OP_KV_CACHE_WRITE) {
+        lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
+        return 0;
+    }
+    if (lancius_op_is_backward(fwd_n->op)) {
+        lancius_set_error(LANCIUS_ERROR_INVALID_MODEL);
+        return 0;
+    }
+    lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
+    return 0;
+}
+static const vjp_handler_fn vjp_handlers[] = {
+    [LANCIUS_OP_ADD]         = vjp_add,
+    [LANCIUS_OP_SUB]         = vjp_sub,
+    [LANCIUS_OP_MUL]         = vjp_mul,
+    [LANCIUS_OP_MATMUL]      = vjp_matmul,
+    [LANCIUS_OP_RELU]        = vjp_relu,
+    [LANCIUS_OP_TANH]        = vjp_tanh,
+    [LANCIUS_OP_SIGMOID]     = vjp_sigmoid,
+    [LANCIUS_OP_EXP]         = vjp_exp,
+    [LANCIUS_OP_LOG]         = vjp_log,
+    [LANCIUS_OP_GELU]        = vjp_gelu,
+    [LANCIUS_OP_MSE]         = vjp_mse,
+    [LANCIUS_OP_DIV]         = vjp_div,
+    [LANCIUS_OP_SOFTMAX]     = vjp_softmax,
+    [LANCIUS_OP_LOG_SOFTMAX] = vjp_log_softmax,
+    [LANCIUS_OP_TRANSPOSE]   = vjp_transpose,
+    [LANCIUS_OP_FLATTEN]     = vjp_flatten,
+    [LANCIUS_OP_RESHAPE]     = vjp_reshape,
+    [LANCIUS_OP_MAXPOOL2D]   = vjp_maxpool2d,
+    [LANCIUS_OP_CONV2D]      = vjp_conv2d,
+    [LANCIUS_OP_CONV2D_RELU_FUSED] = vjp_conv2d_relu_fused,
+    [LANCIUS_OP_CONCAT]      = vjp_concat,
+    [LANCIUS_OP_SLICE]       = vjp_slice,
+    [LANCIUS_OP_DROPOUT]     = vjp_dropout,
+    [LANCIUS_OP_EMBEDDING]   = vjp_embedding,
+    [LANCIUS_OP_CROSS_ENTROPY] = vjp_cross_entropy,
+    [LANCIUS_OP_MATMUL_BATCHED] = vjp_matmul_batched,
+    [LANCIUS_OP_TRANSPOSE_BATCHED] = vjp_transpose_batched,
+    [LANCIUS_OP_SWIGLU]          = vjp_swiglu,
+    [LANCIUS_OP_ROPE]            = vjp_rope,
+    [LANCIUS_OP_ATTENTION]       = vjp_attention,
+    [LANCIUS_OP_GQA]             = vjp_gqa,
+    [LANCIUS_OP_CE_TOKENS]       = vjp_ce_tokens,
+    [LANCIUS_OP_CE_TOKENS_ROWS]  = vjp_ce_tokens_rows,
+    [LANCIUS_OP_WHERE]           = vjp_where,
+    [LANCIUS_OP_LINEAR_TANH]     = vjp_linear_tanh,
+    [LANCIUS_OP_LINEAR_GELU]     = vjp_linear_gelu,
+    [LANCIUS_OP_SUM]             = vjp_sum,
+    [LANCIUS_OP_PERMUTE]         = vjp_permute,
+    [LANCIUS_OP_SUM_AXIS0]       = vjp_sum_axis0,
+    [LANCIUS_OP_SUM_AXIS1]       = vjp_sum_axis1,
+    [LANCIUS_OP_SUM_AXIS_ND]     = vjp_sum_axis_nd,
+    [LANCIUS_OP_LAYERNORM]       = vjp_layernorm,
+    [LANCIUS_OP_RMSNORM]         = vjp_rmsnorm,
+    [LANCIUS_OP_BROADCAST]       = vjp_broadcast,
+};
 
 static lancius_training_graph* autodiff_build(lancius_graph* fwd_g, lancius_node* loss_node,
                                               size_t checkpoint_segment, double* seed_buffer) {
@@ -492,583 +1286,17 @@ static lancius_training_graph* autodiff_build(lancius_graph* fwd_g, lancius_node
             autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
         }
 
-        if (fwd_n->op == LANCIUS_OP_ADD) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, grad_out, fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, grad_out, fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_SUB) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, grad_out, fwd_to_full);
-            lancius_node* neg = lancius_const_scalar(tg->graph, -1.0, grad_out ? grad_out->ndim : 2);
-            lancius_node* prod = (neg && grad_out) ? lancius_mul(tg->graph, grad_out, neg) : NULL;
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, prod, fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_MUL) {
-            lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* B = fwd_to_full[fwd_n->inputs[1]->id];
-            lancius_node* gA = grad_out;
-            lancius_node* gB = grad_out;
-
-            /* Despot truth: scalar grad_out ([1,1], 1 elem) lifted to operand
-             * shape via exact N-dim broadcast, not 2D-only. */
+        {
+            vjp_handler_fn h = ((size_t)fwd_n->op < (sizeof(vjp_handlers) / sizeof(vjp_handlers[0])))
+                               ? vjp_handlers[fwd_n->op] : NULL;
+            if (!h) h = vjp_default;
             {
-                size_t ge = 0;
-                if (gA && lancius_node_elements_checked(gA, &ge) && ge == 1 && A && A->ndim >= 1 && A->ndim <= 4) {
-                    size_t ae = 0;
-                    if (lancius_node_elements_checked(A, &ae) && ae > 1) {
-                        if (A->ndim == 2) gA = lancius_broadcast(tg->graph, gA, A->shape[0], A->shape[1]);
-                        else gA = lancius_broadcast_to_shape(tg->graph, gA, A->shape, A->ndim);
-                    }
-                }
-                if (gB && lancius_node_elements_checked(gB, &ge) && ge == 1 && B && B->ndim >= 1 && B->ndim <= 4) {
-                    size_t be = 0;
-                    if (lancius_node_elements_checked(B, &be) && be > 1) {
-                        if (B->ndim == 2) gB = lancius_broadcast(tg->graph, gB, B->shape[0], B->shape[1]);
-                        else gB = lancius_broadcast_to_shape(tg->graph, gB, B->shape, B->ndim);
-                    }
+                int _hr = h(tg, fwd_n, grad_out, fwd_to_full, grad_map);
+                if (_hr == 0) {
+                    if (lancius_get_error() == LANCIUS_ERROR_OK) lancius_set_error(LANCIUS_ERROR_INTERNAL);
+                    autodiff_abort(tg, fwd_to_full, grad_map); return NULL;
                 }
             }
-
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_mul(tg->graph, gA, B), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_mul(tg->graph, gB, A), fwd_to_full);
-        
-        } else if (
-        fwd_n->op == LANCIUS_OP_KV_CACHE_READ ||
-        fwd_n->op == LANCIUS_OP_KV_CACHE_WRITE
-    ) {
-            /* R3-2 scope: SWIGLU/attention/GQA/RoPE backward stays
-             * fail-loud (no wrong grads). EMBEDDING trains via its
-             * scatter-add VJP above; GELU/LayerNorm/RMSNorm train via
-             * the dedicated _BWD VJPs below. */
-            lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
-            autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-        } else if (lancius_op_is_backward(fwd_n->op)) {
-            /* R3-2 _BWD nodes only exist in training graphs, never in the
-             * forward graph being differentiated. Reaching here means the
-             * caller passed a training graph as forward: fail loud. */
-            lancius_set_error(LANCIUS_ERROR_INVALID_MODEL);
-            autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-        } else if (fwd_n->op == LANCIUS_OP_GELU) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_gelu_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id]), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_LAYERNORM) {
-            lancius_node* X = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* Gm = fwd_to_full[fwd_n->inputs[1]->id];
-            lancius_node* Bt = fwd_to_full[fwd_n->inputs[2]->id];
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_layernorm_bwd(tg->graph, grad_out, X, Gm, Bt), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_layernorm_bwd_gamma(tg->graph, grad_out, X, Gm), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, lancius_layernorm_bwd_beta(tg->graph, grad_out, Bt), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_RMSNORM) {
-            lancius_node* X = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* Gm = fwd_to_full[fwd_n->inputs[1]->id];
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_rmsnorm_bwd(tg->graph, grad_out, X, Gm), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_rmsnorm_bwd_gamma(tg->graph, grad_out, X, Gm), fwd_to_full);
-} else if (fwd_n->op == LANCIUS_OP_DIV) {
-            lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* B = fwd_to_full[fwd_n->inputs[1]->id];
-            (void)A;
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_div(tg->graph, grad_out, B), fwd_to_full);
-            lancius_node* bb = lancius_mul(tg->graph, B, B);
-            lancius_node* neg = lancius_const_scalar(tg->graph, -1.0, grad_out ? grad_out->ndim : 2);
-            lancius_node* num = (neg && A) ? lancius_mul(tg->graph, lancius_mul(tg->graph, grad_out, A), neg) : NULL;
-            lancius_node* dy = (bb && num) ? lancius_div(tg->graph, num, bb) : NULL;
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, dy, fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_EXP) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_exp_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->id]), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_LOG) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_log_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id]), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_SIGMOID) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_sigmoid_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->id]), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_CONCAT) {
-            uint32_t axis = fwd_n->axes[0];
-            uint32_t off = 0;
-            for (uint32_t _i = 0; _i < fwd_n->input_count; _i++) {
-                uint32_t len_i = (uint32_t)fwd_n->inputs[_i]->shape[axis];
-                lancius_node* sl = lancius_slice(tg->graph, grad_out, axis, off, len_i);
-                accum_grad(tg->graph, grad_map, fwd_n->inputs[_i]->id, sl, fwd_to_full);
-                off += len_i;
-            }
-        } else if (fwd_n->op == LANCIUS_OP_SLICE) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
-                       lancius_slice_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id],
-                                         fwd_n->axes[0], fwd_n->axes[1], fwd_n->axes[2]), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_DROPOUT) {
-            uint64_t seed = ((uint64_t)fwd_n->kernel_w << 32) | (uint64_t)fwd_n->kernel_h;
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
-                       lancius_dropout_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id],
-                                           fwd_n->attr_val, seed), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_SWIGLU) {
-            lancius_node* G = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* U = fwd_to_full[fwd_n->inputs[1]->id];
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_swiglu_bwd_gate(tg->graph, grad_out, G, U), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_swiglu_bwd_up(tg->graph, grad_out, G, U), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_ROPE) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
-                       lancius_rope_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id],
-                                        fwd_n->shape[0], fwd_n->shape[1], fwd_n->shape[2] / 2), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_ATTENTION) {
-            lancius_node* Q = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* K = fwd_to_full[fwd_n->inputs[1]->id];
-            lancius_node* V = fwd_to_full[fwd_n->inputs[2]->id];
-            lancius_node* M = (fwd_n->input_count >= 4 && fwd_n->inputs && fwd_n->inputs[3])
-                            ? fwd_to_full[fwd_n->inputs[3]->id] : NULL;
-            if (M) {
-                accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_attention_bwd_q_masked(tg->graph, grad_out, Q, K, V, M), fwd_to_full);
-                accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_attention_bwd_k_masked(tg->graph, grad_out, Q, K, V, M), fwd_to_full);
-                accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, lancius_attention_bwd_v_masked(tg->graph, grad_out, Q, K, V, M), fwd_to_full);
-            } else {
-                accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_attention_bwd_q(tg->graph, grad_out, Q, K, V), fwd_to_full);
-                accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_attention_bwd_k(tg->graph, grad_out, Q, K, V), fwd_to_full);
-                accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, lancius_attention_bwd_v(tg->graph, grad_out, Q, K, V), fwd_to_full);
-            }
-        } else if (fwd_n->op == LANCIUS_OP_GQA) {
-            lancius_node* Q = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* K = fwd_to_full[fwd_n->inputs[1]->id];
-            lancius_node* V = fwd_to_full[fwd_n->inputs[2]->id];
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_gqa_bwd_q(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_gqa_bwd_k(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, lancius_gqa_bwd_v(tg->graph, grad_out, Q, K, V, fwd_n->kernel_h, fwd_n->kernel_w), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_CE_TOKENS) {
-            /* Sparse cross-entropy: dL/dlogits = (softmax - onehot)/valid.
-             * The id tensor is integer-valued and carries no gradient. */
-            lancius_node* logits_full = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* ids_full = fwd_to_full[fwd_n->inputs[1]->id];
-            if (!logits_full || !ids_full) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
-                       lancius_cross_entropy_tokens_bwd(tg->graph, logits_full, ids_full,
-                                                        grad_out, fwd_n->attr_val),
-                       fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_CE_TOKENS_ROWS) {
-            /* Per-row NLL: dlogits[r,c] = (softmax - onehot) * grad_rows[r];
-             * the id tensor carries no gradient. */
-            lancius_node* logits_full = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* ids_full = fwd_to_full[fwd_n->inputs[1]->id];
-            if (!logits_full || !ids_full || !grad_out) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map); return NULL;
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
-                       lancius_cross_entropy_tokens_rows_bwd(tg->graph, logits_full, ids_full,
-                                                             grad_out, fwd_n->attr_val),
-                       fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_WHERE) {
-            /* out = cond ? a : b  =>  ga = where(cond, g, 0), gb = where(cond, 0, g) */
-            lancius_node* cond_full = fwd_to_full[fwd_n->inputs[0]->id];
-            if (!cond_full || !grad_out) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            lancius_node* zero_scalar = lancius_const_scalar(tg->graph, 0.0, grad_out->ndim);
-            if (!zero_scalar) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            lancius_node* zeros = lancius_broadcast_to_shape(tg->graph, zero_scalar,
-                                                             grad_out->shape, grad_out->ndim);
-            if (!zeros) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            lancius_node* ga = lancius_where(tg->graph, cond_full, grad_out, zeros);
-            lancius_node* gb = lancius_where(tg->graph, cond_full, zeros, grad_out);
-            if (!ga || !gb) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, ga, fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id, gb, fwd_to_full);
-} else if (fwd_n->op == LANCIUS_OP_LINEAR_TANH || fwd_n->op == LANCIUS_OP_LINEAR_GELU) {
-            /* Fused linear+act: VJP through the decomposition
-             * (pre-activation grad via the activation BWD, then matmul
-             * adjoints; bias grad is the axis-0 reduction). */
-            lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* Wm = fwd_to_full[fwd_n->inputs[1]->id];
-            lancius_node* Y = fwd_to_full[fwd_n->id];
-            lancius_node* gpre = NULL;
-            if (fwd_n->op == LANCIUS_OP_LINEAR_TANH) {
-                gpre = lancius_tanh_bwd(tg->graph, grad_out, Y);
-            } else {
-                lancius_node* pre = (Y && Y->input_count > 0) ? (lancius_node*)Y->inputs[0] : NULL;
-                gpre = pre ? lancius_gelu_bwd(tg->graph, grad_out, pre) : NULL;
-            }
-            if (!gpre || !A || !Wm) { lancius_set_error(LANCIUS_ERROR_INTERNAL); autodiff_abort(tg, fwd_to_full, grad_map); return NULL; }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id,
-                       lancius_matmul(tg->graph, gpre, lancius_transpose(tg->graph, Wm)), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id,
-                       lancius_matmul(tg->graph, lancius_transpose(tg->graph, A), gpre), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[2]->id,
-                       lancius_sum_axis0(tg->graph, gpre), fwd_to_full);
-} else if (fwd_n->op == LANCIUS_OP_MATMUL) {
-            lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* B = fwd_to_full[fwd_n->inputs[1]->id];
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_matmul(tg->graph, grad_out, lancius_transpose(tg->graph, B)), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_matmul(tg->graph, lancius_transpose(tg->graph, A), grad_out), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_RELU) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_relu_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id]), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_SUM) {
-            /* Despot truth: SUM always reduces to scalar [1,1]; grad is scalar
-             * broadcast to input shape for any 1..4-D input. Exact math:
-             * d_input[i] = grad_out[0]. No [1,1]-for-3D lie. */
-            lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
-            size_t ge = 0;
-            bool is_scalar_grad = (lancius_node_elements_checked(grad_out, &ge) && ge == 1);
-            if (full_input && is_scalar_grad && full_input->ndim >= 1 && full_input->ndim <= 4) {
-                /* Despot truth: choose exact constructor directly; no trial that
-                 * leaves sticky errors to poison the end-of-iteration gate. */
-                lancius_clear_error();
-                lancius_node* bcast = NULL;
-                if (full_input->ndim == 4) {
-                    bcast = lancius_broadcast_4d(tg->graph, grad_out, full_input->shape[0], full_input->shape[1], full_input->shape[2], full_input->shape[3]);
-                } else if (full_input->ndim == 2) {
-                    bcast = lancius_broadcast(tg->graph, grad_out, full_input->shape[0], full_input->shape[1]);
-                } else {
-                    bcast = lancius_broadcast_to_shape(tg->graph, grad_out, full_input->shape, full_input->ndim);
-                }
-                if (!bcast) {
-                    lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                    autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                }
-                accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, bcast, fwd_to_full);
-            } else {
-                accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, grad_out, fwd_to_full);
-            }
-        } else if (fwd_n->op == LANCIUS_OP_BROADCAST) {
-            /* Despot truth: BROADCAST backward must reduce grad_out over the
-             * broadcast dimensions. For y = broadcast(x, shape), dx = sum over
-             * dimensions where input_dim == 1 and output_dim > 1. */
-            if (!fwd_n->inputs || !fwd_n->inputs[0]) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
-            if (!full_input) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            /* Pad input shape to 4D */
-            size_t in_shape[4] = {1,1,1,1};
-            for (uint8_t _i = 0; _i < full_input->ndim && _i < 4; _i++) in_shape[_i] = full_input->shape[_i];
-            /* Pad output shape to 4D */
-            size_t out_shape[4] = {1,1,1,1};
-            for (uint8_t _i = 0; _i < fwd_n->ndim && _i < 4; _i++) out_shape[_i] = fwd_n->shape[_i];
-            /* Reduce over dimensions where input_dim == 1 and output_dim > 1.
-             * Despot V6 truth: 4D partial reduction is exact via
-             * permute+reshape+sum_axis0/1. Math: for y=broadcast(x),
-             * dx[I] = sum_{J: bcast(J)=I} grad_out[J].
-             * d==0: [D0,R]->sum_axis0; d==3: [P,D3]->sum_axis1;
-             * d==1,2: permute axis to front, reduce, permute back.
-             * ndim!=2,4 with needed reduction fails loud (no SUM_AXIS_ND). */
-            lancius_node* grad = grad_out;
-            size_t cur_shape[4] = {out_shape[0], out_shape[1], out_shape[2], out_shape[3]};
-            for (int d = 3; d >= 0; d--) {
-                if (d < (int)fwd_n->ndim && in_shape[d] == 1 && out_shape[d] > 1) {
-                    if (fwd_n->ndim == 2) {
-                        if (!grad || grad->ndim != 2) {
-                            lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
-                            autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                        }
-                        if (d == 0) {
-                            grad = lancius_sum_axis0(tg->graph, grad);
-                            cur_shape[0] = 1;
-                        } else {
-                            grad = lancius_sum_axis1(tg->graph, grad);
-                            cur_shape[1] = 1;
-                        }
-                    } else if (fwd_n->ndim == 4) {
-                        if (!grad || grad->ndim != 4) {
-                            lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
-                            autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                        }
-                        if (grad->shape[0] != cur_shape[0] || grad->shape[1] != cur_shape[1] ||
-                            grad->shape[2] != cur_shape[2] || grad->shape[3] != cur_shape[3]) {
-                            lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                            autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                        }
-                        if (d == 0) {
-                            size_t rest = 0;
-                            if (!lancius_checked_product_shape(&cur_shape[1], 3, &rest) || rest == 0) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            lancius_node* reshaped = lancius_reshape(tg->graph, grad, 2, cur_shape[0], rest, 1, 1);
-                            if (!reshaped) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            lancius_node* summed = lancius_sum_axis0(tg->graph, reshaped);
-                            if (!summed) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            grad = lancius_reshape(tg->graph, summed, 4, 1, cur_shape[1], cur_shape[2], cur_shape[3]);
-                            cur_shape[0] = 1;
-                        } else if (d == 3) {
-                            size_t pre = 0;
-                            if (!lancius_checked_product_shape(cur_shape, 3, &pre) || pre == 0) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            lancius_node* reshaped = lancius_reshape(tg->graph, grad, 2, pre, cur_shape[3], 1, 1);
-                            if (!reshaped) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            lancius_node* summed = lancius_sum_axis1(tg->graph, reshaped);
-                            if (!summed) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            grad = lancius_reshape(tg->graph, summed, 4, cur_shape[0], cur_shape[1], cur_shape[2], 1);
-                            cur_shape[3] = 1;
-                        } else if (d == 1) {
-                            lancius_node* perm = lancius_permute(tg->graph, grad, 1, 0, 2, 3);
-                            if (!perm) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            size_t rest = cur_shape[0] * cur_shape[2] * cur_shape[3];
-                            if (cur_shape[0] != 0 && cur_shape[2] != 0 && cur_shape[3] != 0) {
-                                if (cur_shape[0] > SIZE_MAX / cur_shape[2] ||
-                                    cur_shape[0] * cur_shape[2] > SIZE_MAX / cur_shape[3]) rest = 0;
-                            }
-                            if (rest == 0) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            lancius_node* reshaped = lancius_reshape(tg->graph, perm, 2, cur_shape[1], rest, 1, 1);
-                            if (!reshaped) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            lancius_node* summed = lancius_sum_axis0(tg->graph, reshaped);
-                            if (!summed) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            lancius_node* tmp = lancius_reshape(tg->graph, summed, 4, 1, cur_shape[0], cur_shape[2], cur_shape[3]);
-                            if (!tmp) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            grad = lancius_permute(tg->graph, tmp, 1, 0, 2, 3);
-                            cur_shape[1] = 1;
-                        } else {
-                            lancius_node* perm = lancius_permute(tg->graph, grad, 2, 0, 1, 3);
-                            if (!perm) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            size_t rest = cur_shape[0] * cur_shape[1] * cur_shape[3];
-                            if (cur_shape[0] != 0 && cur_shape[1] != 0 && cur_shape[3] != 0) {
-                                if (cur_shape[0] > SIZE_MAX / cur_shape[1] ||
-                                    cur_shape[0] * cur_shape[1] > SIZE_MAX / cur_shape[3]) rest = 0;
-                            }
-                            if (rest == 0) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            lancius_node* reshaped = lancius_reshape(tg->graph, perm, 2, cur_shape[2], rest, 1, 1);
-                            if (!reshaped) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            lancius_node* summed = lancius_sum_axis0(tg->graph, reshaped);
-                            if (!summed) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            lancius_node* tmp = lancius_reshape(tg->graph, summed, 4, 1, cur_shape[0], cur_shape[1], cur_shape[3]);
-                            if (!tmp) {
-                                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                            }
-                            grad = lancius_permute(tg->graph, tmp, 1, 2, 0, 3);
-                            cur_shape[2] = 1;
-                        }
-                    } else {
-                        /* R3-1: general N-dim axis (ndim 1, 3, or any future
-                         * rank): reduce each broadcast axis directly. */
-                        if (!grad || grad->ndim != fwd_n->ndim) {
-                            lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
-                            autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                        }
-                        for (int dd = (int)fwd_n->ndim - 1; dd >= 0; dd--) {
-                            if (in_shape[dd] == 1 && out_shape[dd] > 1) {
-                                lancius_node* r = lancius_sum_axis_nd(tg->graph, grad, (uint32_t)dd);
-                                if (!r) {
-                                    lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                                    autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                                }
-                                grad = r;
-                                cur_shape[dd] = 1;
-                            }
-                        }
-                    }
-                    if (!grad) {
-                        lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                        autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                    }
-                }
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, grad, fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_TRANSPOSE) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_transpose(tg->graph, grad_out), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_MATMUL_BATCHED) {
-            /* R3-2: dA[b] = dY[b] @ B[b]^T, dB[b] = A[b]^T @ dY[b],
-             * expressed with the batched transpose (was: fail loud for
-             * lack of a batched transpose). */
-            lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* B = fwd_to_full[fwd_n->inputs[1]->id];
-            lancius_node* Bt = lancius_transpose_batched(tg->graph, B);
-            lancius_node* At = lancius_transpose_batched(tg->graph, A);
-            if (!Bt || !At) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_matmul_batched(tg->graph, grad_out, Bt), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_matmul_batched(tg->graph, At, grad_out), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_TRANSPOSE_BATCHED) {
-            /* R3-2: transpose is self-inverse; grad flows through one. */
-            lancius_node* tb = lancius_transpose_batched(tg->graph, grad_out);
-            if (!tb) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, tb, fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_PERMUTE) {
-            /* Despot truth: corrupt axes[i]>=4 wrote past inv_axes (stack OOB). */
-            uint32_t inv_axes[4] = {0,0,0,0};
-            if (lancius_validate_permutation(fwd_n->axes, 4) != LANCIUS_ERROR_OK) {
-                lancius_set_error(LANCIUS_ERROR_INVALID_PERMUTATION);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            for(int ii=0; ii<4; ii++) inv_axes[fwd_n->axes[ii]] = ii;
-            {
-                lancius_node* pg = lancius_permute(tg->graph, grad_out, inv_axes[0], inv_axes[1], inv_axes[2], inv_axes[3]);
-                if (!pg || !accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, pg, fwd_to_full)) {
-                    lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                    autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-                }
-            }
-        } else if (fwd_n->op == LANCIUS_OP_CROSS_ENTROPY) {
-            lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* Y = fwd_to_full[fwd_n->inputs[1]->id];
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_cross_entropy_bwd(tg->graph, A, Y, grad_out), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_SOFTMAX) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_softmax_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->id]), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_TANH) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_tanh_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->id]), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_MSE) {
-            lancius_node* P = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* T = fwd_to_full[fwd_n->inputs[1]->id];
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_mse_bwd(tg->graph, P, T, grad_out), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_EMBEDDING) {
-            /* Grad flows only into the weight table (scatter-add);
-             * indices are integer ids, never differentiated. */
-            lancius_node* IDX = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* W = fwd_to_full[fwd_n->inputs[1]->id];
-            if (!IDX || !W) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_embedding_bwd(tg->graph, grad_out, IDX, W), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_FLATTEN) {
-            if (!fwd_n->inputs || !fwd_n->inputs[0]) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
-            if (!A) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            /* Pad shape to 4D to avoid OOB reads */
-            size_t s[4] = {1,1,1,1};
-            for (uint8_t _i = 0; _i < A->ndim && _i < 4; _i++) s[_i] = A->shape[_i];
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_reshape(tg->graph, grad_out, A->ndim, s[0], s[1], s[2], s[3]), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_MAXPOOL2D) {
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_maxpool2d_bwd(tg->graph, grad_out, fwd_to_full[fwd_n->inputs[0]->id], fwd_n->kernel_h, fwd_n->stride), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_CONV2D) {
-            lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* W = fwd_to_full[fwd_n->inputs[1]->id];
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_conv2d_bwd(tg->graph, grad_out, A, W, fwd_n->stride, fwd_n->pad), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_conv2d_bwd_w(tg->graph, grad_out, A, fwd_n->kernel_h, fwd_n->kernel_w, fwd_n->stride, fwd_n->pad), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_CONV2D_RELU_FUSED) {
-            // V9 Fix: Backward pass for fused Conv2D + ReLU
-            lancius_node* A = fwd_to_full[fwd_n->inputs[0]->id];
-            lancius_node* W = fwd_to_full[fwd_n->inputs[1]->id];
-            lancius_node* fused_out = fwd_to_full[fwd_n->id];
-            lancius_node* masked_grad = lancius_relu_bwd(tg->graph, grad_out, fused_out);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, lancius_conv2d_bwd(tg->graph, masked_grad, A, W, fwd_n->stride, fwd_n->pad), fwd_to_full);
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[1]->id, lancius_conv2d_bwd_w(tg->graph, masked_grad, A, fwd_n->kernel_h, fwd_n->kernel_w, fwd_n->stride, fwd_n->pad), fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_SUM_AXIS0) {
-            /* Despot truth: SUM_AXIS0 [R,C]->[1,C]; grad [1,C] broadcast to [R,C].
-             * Exact: d_input[r,c] = grad_out[0,c]. */
-            lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
-            if (!full_input || full_input->ndim != 2) {
-                lancius_set_error(LANCIUS_ERROR_INVALID_RANK);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            lancius_node* b = lancius_broadcast(tg->graph, grad_out, full_input->shape[0], full_input->shape[1]);
-            if (!b) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, b, fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_SUM_AXIS1) {
-            /* Despot truth: SUM_AXIS1 [R,C]->[R,1]; grad [R,1] broadcast to [R,C].
-             * Exact: d_input[r,c] = grad_out[r,0]. */
-            lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
-            if (!full_input || full_input->ndim != 2) {
-                lancius_set_error(LANCIUS_ERROR_INVALID_RANK);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            lancius_node* b = lancius_broadcast(tg->graph, grad_out, full_input->shape[0], full_input->shape[1]);
-            if (!b) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, b, fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_SUM_AXIS_ND) {
-            /* R3-1: y = sum_axis_nd(x, a); dy/dx broadcasts grad over axis a.
-             * Exact: d_input[i] = grad_out[proj(i)]. */
-            lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
-            if (!full_input || full_input->ndim < 1 || full_input->ndim > 4) {
-                lancius_set_error(LANCIUS_ERROR_INVALID_RANK);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            lancius_node* b = lancius_broadcast_to_shape(tg->graph, grad_out, full_input->shape, full_input->ndim);
-            if (!b) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, b, fwd_to_full);
-        } else if (fwd_n->op == LANCIUS_OP_RESHAPE) {
-            /* Despot truth: RESHAPE is a pure reorder; grad reshapes back to
-             * input shape. Element counts already validated at build. */
-            if (!fwd_n->inputs || !fwd_n->inputs[0]) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            lancius_node* full_input = fwd_to_full[fwd_n->inputs[0]->id];
-            if (!full_input) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            /* Pad shape to 4D to avoid OOB reads */
-            size_t s[4] = {1,1,1,1};
-            for (uint8_t _i = 0; _i < full_input->ndim && _i < 4; _i++) s[_i] = full_input->shape[_i];
-            lancius_node* rg = lancius_reshape(tg->graph, grad_out, full_input->ndim,
-                s[0], s[1], s[2], s[3]);
-            if (!rg) {
-                lancius_set_error(LANCIUS_ERROR_INTERNAL);
-                autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
-            }
-            accum_grad(tg->graph, grad_map, fwd_n->inputs[0]->id, rg, fwd_to_full);
-        } else {
-            /* Despot truth: every forward op reaching backward must have an
-             * explicit VJP above. Silent drop is a mathematical lie. */
-            lancius_set_error(LANCIUS_ERROR_UNSUPPORTED_OP);
-            autodiff_abort(tg, fwd_to_full, grad_map);return NULL;
         }
         /* Despot truth: any sticky shape error from accum_grad or builders
          * aborts the whole training graph. A NULL grad must never train as zero. */
@@ -1137,12 +1365,12 @@ int lancius_per_sample_grads(lancius_training_graph* tg, lancius_node* param,
         for (uint32_t w = 0; w < bwd->wave_count; w++)
             for (uint32_t k = 0; k < bwd->waves[w].node_count; k++) {
                 lancius_node* n = bwd->waves[w].nodes[k];
-                if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->runtime_data = NULL; n->runtime_data_f32 = NULL; }
+                if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST) { n->rt->buffer = NULL; n->rt->buffer_f32 = NULL; }
             }
         lancius_clear_error();
         lancius_schedule_execute(bwd, ar);
-        if (lancius_get_error() != LANCIUS_ERROR_OK || !gn->runtime_data) return -1;
-        memcpy(out + r * pn, gn->runtime_data, pn * sizeof(double));
+        if (lancius_get_error() != LANCIUS_ERROR_OK || !gn->rt->buffer) return -1;
+        memcpy(out + r * pn, gn->rt->buffer, pn * sizeof(double));
         lancius_arena_reset(ar);
     }
     return 0;
@@ -1201,11 +1429,11 @@ int lancius_training_graph_apply_grad_hooks(lancius_training_graph* tg) {
     if (tg->n_hooks == 0) return 0;
     for (uint32_t id = 0; id < tg->max_id; id++) {
         lancius_node* gn = tg->grad_nodes[id];
-        if (!gn || !gn->runtime_data) continue;
+        if (!gn || !gn->rt->buffer) continue;
         size_t n = 0;
         if (!lancius_node_elements_checked(gn, &n) || n == 0) { lancius_set_error(LANCIUS_ERROR_LIMIT); return -1; }
         for (size_t h = 0; h < tg->n_hooks; h++)
-            if (tg->hook_fn[h](tg->hook_ctx[h], id, gn->runtime_data, n) != 0) {
+            if (tg->hook_fn[h](tg->hook_ctx[h], id, gn->rt->buffer, n) != 0) {
                 lancius_set_error(LANCIUS_ERROR_INTERNAL);
                 return -1;
             }
