@@ -115,7 +115,7 @@ static lancius_node *find_output_node(lancius_graph *g) {
     for (uint32_t k = g->node_count; k > 0; k--) {
         lancius_node *n = g->nodes[k - 1];
         if (n->op != LANCIUS_OP_INPUT && n->op != LANCIUS_OP_CONST &&
-            n->op != LANCIUS_OP_NOP && n->runtime_data) {
+            n->op != LANCIUS_OP_NOP && n->rt->buffer) {
             return n;
         }
     }
@@ -158,7 +158,7 @@ static int model_load(alu_array_t *alu, alu_model_t *m, int family, int clone) {
     lancius_node *feed = NULL;
     for (uint32_t k = 0; k < g->node_count; k++) {
         lancius_node *n = g->nodes[k];
-        if (n->op == LANCIUS_OP_INPUT && n->runtime_data == NULL) {
+        if (n->op == LANCIUS_OP_INPUT && n->rt->buffer == NULL) {
             feed = n;
             break;
         }
@@ -247,7 +247,7 @@ static int execute_inprocess(alu_array_t *alu, alu_model_t *m,
     lancius_schedule_execute_static((lancius_schedule *)m->sched, m->static_buf);
 
     lancius_node *out = (lancius_node *)m->out;
-    if (!out || !out->runtime_data) {
+    if (!out || !out->rt->buffer) {
         out = find_output_node((lancius_graph *)m->graph);
         m->out = out;
     }
@@ -255,11 +255,11 @@ static int execute_inprocess(alu_array_t *alu, alu_model_t *m,
     double logits[5];
     int have_logits = 0;
     if (out) {
-        if (out->runtime_data) {
-            for (int i = 0; i < 5; i++) logits[i] = out->runtime_data[i];
+        if (out->rt->buffer) {
+            for (int i = 0; i < 5; i++) logits[i] = out->rt->buffer[i];
             have_logits = 1;
-        } else if (out->runtime_data_f32) {
-            for (int i = 0; i < 5; i++) logits[i] = (double)out->runtime_data_f32[i];
+        } else if (out->rt->buffer_f32) {
+            for (int i = 0; i < 5; i++) logits[i] = (double)out->rt->buffer_f32[i];
             have_logits = 1;
         }
     }

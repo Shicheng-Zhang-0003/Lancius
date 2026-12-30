@@ -44,9 +44,15 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "2MC1",
 from eval_creation_2mc1 import load_ckpt  # noqa: E402
 
 CREATION = os.path.abspath(os.path.join(HERE, ".."))
-DEFAULT_CORPUS = os.path.join(CREATION, "corpus_polyvec_rational_factor")
-DEFAULT_CKPT = os.path.join(CREATION, "training_polyvec_rational_factor",
-                            "best.bin")
+
+
+def default_corpus(mode: str) -> str:
+    return os.path.join(CREATION, f"corpus_polyvec_rational_{mode}")
+
+
+def default_ckpt(mode: str) -> str:
+    return os.path.join(CREATION, f"training_polyvec_rational_{mode}",
+                        "best.bin")
 
 
 def forward(model, X: np.ndarray) -> np.ndarray:
@@ -114,26 +120,34 @@ def print_row(name, r):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--ckpt", default=DEFAULT_CKPT)
-    ap.add_argument("--corpus", default=DEFAULT_CORPUS)
-    ap.add_argument("--mode", choices=("raw", "factor"), default=None)
+    ap.add_argument("--ckpt", default=None,
+                    help="default: training_polyvec_rational_<mode>/best.bin")
+    ap.add_argument("--corpus", default=None,
+                    help="default: corpus_polyvec_rational_<mode>")
+    ap.add_argument("--mode", choices=("raw", "factor"), default="factor")
     ap.add_argument("--snap-den", type=int, default=None)
     ap.add_argument("--show", type=int, default=6)
     args = ap.parse_args()
-    if not os.path.exists(args.ckpt):
-        print(f"FAIL: checkpoint not found: {args.ckpt}")
+    mode = args.mode
+    corpus = args.corpus or default_corpus(mode)
+    ckpt = args.ckpt or default_ckpt(mode)
+    if not os.path.exists(ckpt):
+        print(f"FAIL: checkpoint not found: {ckpt}")
         return 1
-    meta_path = os.path.join(args.corpus, "meta.json")
+    meta_path = os.path.join(corpus, "meta.json")
     if not os.path.exists(meta_path):
         print(f"FAIL: corpus meta not found: {meta_path}")
         return 1
     meta = json.load(open(meta_path))
-    mode = args.mode or meta.get("output", "factor")
+    meta_mode = meta.get("output", "factor")
+    if meta_mode != mode:
+        print(f"FAIL: corpus {corpus} has output={meta_mode}, not {mode}")
+        return 1
     snap_den = int(meta.get("snap_den", 1) if args.snap_den is None
                    else args.snap_den)
 
     def load_split(split):
-        return np.fromfile(os.path.join(args.corpus, f"{split}.X.bin"),
+        return np.fromfile(os.path.join(corpus, f"{split}.X.bin"),
                            dtype=np.float64).reshape(-1, 4)
 
     Xtr, Xva, Xte = load_split("train"), load_split("val"), load_split("test")
@@ -155,9 +169,9 @@ def main() -> int:
             return 1
     print(f"prompt contract: parsed exactly for all {len(all_cases)} cases")
 
-    model = load_ckpt(args.ckpt)
-    print(f"ckpt: {os.path.abspath(args.ckpt)}")
-    print(f"corpus: {args.corpus}  mode={mode} snap_den={snap_den}")
+    model = load_ckpt(ckpt)
+    print(f"ckpt: {os.path.abspath(ckpt)}")
+    print(f"corpus: {corpus}  mode={mode} snap_den={snap_den}")
     if mode == "raw":
         print("decoder: snap six raw coefficients to fixed grid, render "
               "expanded vector; acceptance = exact checker")

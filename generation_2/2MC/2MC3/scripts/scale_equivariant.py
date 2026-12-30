@@ -138,13 +138,17 @@ def repair_eval(model, tasks, mode, pairs):
         for i in order:
             if calls >= BUDGET:
                 break
-            calls += 1
             a0, b0, _c0, a1, b1, _c1 = coefs[i]
             c0 = F(-float(rhat[i, 0])).limit_denominator(10 ** 6)
             c1 = F(-float(rhat[i, 1])).limit_denominator(10 ** 6)
             coef = (F(a0), F(b0), c0, F(a1), F(b1), c1)
-            if d and W.normalize_poly(coef[0:3]) == W.normalize_poly(coef[3:6]):
+            # Zero or proportional components fail the contract before the
+            # checker is called, so they do not consume the call budget.
+            if W.C.poly_is_zero(coef[0:3]) or W.C.poly_is_zero(coef[3:6]):
                 continue
+            if d and W.C.poly_proportional(coef[0:3], coef[3:6]):
+                continue
+            calls += 1
             res = W.check_candidate(W.C.format_candidate(coef), t0, d)
             if res["accepted"]:
                 acc.add((W.normalize_poly(coef[0:3]),

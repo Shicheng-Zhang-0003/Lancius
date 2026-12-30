@@ -123,6 +123,20 @@ BATTERY = [
          "create a vector zero at t = 0", "0", 0),
     case("parser_edge",
          "create a vector zero at t = 2", "2", 0),
+    # corrected-contract wording: nonzero components, not scalar multiples
+    case("contract_phrasing",
+         "create a new vector of two distinct nonzero polynomials which "
+         "zeroes at t = -23/9; the components must not be scalar multiples "
+         "of each other", "-23/9", 1),
+    case("contract_phrasing",
+         "create two nonzero polynomials zero at t = 5/2, not scalar "
+         "multiples of each other", "5/2", 1),
+    case("contract_phrasing",
+         "create a vector of two nonzero polynomials zero at t = 2.5",
+         "5/2", 0),
+    case("contract_phrasing",
+         "create two nonzero polynomials which are zero at T = -1/5",
+         "-1/5", 0),
     # irrational prompts: contract must fail closed (no rational witness)
     case("irrational_reject",
          "create a new vector zero at t = sqrt(2)", None, 0,

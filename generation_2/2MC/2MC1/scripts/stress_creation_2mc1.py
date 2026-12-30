@@ -103,7 +103,7 @@ int main(int argc, char** argv){
         lancius_node* out = NULL;
         for (uint32_t i = 0; i < g->node_count && !out; i++) {
             lancius_node* nd = g->nodes[i];
-            if (!nd || !nd->runtime_data || nd->ndim != 2) continue;
+            if (!nd || !nd->rt->buffer || nd->ndim != 2) continue;
             if (nd->op == LANCIUS_OP_INPUT || nd->op == LANCIUS_OP_CONST) continue;
             if (nd->shape[0] != rows || nd->shape[1] != 65) continue;
             int consumed = 0;
@@ -116,7 +116,7 @@ int main(int argc, char** argv){
             if (!consumed) out = nd;
         }
         if (!out) { fprintf(stderr, "no output node\n"); return 2; }
-        fwrite(out->runtime_data, 8, rows * 65, fout);
+        fwrite(out->rt->buffer, 8, rows * 65, fout);
     }
     fclose(fin); fclose(fout);
     return 0;

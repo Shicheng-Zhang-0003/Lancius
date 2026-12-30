@@ -52,7 +52,7 @@ static lancius_node *find_output_node(lancius_graph *g) {
     for (uint32_t k = g->node_count; k > 0; k--) {
         lancius_node *n = g->nodes[k - 1];
         if (n->op == LANCIUS_OP_NOP || n->op == LANCIUS_OP_INPUT ||
-            n->op == LANCIUS_OP_CONST || !n->runtime_data)
+            n->op == LANCIUS_OP_CONST || !n->rt->buffer)
             continue;
         if (n->ndim == 2 && n->shape[0] >= 1 && n->shape[1] == OUT_DIM)
             return n;
@@ -159,14 +159,14 @@ int lancius_create_run(int family, const double *in65, double *out65) {
         lancius_clear_error();
     } else {
         lancius_node *out = g_model.out_node;
-        if (!out || !out->runtime_data) {
+        if (!out || !out->rt->buffer) {
             g_model.out_node = find_output_node(g_model.graph);
             out = g_model.out_node;
         }
-        if (out && out->runtime_data) {
+        if (out && out->rt->buffer) {
             memcpy(out65, in65, FEAT_DIM * sizeof(double));
             for (int i = 0; i < OUT_DIM; i++)
-                out65[PRED_COORDS[i]] = out->runtime_data[i];
+                out65[PRED_COORDS[i]] = out->rt->buffer[i];
             rc = 0;
         }
     }

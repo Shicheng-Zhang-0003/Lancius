@@ -56,8 +56,13 @@ root and scale. Pure-model creation is measured by the raw head.
 
 ## Splits (denominator / magnitude held out, never row-random)
 
-All `p/q` are reduced, `q > 0`. Prompt grammar: "zeroes at t = p/q", with
-"two distinct polynomials" when `distinct = 1`.
+All `p/q` are reduced, `q > 0`. Prompt grammar: `"create a new vector of
+two nonzero polynomials which zeroes at t = p/q"`, extended with `"distinct
+nonzero polynomials ...; the components must not be scalar multiples of
+each other"` when `distinct = 1`. The exact contract: both components are
+nonzero polynomials, both vanish at `t0`, and for `distinct = 1` the two
+components are not scalar multiples of each other (projective
+distinctness, not tuple inequality).
 
 | split | rule | rows |
 |---|---|---:|
@@ -88,11 +93,17 @@ Fixed in both `generation_2/2M/2M1/feature_extractor.py` and
 - uppercase variables (`T = 5/2`), `u`/`U` variable, and spaced signs
   (`t = - 5/2`, `t = 5 / 2`);
 - distinctness synonyms including `unequal`, `separate`, `not equal`,
-  `non-identical`, `differ`, `not be identical`, `not be the same`;
-- word-boundary variable match in C so letters inside prose do not count.
+  `non-identical`, `differ`, `not be identical`, `not be the same`,
+  `scalar multiple`, `proportional`;
+- word-boundary variable match in C so letters inside prose do not count;
+- the same contract steps and projective distinctness logic in both the
+  Python extractor (`_steps_polyvec_create`, Step 7b rep) and the C
+  extractor (`feature_full.c` `A_POLYCREATE`: eval0, eval1, nonzero0,
+  nonzero1, distinct = not scalar multiples).
 
-`check_parser_parity.py`: **20/20 passed, maxdiff 0.0** across Python and
-C feature-extraction paths (17 valid/decimal/synonym prompts + 3
+`check_parser_parity.py`: **33/33 passed, maxdiff 0.0** across Python and
+C feature-extraction paths (21 valid/decimal/synonym/corrected-contract
+prompts + 9 zero-component / zero-zero / scalar-multiple candidates + 3
 fail-closed irrational/invalid prompts).
 
 ## Training commands
@@ -159,7 +170,7 @@ and huge rationals (tanh MLP saturation, no prompt-root decomposition).
 ## Live-instruction stress battery
 
 `python3 generation_2/2MC/2MC2/creation/scripts/stress_polyvec_rational.py --mode factor|raw`
-runs 31 natural-language instructions through user parsing -> model ->
+runs 35 natural-language instructions through user parsing -> model ->
 decoded text -> exact checker (`pipeline`), plus a direct intended-params
 model run (`model_ok`).
 
@@ -170,11 +181,12 @@ model run (`model_ok`).
 | huge_rational | 3 | 3/3 | 3/3 | 0/3 | 0/3 |
 | decimal_prompt | 4 | 4/4 | 4/4 | 4/4 | 4/4 |
 | parser_edge | 8 | 8/8 | 8/8 | 7/8 | 7/8 |
+| contract_phrasing | 4 | 4/4 | 4/4 | 3/4 | 3/4 |
 | irrational_reject | 3 | 3/3 | n/a | 3/3 | n/a |
-| **total** | **31** | **31/31** | **28/28** | 20/31 | 17/28 |
+| **total** | **35** | **35/35** | **32/32** | 23/35 | 20/32 |
 
 All parser-edge phrasings now parse exactly; irrational/invalid prompts
-fail closed. The factor pipeline reaches 31/31 checker acceptance, but see
+fail closed. The factor pipeline reaches 35/35 checker acceptance, but see
 the interpretation caveat below.
 
 ## Interpretation and limits

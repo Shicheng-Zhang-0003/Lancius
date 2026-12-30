@@ -55,8 +55,9 @@ def _norm_pair(c0, c1):
 
 
 def proposal_pairs(grid=2):
+    # (0, 0) is excluded: a zero component violates the contract.
     vals = [(a, b) for a in range(-grid, grid + 1)
-            for b in range(-grid, grid + 1)]
+            for b in range(-grid, grid + 1) if (a, b) != (0, 0)]
     vals.sort(key=lambda v: (abs(v[0]) + abs(v[1]), v))
     pairs = [(v0, v1) for v0 in vals for v1 in vals]
     pairs.sort(key=lambda pr: (abs(pr[0][0]) + abs(pr[0][1])
@@ -94,8 +95,12 @@ def run_task(predict, task, pairs, budget, grid, newton=False):
                 c0 = -(a0 * t0 * t0 + b0 * t0)
                 c1 = -(a1 * t0 * t0 + b1 * t0)
             coef = (F(a0), F(b0), c0, F(a1), F(b1), c1)
-            if d and W.normalize_poly(coef[0:3]) == W.normalize_poly(coef[3:6]):
-                calls += 1
+            # Invalid-by-construction candidates (zero or proportional
+            # components) are not sent to the checker and do not consume
+            # the checker-call budget.
+            if W.C.poly_is_zero(coef[0:3]) or W.C.poly_is_zero(coef[3:6]):
+                continue
+            if d and W.C.poly_proportional(coef[0:3], coef[3:6]):
                 continue
             calls += 1
             res = W.check_candidate(W.C.format_candidate(coef), t0, d)

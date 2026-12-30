@@ -255,7 +255,7 @@ def build_trace(policy, task, rng):
         e0 = comps[0][0] * t0 * t0 + comps[0][1] * t0 + comps[0][2]
         e1 = comps[1][0] * t0 * t0 + comps[1][1] * t0 + comps[1][2]
         pen = (abs(float(e0)) + abs(float(e1))) / (1.0 + abs(float(t0)) ** 2)
-        if task["distinct"] and comps[0] == comps[1]:
+        if task["distinct"] and _norm(comps[0]) == _norm(comps[1]):
             pen += 1.0
         reward = 0.5 * float(np.exp(-pen))
     return reward, accepted, (logps, states,
@@ -277,8 +277,10 @@ def _norm(c):
 def expert_tokens(task):
     """Checker-verified seed program.
 
-    p0 = q*t - p; p1 = p0 (not distinct) or p0*(1+t) (distinct).  When
-    t0 = 0, p0*(1+t) == p0 as polynomials, so use p0 + t instead.
+    p0 = q*t - p; p1 = p0 (not distinct) or p0*(1+t) (distinct).  Both
+    components are nonzero, and with distinct=1 they are never scalar
+    multiples (p0*(1+t) has leading coefficient q, p0 has 0; the base
+    grammar's p0 + t*pow2... fallback below uses p0 + t^2 at t0 = 0).
     """
     if "A0" in VOCAB:
         p0 = ["A0", "q", "np"]
@@ -288,7 +290,8 @@ def expert_tokens(task):
         return p0 + p0
     # p1 must be a complete prefix expression of its own.
     if F(task["t0"]) == 0:
-        return p0 + ["add"] + p0 + ["t"]
+        # p0 = q*t; p0 + t^2 shares the root 0 and is not a scalar multiple.
+        return p0 + ["add"] + p0 + ["pow2", "t"]
     return p0 + ["mul"] + p0 + ["add", "1", "t"]
 
 
@@ -378,10 +381,14 @@ def policy_grad(policy, states, adv, ref=None, beta=0.0):
         pr = np.exp(z)
         pr /= pr.sum()
         H = -float(np.sum(pr * np.log(pr + 1e-20)))
-        dz = -ad * pr - 0.01 * pr * (np.log(pr + 1e-20) + H)
-        dz[a] += ad
+        # Loss L = -ad*log pi(a) - 0.01*H + beta*KL(pi||ref); return dL/dlogits
+        # so grad_step's descent update performs policy ascent on reward.
+        # d(-ad*log pi(a))/dz = ad*(pr - onehot(a));
+        # d(-H)/dz = pr*(log pr + H).
+        dz = ad * pr + 0.01 * pr * (np.log(pr + 1e-20) + H)
+        dz[a] -= ad
         if ref is not None and beta > 0.0:
-            _r1, _r2, rlogits = ref.forward(x)
+            _rz1, _rh1, _rz2, _rh2, rlogits = ref.forward(x)
             rlogits = np.where(mask, rlogits, -1e30)
             rz = rlogits - rlogits.max()
             pref = np.exp(rz)
@@ -456,18 +463,26 @@ def sprt_decision(seq, p0, p1, alpha, beta):
     return len(seq), "H1" if any(seq) else "H0"
 
 
-def stopping_report(seqs, alpha=0.05, beta=0.1, p0=0.5, p1=0.8):
+def conformal_cap(seqs, alpha=0.05):
+    """Split-conformal first-accept cap calibrated on `seqs`.
+
+    K is the (1-alpha) empirical quantile of the first-accept step; a
+    prompt with no accept inside the window counts as len(s)+1 (a miss at
+    every K <= len(s)).  K is clipped to [1, samples].
+    """
+    firsts = [next((i + 1 for i, ok in enumerate(s) if ok), len(s) + 1)
+              for s in seqs]
+    K = int(np.quantile(firsts, 1 - alpha, method="higher"))
+    return max(1, min(K, len(seqs[0])))
+
+
+def stopping_report(seqs, K, alpha=0.05, beta=0.1, p0=0.5, p1=0.8):
+    """SPRT + conformal stopping with cap K (calibrate K on a separate split,
+    e.g. val, then apply the same K to every reported split)."""
     fixed = [any(s) for s in seqs]
     spr = [sprt_decision(s, p0, p1, alpha, beta) for s in seqs]
     spr_solved = [h == "H1" and any(s) for s, (_n, h) in zip(seqs, spr)]
     fn = sum(1 for f, d in zip(fixed, spr_solved) if f and not d)
-    # split-conformal cap: first-accept quantile among solved val prompts
-    firsts = [next((i + 1 for i, ok in enumerate(s) if ok), None)
-              for s in seqs if any(s)]
-    K = None
-    if firsts:
-        K = int(np.quantile(firsts, 1 - alpha, method="higher"))
-        K = max(1, min(K, len(seqs[0])))
     used, missed = [], 0
     for s, f in zip(seqs, fixed):
         fa = next((i + 1 for i, ok in enumerate(s) if ok), len(s) + 1)
@@ -502,6 +517,10 @@ def main() -> int:
                     help="STaR-style iterations: sample, keep exact accepts, "
                          "retrain by cross-entropy")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--save-ckpt", default=None,
+                    help="npz path for the final policy parameters")
+    ap.add_argument("--load-ckpt", default=None,
+                    help="skip training and evaluate this npz checkpoint")
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
     global ACT_KIND
@@ -514,6 +533,12 @@ def main() -> int:
     interp = [t for t in tasks if t["split"] == "test_interp"]
     wild = [t for t in tasks if t["split"] == "test_wild"]
     policy = Policy(NIN, 64, len(VOCAB), args.seed)
+    if args.load_ckpt:
+        data = np.load(args.load_ckpt)
+        policy.params = {k: np.asarray(data["p_" + k]) for k in policy.params}
+        args.pretrain_iters = 0
+        args.expert_iters = 0
+        args.iters = 0
     if args.pretrain_iters > 0:
         print(f"behavior cloning {args.pretrain_iters} iters on verified seeds")
         for pit in range(1, args.pretrain_iters + 1):
@@ -582,12 +607,20 @@ def main() -> int:
         print(f"{name:12s} policy acc={learned[0]:.3f} unique={learned[1]:.2f}"
               f" | uniform acc={unif[0]:.3f} unique={unif[1]:.2f}")
     # SPRT / conformal early stopping (post-hoc on fresh 16-sample runs).
+    # The conformal cap K is calibrated on val only and then applied
+    # unchanged to test_interp and test_wild; the val row is in-sample.
     print("\nstopping analysis (16 samples/prompt fixed):")
     out["stopping"] = {}
+    seqs_by = {}
     for name, ts in (("val", val), ("test_interp", interp),
                      ("test_wild", wild)):
-        seqs = sample_sequences(policy, ts, rng)
-        r = stopping_report(seqs)
+        seqs_by[name] = sample_sequences(policy, ts, rng)
+    K = conformal_cap(seqs_by["val"])
+    for name in ("val", "test_interp", "test_wild"):
+        r = stopping_report(seqs_by[name], K)
+        r["conformal_K"] = K
+        r["conformal_calibrated_on"] = "val"
+        r["conformal_in_sample"] = (name == "val")
         out["stopping"][name] = r
         print(f"{name:12s} fixed solved={r['fixed_solved']:.3f} | "
               f"SPRT n={r['sprt_mean_samples']:.2f} solved={r['sprt_solved']:.3f} "
@@ -595,6 +628,8 @@ def main() -> int:
               f"conformal K={r['conformal_K']} "
               f"n={r['conformal_mean_samples']:.2f} "
               f"missed={r['conformal_missed']}")
+    if args.save_ckpt:
+        np.savez(args.save_ckpt, **{"p_" + k: v for k, v in policy.params.items()})
     if args.out_json:
         with open(args.out_json, "w") as fh:
             json.dump(out, fh, indent=1)

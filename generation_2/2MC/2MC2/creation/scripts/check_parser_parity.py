@@ -51,6 +51,40 @@ CASES = [
      "same", "7/8", 1),
     ("create a new vector zero at t = 11/9; non-identical components",
      "11/9", 1),
+    # corrected-contract wording: nonzero components, not scalar multiples
+    ("create a new vector of two distinct nonzero polynomials which zeroes "
+     "at t = 5/2; the components must not be scalar multiples of each "
+     "other", "5/2", 1),
+    ("create a new vector of two nonzero polynomials which zeroes at "
+     "t = 5/2", "5/2", 0),
+    ("create a new vector zero at t = 5/4; the components must be nonzero "
+     "and not scalar multiples of each other", "5/4", 1),
+    ("create two nonzero polynomials zero at t = 0.0, not scalar multiples "
+     "of each other", "0", 1),
+]
+
+# Zero-component, scalar-multiple and zero-zero candidates: the C and Python
+# extractors must agree on every raw feature, including final_exact (53) and
+# any_wrong (57), for both d=1 and d=0 prompts.
+CAND_CASES = [
+    ("create two distinct polynomials that zero at t = 5/2", "5/2", 1,
+     "Final answer: <2*t-5, 2*t^2-5*t>"),
+    ("create two distinct polynomials that zero at t = 5/2", "5/2", 1,
+     "Final answer: <0, 2*t-5>"),
+    ("create two distinct polynomials that zero at t = 5/2", "5/2", 1,
+     "Final answer: <2*t-5, 0>"),
+    ("create two distinct polynomials that zero at t = 5/2", "5/2", 1,
+     "Final answer: <0, 0>"),
+    ("create two distinct polynomials that zero at t = 5/2", "5/2", 1,
+     "Final answer: <2*t-5, 4*t-10>"),
+    ("create a new vector of two nonzero polynomials which zeroes at "
+     "t = 5/2", "5/2", 0, "Final answer: <0, 2*t-5>"),
+    ("create a new vector of two nonzero polynomials which zeroes at "
+     "t = 5/2", "5/2", 0, "Final answer: <2*t-5, 0>"),
+    ("create a new vector of two nonzero polynomials which zeroes at "
+     "t = 5/2", "5/2", 0, "Final answer: <0, 0>"),
+    ("create a new vector of two nonzero polynomials which zeroes at "
+     "t = 5/2", "5/2", 0, "Final answer: <2*t-5, 2*t^2-5*t>"),
 ]
 
 REJECT = [
@@ -69,10 +103,10 @@ def main() -> int:
         want_t = F(want_s)
         FE._FULLC = None
         parsed = FE.parse_params_from_problem(inst, "poly_vector_create")
-        py = FE.extract_features(inst, "Final answer: <2*t-5, 2*t-5>",
+        py = FE.extract_features(inst, "Final answer: <2*t-5, 2*t^2-5*t>",
                                  "algebra", "poly_vector_create")
         FE._FULLC = FULL
-        cc = FE.extract_features(inst, "Final answer: <2*t-5, 2*t-5>",
+        cc = FE.extract_features(inst, "Final answer: <2*t-5, 2*t^2-5*t>",
                                  "algebra", "poly_vector_create")
         parse_ok = (parsed is not None and parsed["t0"] == want_t
                     and int(parsed["distinct"]) == int(want_d))
@@ -83,13 +117,29 @@ def main() -> int:
         if not ok:
             mismatches += 1
 
+    for inst, want_s, want_d, cand in CAND_CASES:
+        want_t = F(want_s)
+        FE._FULLC = None
+        parsed = FE.parse_params_from_problem(inst, "poly_vector_create")
+        py = FE.extract_features(inst, cand, "algebra", "poly_vector_create")
+        FE._FULLC = FULL
+        cc = FE.extract_features(inst, cand, "algebra", "poly_vector_create")
+        parse_ok = (parsed is not None and parsed["t0"] == want_t
+                    and int(parsed["distinct"]) == int(want_d))
+        diff = float(np.max(np.abs(py - cc)))
+        ok = parse_ok and diff == 0.0
+        print(f"{'OK  ' if ok else 'DIFF'} parse={parsed} "
+              f"want=({want_t},{want_d}) maxdiff={diff:.3e}  {cand} :: {inst}")
+        if not ok:
+            mismatches += 1
+
     for inst in REJECT:
         FE._FULLC = None
         parsed = FE.parse_params_from_problem(inst, "poly_vector_create")
-        py = FE.extract_features(inst, "Final answer: <2*t-5, 2*t-5>",
+        py = FE.extract_features(inst, "Final answer: <2*t-5, 2*t^2-5*t>",
                                  "algebra", "poly_vector_create")
         FE._FULLC = FULL
-        cc = FE.extract_features(inst, "Final answer: <2*t-5, 2*t-5>",
+        cc = FE.extract_features(inst, "Final answer: <2*t-5, 2*t^2-5*t>",
                                  "algebra", "poly_vector_create")
         diff = float(np.max(np.abs(py - cc)))
         ok = parsed is None and diff == 0.0
@@ -98,8 +148,9 @@ def main() -> int:
         if not ok:
             mismatches += 1
 
-    print(f"\nparity: {len(CASES) + len(REJECT) - mismatches}/"
-          f"{len(CASES) + len(REJECT)} passed, mismatches={mismatches}")
+    total = len(CASES) + len(CAND_CASES) + len(REJECT)
+    print(f"\nparity: {total - mismatches}/{total} passed, "
+          f"mismatches={mismatches}")
     return 1 if mismatches else 0
 
 

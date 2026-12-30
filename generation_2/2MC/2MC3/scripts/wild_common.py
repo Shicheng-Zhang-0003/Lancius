@@ -30,34 +30,43 @@ import polyvec_common as C  # noqa: E402
 # whether it is valid, so every generated task is audited by re-parsing.
 TEMPLATES = {
     "canonical": lambda t, d: (
-        f"create a new vector of two distinct polynomials which zeroes at "
-        f"t = {t}" if d else
-        f"create a new vector which zeroes at t = {t}"),
+        f"create a new vector of two distinct nonzero polynomials which "
+        f"zeroes at t = {t}; neither component is a scalar multiple of the "
+        f"other" if d else
+        f"create a new vector of two nonzero polynomials which zeroes at "
+        f"t = {t}"),
     "component_note": lambda t, d: (
-        f"Create a vector zero at t = {t}; the components must not be "
-        f"identical" if d else
-        f"Create a vector zero at t = {t}"),
+        f"Create a vector zero at t = {t}; the components must be nonzero "
+        f"and not identical or scalar multiples of each other" if d else
+        f"Create a vector zero at t = {t}; both components must be nonzero "
+        f"polynomials"),
     "angle": lambda t, d: (
-        f"give me a vector <p(t), q(t)> of two distinct polynomials zero "
-        f"at t = {t}" if d else
-        f"give me a vector <p(t), q(t)> zero at t = {t}"),
+        f"give me a vector <p(t), q(t)> of two distinct nonzero polynomials "
+        f"zero at t = {t} that are not scalar multiples of each other" if d else
+        f"give me a vector <p(t), q(t)> of two nonzero polynomials zero at "
+        f"t = {t}"),
     "unequal": lambda t, d: (
-        f"construct a vector with two unequal polynomials that vanish at "
-        f"u = {t}" if d else
-        f"construct a vector with two polynomials that vanish at u = {t}"),
+        f"construct a vector with two unequal nonzero polynomials that "
+        f"vanish at u = {t} and are not scalar multiples of each other" if d else
+        f"construct a vector with two nonzero polynomials that vanish at "
+        f"u = {t}"),
     "separate": lambda t, d: (
-        f"make a vector whose components are different and zero at T = {t}"
-        if d else f"make a vector whose components are zero at T = {t}"),
+        f"make a vector whose components are nonzero, different, not scalar "
+        f"multiples of each other, and zero at T = {t}" if d else
+        f"make a vector whose components are nonzero polynomials and zero "
+        f"at T = {t}"),
     "not_same": lambda t, d: (
-        f"create two polynomials which are not the same and zero at "
-        f"t = {t}" if d else
-        f"create two polynomials which are equal and zero at t = {t}"),
+        f"create two nonzero polynomials which are not the same and zero at "
+        f"t = {t}, with neither a scalar multiple of the other" if d else
+        f"create two nonzero polynomials which are zero at t = {t}"),
     "spaced_sign": lambda t, d: (
-        f"create two separate polynomials zero at t = {t}" if d else
-        f"create a vector zero at t = {t}"),
+        f"create two separate nonzero polynomials zero at t = {t}, not "
+        f"scalar multiples of each other" if d else
+        f"create two nonzero polynomials zero at t = {t}"),
     "decimal": lambda t, d: (
-        f"create two different polynomials zero at t = {t}" if d else
-        f"create a vector zero at t = {t}"),
+        f"create two different nonzero polynomials zero at t = {t} that "
+        f"are not scalar multiples of each other" if d else
+        f"create a vector of two nonzero polynomials zero at t = {t}"),
 }
 
 TEMPLATE_ORDER = list(TEMPLATES)

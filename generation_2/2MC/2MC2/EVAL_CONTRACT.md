@@ -16,7 +16,7 @@ Every family model reports, on algorithm-held-out test rows:
 | pred MSE | continuous error of the three predicate outputs |
 | pred acc (53/57/61) | per-predicate accuracy at 0.5 |
 | oracle agreement | created predicates agree with the exact checker |
-| balanced acc | mean of per-class recall |
+| balanced acc | binary class-4-vs-rest balanced accuracy `0.5 * (TPR(label 4) + TNR(not label 4))`, exactly as computed by `eval_creation_2mc1.py` |
 | false-valid | fraction of invalid rows judged valid |
 | label-1 recall / created | producibility of the intermediate-wrong class |
 | per-label recall + hist | the five class recalls and the count histogram |

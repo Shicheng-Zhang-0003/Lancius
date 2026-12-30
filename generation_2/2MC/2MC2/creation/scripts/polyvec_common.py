@@ -24,12 +24,18 @@ Two model/decoder paths are provided so the measurement is honest:
           output controls are reported separately and not interpreted as
           a pure-model creation score.
 
+Contract (checker semantics): both component polynomials must be nonzero
+and vanish at t0; when `distinct` is required the two components must not
+be scalar multiples of each other as polynomials (projective distinctness,
+not mere tuple inequality).
+
 Canonical witnesses (t0 = p/q):
   p0(t) = q*t - p                     -> (0, q, -p)
   p1(t) = p0(t) + distinct*t*p0(t)     -> (distinct*q, q-distinct*p, -p)
-All coefficients are integers, both vanish exactly at t0, and p1 != p0
-when distinct is required.  The checker accepts ANY valid witness; the
-canonical match is only a diagnostic.
+All coefficients are integers, both are nonzero, both vanish exactly at
+t0, and p1 is not a scalar multiple of p0 when distinct is required (for
+distinct=0, p1 = p0 is permitted).  The checker accepts ANY valid
+witness; the canonical match is only a diagnostic.
 """
 
 from __future__ import annotations
@@ -57,9 +63,11 @@ def frac_str(x: F) -> str:
 def prompt_for(t0: F, distinct: int) -> str:
     ts = frac_str(t0)
     if distinct:
-        return ("create a new vector of two distinct polynomials "
-                f"which zeroes at t = {ts}")
-    return f"create a new vector which zeroes at t = {ts}"
+        return ("create a new vector of two distinct nonzero polynomials "
+                f"which zeroes at t = {ts}; the components must not be "
+                "scalar multiples of each other")
+    return ("create a new vector of two nonzero polynomials which zeroes "
+            f"at t = {ts}")
 
 
 def canonical_coeffs(p: int, q: int, distinct: int):
@@ -155,9 +163,26 @@ def features(p: int, q: int, distinct: int):
             float(distinct)]
 
 
+def poly_is_zero(c) -> bool:
+    return all(F(x) == 0 for x in c)
+
+
+def poly_proportional(c0, c1) -> bool:
+    """True iff c0 and c1 are nonzero scalar multiples (same projective
+    class).  Zero components are proportional only to each other."""
+    z0, z1 = poly_is_zero(c0), poly_is_zero(c1)
+    if z0 or z1:
+        return z0 and z1
+    i = next(k for k, x in enumerate(c0) if F(x) != 0)
+    k = F(c1[i]) / F(c0[i])
+    return all(F(y) == k * F(x) for x, y in zip(c0, c1))
+
+
 def check_candidate(candidate: str, t0: F, distinct: int):
     """Run the real exact construction contract on candidate text.
 
+    Contract: both components are nonzero and vanish at t0; with
+    distinct=1 they are not scalar multiples of each other.
     Returns a dict: parse_ok, accepted, comps, rep, chk.
     """
     params = {"t0": F(t0), "distinct": int(distinct)}
@@ -167,8 +192,10 @@ def check_candidate(candidate: str, t0: F, distinct: int):
         return {"parse_ok": False, "accepted": False, "comps": None,
                 "rep": None, "chk": None}
     rep = [a * F(t0) * F(t0) + b * F(t0) + c for (a, b, c) in comps]
+    rep.append(F(0) if not poly_is_zero(comps[0]) else F(1))
+    rep.append(F(0) if not poly_is_zero(comps[1]) else F(1))
     if params["distinct"]:
-        rep.append(F(0) if comps[0] != comps[1] else F(1))
+        rep.append(F(0) if not poly_proportional(comps[0], comps[1]) else F(1))
     chk = V.check(ALGO, params, steps, rep, {})
     accepted = bool(chk["final_exact"] and chk["n_wrong"] == 0)
     return {"parse_ok": True, "accepted": accepted, "comps": comps,

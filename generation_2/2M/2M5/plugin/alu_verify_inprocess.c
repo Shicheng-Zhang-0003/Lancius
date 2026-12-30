@@ -129,7 +129,7 @@ static lancius_node *find_output_node(lancius_graph *g) {
     for (uint32_t k = g->node_count; k > 0; k--) {
         lancius_node *n = g->nodes[k - 1];
         if (n->op != LANCIUS_OP_NOP && n->op != LANCIUS_OP_INPUT &&
-            n->op != LANCIUS_OP_CONST && n->runtime_data) {
+            n->op != LANCIUS_OP_CONST && n->rt->buffer) {
             return n;
         }
     }
@@ -209,7 +209,7 @@ static int load_model(alu_model_t *m, const char *path) {
     lancius_node *feed = NULL;
     for (uint32_t k = 0; k < g->node_count; k++) {
         lancius_node *n = g->nodes[k];
-        if (n->op == LANCIUS_OP_INPUT && !n->runtime_data) {
+        if (n->op == LANCIUS_OP_INPUT && !n->rt->buffer) {
             feed = n;
             break;
         }
@@ -384,19 +384,19 @@ static int execute_locked(alu_model_t *m, const double *feature_vec,
     }
 
     lancius_node *out = m->out_node;
-    if (!out || !out->runtime_data) {
+    if (!out || !out->rt->buffer) {
         m->out_node = find_output_node(m->graph);
         out = m->out_node;
     }
 
     double logits[NCLASS];
     int have_logits = 0;
-    if (out && out->runtime_data) {
-        for (int i = 0; i < NCLASS; i++) logits[i] = out->runtime_data[i];
+    if (out && out->rt->buffer) {
+        for (int i = 0; i < NCLASS; i++) logits[i] = out->rt->buffer[i];
         have_logits = 1;
-    } else if (out && out->runtime_data_f32) {
+    } else if (out && out->rt->buffer_f32) {
         for (int i = 0; i < NCLASS; i++) {
-            logits[i] = (double)out->runtime_data_f32[i];
+            logits[i] = (double)out->rt->buffer_f32[i];
         }
         have_logits = 1;
     }

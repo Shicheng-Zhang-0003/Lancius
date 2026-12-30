@@ -630,7 +630,8 @@ def parse_params_from_problem(problem: str, algo_name: Optional[str]) -> Optiona
                     "not the same", "different", "distinct",
                     "not identical", "not be identical",
                     "not be the same", "unequal", "separate",
-                    "not equal", "non-identical", "differ")) else 0
+                    "not equal", "non-identical", "differ",
+                    "scalar multiple", "proportional")) else 0
                 return {"t0": _frac(m.group(1)), "distinct": distinct}
         elif algo_name == "poly_vector_zero":
             comps = _parse_poly_vector(text)
@@ -873,11 +874,29 @@ def _parse_candidate_vector(candidate: str):
     return None
 
 
+def _poly_is_zero(c):
+    return all(F(x) == 0 for x in c)
+
+
+def _poly_proportional(c0, c1):
+    """True iff c0 and c1 are nonzero scalar multiples (same projective
+    class).  Zero components are proportional only to each other."""
+    z0, z1 = _poly_is_zero(c0), _poly_is_zero(c1)
+    if z0 or z1:
+        return z0 and z1
+    i = next(k for k, x in enumerate(c0) if F(x) != 0)
+    k = F(c1[i]) / F(c0[i])
+    return all(F(y) == k * F(x) for x, y in zip(c0, c1))
+
+
 def _steps_polyvec_create(p):
     out = [{"name": "eval0", "expr": "p0(t0)", "value": F(0)},
-           {"name": "eval1", "expr": "p1(t0)", "value": F(0)}]
+           {"name": "eval1", "expr": "p1(t0)", "value": F(0)},
+           {"name": "nonzero0", "expr": "p0 != 0", "value": F(0)},
+           {"name": "nonzero1", "expr": "p1 != 0", "value": F(0)}]
     if p.get("distinct"):
-        out.append({"name": "distinct", "expr": "p0 != p1", "value": F(0)})
+        out.append({"name": "distinct",
+                    "expr": "p0, p1 not scalar multiples", "value": F(0)})
     return out
 
 
@@ -887,11 +906,14 @@ def _build_polyvec_create(rng):
 
 ALGORITHMS.append(Algorithm(
     "poly_vector_create", "algebra",
-    "Created vector <p(t), q(t)> must vanish at the prescribed t0: "
-    "every component evaluates to 0 at t0 (and components are distinct "
-    "polynomials when the prompt requires it).",
+    "Created vector <p(t), q(t)> with nonzero components must vanish at "
+    "the prescribed t0: every component evaluates to 0 at t0 and is a "
+    "nonzero polynomial (and, when the prompt requires distinct "
+    "components, the two are not scalar multiples of each other).",
     "1. Parse the created vector (factored or expanded). "
-    "2. Evaluate each component at t0; all must be 0.",
+    "2. Evaluate each component at t0; all must be 0. "
+    "3. Both components must be nonzero; when distinctness is required "
+    "they must not be scalar multiples of each other.",
     _build_polyvec_create, _steps_polyvec_create, []))
 
 
@@ -1045,16 +1067,21 @@ def extract_features(
 
     # --- Step 7b: construction-checker rep (poly_vector_create) ---
     # The candidate is a created object, not a number: rep entries are
-    # the exact evaluations of its components at t0 (expected 0), plus
-    # a distinctness slot when required. Unparseable candidate vectors
-    # keep the all-missing rep from Step 7 (fail closed).
+    # the exact evaluations of its components at t0 (expected 0), a
+    # nonzero flag per component (0 when the component is a nonzero
+    # polynomial), and a distinctness slot when required (0 when the two
+    # components are not scalar multiples of each other).  Unparseable
+    # candidate vectors keep the all-missing rep from Step 7 (fail closed).
     if algo_name == "poly_vector_create" and params is not None:
         comps = _parse_candidate_vector(candidate)
         if comps is not None:
             t0 = F(params["t0"])
             rep = [a * t0 * t0 + b * t0 + c for (a, b, c) in comps]
+            rep.append(F(0) if not _poly_is_zero(comps[0]) else F(1))
+            rep.append(F(0) if not _poly_is_zero(comps[1]) else F(1))
             if params.get("distinct"):
-                rep.append(F(0) if comps[0] != comps[1] else F(1))
+                rep.append(F(0) if not _poly_proportional(comps[0], comps[1])
+                           else F(1))
             struct = {}
 
     # --- Step 8/9: sparse predicates (C-accelerated when available) ---

@@ -390,8 +390,9 @@ static int algo_steps(int algo, const rat* P, rat* S, int* nsteps){
         break; }
     case A_POLYCREATE: {
         /* P[0]=t0 (unused here), P[1]=distinct flag. Steps are the
-         * expected evaluations (all zero); the entry branch builds
-         * the candidate-dependent rep from the parsed vector. */
+         * expected contract slots (all zero): eval0, eval1, nonzero0,
+         * nonzero1, and distinct (not scalar multiples) when required. */
+        S[n++] = rat_int(0); S[n++] = rat_int(0);
         S[n++] = rat_int(0); S[n++] = rat_int(0);
         if (P[1].n != 0) S[n++] = rat_int(0);
         break; }
@@ -960,7 +961,8 @@ static int parse_params(int algo, const char* problem, const char* lower, rat* P
             ci_contains(lower, "not be identical") || ci_contains(lower, "not be the same") ||
             ci_contains(lower, "unequal") || ci_contains(lower, "separate") ||
             ci_contains(lower, "not equal") || ci_contains(lower, "non-identical") ||
-            ci_contains(lower, "differ"))
+            ci_contains(lower, "differ") || ci_contains(lower, "scalar multiple") ||
+            ci_contains(lower, "proportional"))
             P[1] = rat_int(1);
         return 0; }
     case A_POLYVEC: {
@@ -1456,13 +1458,44 @@ int lancius_extract_features(const char* problem, const char* candidate,
                 rat_mul(&e1, comps[1][1], t0) != 0 ||
                 rat_add(&e1, e1, comps[1][2]) != 0 ||
                 rat_add(&e1, tmp, e1) != 0) return -2;
-            int distinct_ok = 1;
-            if (P[1].n != 0)
-                distinct_ok = !(rat_eq(comps[0][0], comps[1][0]) &&
-                                rat_eq(comps[0][1], comps[1][1]) &&
-                                rat_eq(comps[0][2], comps[1][2]));
-            int final_exact = (P[1].n != 0) ? distinct_ok : (e1.n == 0);
-            int any_wrong = (e0.n != 0) || (e1.n != 0) || !distinct_ok;
+            /* Contract: both components are nonzero polynomials; when
+             * distinct is required they are not scalar multiples. */
+            rat zero = rat_int(0);
+            int nz0 = !(rat_eq(comps[0][0], zero) && rat_eq(comps[0][1], zero) &&
+                        rat_eq(comps[0][2], zero));
+            int nz1 = !(rat_eq(comps[1][0], zero) && rat_eq(comps[1][1], zero) &&
+                        rat_eq(comps[1][2], zero));
+            /* Last-slot exactness must mirror Python feature_extractor.py:
+             * for d=1 the slot is "not proportional" using
+             * _poly_proportional (zero is proportional only to zero, so a
+             * zero-vs-nonzero pair has a nonzero component failing its own
+             * step but the distinct step is exact); for d=0 the slot is
+             * nonzero1.  any_wrong is any step wrong (the conjunction). */
+            int distinct_bad = 0;
+            int final_exact;
+            if (P[1].n != 0) {
+                if (!nz0 || !nz1) {
+                    distinct_bad = (!nz0 && !nz1);
+                } else {
+                    int pivot = -1;
+                    for (int j = 0; j < 3; j++)
+                        if (!rat_eq(comps[0][j], zero)) { pivot = j; break; }
+                    int proportional = 1;
+                    for (int j = 0; j < 3; j++) {
+                        rat lhs, rhs;
+                        if (rat_mul(&lhs, comps[1][j], comps[0][pivot]) != 0 ||
+                            rat_mul(&rhs, comps[0][j], comps[1][pivot]) != 0)
+                            return -2;
+                        if (!rat_eq(lhs, rhs)) { proportional = 0; break; }
+                    }
+                    distinct_bad = proportional;
+                }
+                final_exact = !distinct_bad;
+            } else {
+                final_exact = nz1;
+            }
+            int any_wrong = (e0.n != 0) || (e1.n != 0) ||
+                            !nz0 || !nz1 || distinct_bad;
             raw[50] = 1.0;
             raw[53] = final_exact ? 1.0 : 0.0;
             raw[57] = any_wrong ? 1.0 : 0.0;

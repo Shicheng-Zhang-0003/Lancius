@@ -47,7 +47,9 @@ def _root_candidates(p, q, distinct, mult_range):
                 for n1 in range(-mult_range, mult_range + 1):
                     if m1 == 0 and n1 == 0:
                         continue
-                    if distinct and (m0, n0) == (m1, n1):
+                    # (q*t-p)*(m*t+n) pairs are scalar multiples iff the
+                    # multiplier pairs are proportional; skip those.
+                    if distinct and m0 * n1 == m1 * n0:
                         continue
                     yield (m0, n0, m1, n1)
 

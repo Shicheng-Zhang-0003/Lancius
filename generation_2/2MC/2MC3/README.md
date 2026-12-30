@@ -1,10 +1,19 @@
 # 2MC3 - wild, on-the-fly creation
 
-Status: **M1 floor measured (2026-12-20)**; M2 (learned proposal) not
-started. `2MC2` recreates calibrated predicate rows and scores fixed-corpus
-witnesses; 2MC3 is the phase where the model has to *construct* a valid
-object for a prompt it has never seen, with the exact checker as the only
-acceptance oracle.
+Status: **M0–M10 measured (2026-12-23, corrected checker contract)**. `2MC2`
+recreates calibrated predicate rows and scores fixed-corpus witnesses;
+2MC3 is the phase where the model has to *construct* a valid object for a
+prompt it has never seen, with the exact checker as the only acceptance
+oracle.
+
+**Checker contract correction (2026-12-23).** The `poly_vector_create`
+checker and every prompt now require both components to be **nonzero**
+polynomials and, when `distinct = 1`, **not scalar multiples** of each other
+(projective distinctness, not tuple inequality). Zero vectors and
+proportional components were previously accepted on many prompts and
+inflated the floors: every number in this file was recomputed under the
+corrected contract. Prompts now say "nonzero polynomials" and, for
+distinct, "not scalar multiples of each other".
 
 ## Why 2MC3 is not 2MC2
 
@@ -58,16 +67,26 @@ checker accepts. Success is measured by exact-checker acceptance of
 
 Group-wise by instance parameters and phrasing template, never row-random:
 
-| split | rule |
-|---|---|
-| train | seen denominators/magnitudes, seen phrasing templates |
-| val | held-out parameter groups, seen templates |
-| test_interp | unseen denominators / magnitudes, seen templates |
-| test_wild | unseen phrasing templates and/or unseen grammar combinations |
-| test_adversarial | near-miss prompts (distinct bit flipped, off-by-one t0, unsupported forms) |
+The task builder splits by template family x parameter group (`wild_common.py`
+`SPLITS` / `PARAM_GROUPS`):
 
-No parameter set, template or witness appears in two splits. The wild
-split is the headline; interpolation is reported only for comparison.
+| split | templates | parameter groups |
+|---|---|---|
+| train | canonical, component_note | seen |
+| val | angle (unseen template) | seen |
+| test_interp | unequal, separate (unseen templates) | seen, interp |
+| test_wild | not_same, spaced_sign, decimal (unseen templates) | interp, extrap, huge, zero |
+| test_adversarial | canonical, angle | huge, zero (near-miss / unsupported forms) |
+
+No prompt text (template x parameter instance) appears in two splits, but
+parameter groups are shared across some splits by design: `seen` covers
+train, val and the seen-parameter part of test_interp; `interp` appears in
+test_interp and test_wild; `huge`/`zero` appear in test_wild and
+test_adversarial. The test_wild templates are unseen in train and val; the
+adversarial near-miss prompts reuse two earlier templates on held-out
+parameter groups. The wild split is the headline; interpolation is reported
+only for comparison. 2MC5's new grammars use stricter splits (each parameter
+group belongs to one split only; see `2MC5/README.md`).
 
 ## Metrics (per split)
 
@@ -101,54 +120,71 @@ split is the headline; interpolation is reported only for comparison.
   prompts fail closed 3/3).
 - **M1** generator v0 (grammar enumeration + exact checker), measure
   coverage/search cost; this is the floor any learned proposal must beat
-  (done: `scripts/eval_wild_generator.py`).
+  (done: `scripts/eval_wild_generator.py`; re-measured 2026-12-23).
 - **M2** learned proposal/value head; ablation vs M1 at equal checker budget
-  (value head v0 measured: mixed, see below).
+  (value head v0 measured: mixed, see below; re-measured 2026-12-23).
 - **M3** checker world model + repair, wild/adversarial stress
-  (measured: MLP world model fails, linear world model and exact repair
-  succeed, see below).
+  (measured: MLP world model fails, exact repair succeeds, OLS misses 6
+  huge-`t0` wild prompts on rational snap, see below; re-measured 2026-12-23).
 - **M4** second grammar (`poly_vector_zero` common-root task; measured:
   exact solver 1.000, bounded pure grid 1.000 seen / 0.250 interp / 0.000
   wild, see below).
 - **M5** program representation + MDL library learning (measured: 4
   abstractions, held-out description length -51.4%, see below).
 - **M6** program-token policy with the exact checker in the loop
-  (measured: 0.56 val / 0.49 wild exact acceptance vs 0.00/0.02 uniform;
-  dense-reward GRPO collapsed, expert iteration was kept, see below).
+  (measured: 0.84 val / 0.70 wild for base tokens, 1.00/0.863 with the
+  learned library, see below; re-run 2026-12-23).
+- **M7** scale-equivariant (log-polar) representation (measured: regression
+  error drops ~5 orders, exact repair still 0.000, see below).
+- **M8** activation and Newton-loss study (measured: tanh dominates the
+  policy, no activation repairs the world model, see below).
+- **M9** e-graph memory prototype (measured: 10x compression at K=7).
+- **M10** semantic loss / t-norm decoder (measured: no gain over BCE).
 
-## M1 results (2026-12-20, exact checker, 64/2048 proposal budgets)
+## M1 results (2026-12-23, exact checker, root 64 / grid 2048 proposal budgets)
 
 `corpus_wild/m1_floor.json`; `root` = tool-assisted factor proposal
-`(q*t-p)*(m*t+n)` (uses prompt parameters), `grid` = pure expanded
-integer-coefficient proposal from `[-2,2]^9` (never reads the prompt).
+`(q*t-p)*(m*t+n)` (uses prompt parameters; proportional multiplier pairs
+are skipped for `distinct = 1`), `grid` = pure expanded integer-coefficient
+proposal from `[-2,2]^9` (never reads the prompt).
 
 | split | n | root solved | root unique | grid solved | grid unique | grid multi-witness |
 |---|---:|---:|---:|---:|---:|---:|
-| train | 100 | 1.000 | 24.00 | 0.600 | 2.90 | 0.200 |
-| val | 50 | 1.000 | 24.00 | 0.600 | 2.90 | 0.200 |
-| test_interp | 160 | 1.000 | 24.00 | 0.575 | 2.52 | 0.150 |
-| test_wild | 204 | 1.000 | 24.00 | 0.559 | 6.76 | 0.118 |
-| test_adversarial | 31 | 0.903 (fail-closed 1.0) | 21.68 | 0.645 | 25.23 | 0.387 |
+| train | 100 | 1.000 | 23.50 | 0.080 | 0.60 | 0.080 |
+| val | 50 | 1.000 | 23.50 | 0.080 | 0.60 | 0.080 |
+| test_interp | 160 | 1.000 | 23.50 | 0.075 | 0.56 | 0.075 |
+| test_wild | 204 | 1.000 | 23.50 | 0.118 | 4.28 | 0.118 |
+| test_adversarial | 31 | 0.903 (fail-closed 1.0) | 21.23 | 0.387 | 17.81 | 0.387 |
 
 Read honestly:
 
 - The root proposal solves 100% at the first proposal by construction; it
   is a coverage/diversity probe, not a creation score. It finds many
   non-canonical witnesses (canonical-first rate 0.0), which is what the
-  diversity metric is for.
-- The pure grid proposal is the real neural-substrate floor: ~56-60%
-  solved with a handful of unique witnesses. It *cannot* solve large
-  denominators: an integer coefficient set bounded by 2 can only have
-  roots `p/q` with `q | leading coefficient`, so huge-`q` prompts are
-  unrepresentable. That is an expressivity limit, not a training failure.
+  diversity metric is for. Root unique counts distinct projective witness
+  pairs (23.50 mean in the 64-call budget).
+- The pure grid proposal is the real neural-substrate floor: **0.080 train /
+  0.080 val / 0.075 interp / 0.118 wild** at the 2048-call cap, and **0.000 /
+  0.000 / 0.000 / 0.088 at 64 calls**. On wild, all 18 prompts solved within
+  64 calls and 18 of the 24 solved within 2048 calls are `t0 = 0` prompts
+  (any component with `c = 0` vanishes at 0); the other 6 are
+  small-denominator interp prompts. No extrapolation or huge-rational
+  prompt is solved. An integer coefficient set bounded by 2 can only have
+  roots `p/q` with `q | leading coefficient`, so large-`q` prompts are
+  unrepresentable: an expressivity limit, not a training failure.
 - Adversarial unsupported prompts (`sqrt(2)`, `pi`, `1/0`) fail closed in
-  both modes (no fabricated witness), as required.
+  both modes (no fabricated witness), as required. Its grid quantity is
+  12/31 = 0.387, all `t0 = 0` prompts.
+- The pre-fix table (train 0.600, wild 0.559) counted the zero polynomial
+  `p0 = p1 = 0` as an accepted witness on `distinct = 0` prompts. The
+  corrected contract rejects zero components, so those figures are
+  superseded.
 
 Next (M2): a learned proposal/value head over the same candidate grammar,
 compared with the grid floor at equal checker budget; the value head must
 rank promising candidates because the grid is too sparse to enumerate.
 
-## M2 value head (2026-12-20, mixed)
+## M2 value head (2026-12-23, mixed / negative OOD)
 
 `scripts/gen_value_corpus.py` labels pure grid candidates with the exact
 checker (FEAT 10 = 4 prompt + 6 coefficients, OUT 1) and
@@ -156,27 +192,44 @@ checker (FEAT 10 = 4 prompt + 6 coefficients, OUT 1) and
 head, exact-checks the top 64, and compares with complexity order at the
 same budget (4,929-param `10->64->64->1` BCE model).
 
+Protocol fix: under the corrected contract the first 256 grid candidates
+contain **zero** positive training candidates (the old positives were
+zero-vector witnesses), so the v0 corpus was regenerated with the same
+2048-candidate pool the evaluator ranks: 240 train / 120 val / 5,004 wild
+positives (pos rate 0.117% / 0.117% / 1.198%; only 8 train and 24 wild
+prompts contribute any positive). Rows: 204,800 train; the balanced variant
+duplicates train positives x8 (1,920 positives, 0.93%). Both trained 30
+epochs, batch 256, seed 1; `corpus_wild/value_v0.json`, `value_bal.json`.
+
 | run | split | value solved / unique | baseline solved / unique |
 |---|---|---:|---:|
-| v0 (256 cands, 0.85% pos) | test_wild | 0.103 / 1.40 | 0.559 / 1.74 |
-| balanced (1024 cands, pos x8) | train | 0.500 / 1.92 | 0.540 / 0.98 |
-| balanced | test_interp | 0.487 / 1.79 | 0.537 / 0.95 |
-| balanced | test_wild | 0.338 / 0.91 | 0.559 / 1.74 |
+| v0 (2048 cands, 0.12% pos) | train | 0.060 / 0.10 | 0.000 / 0.00 |
+| v0 | val | 0.060 / 0.10 | 0.000 / 0.00 |
+| v0 | test_interp | 0.050 / 0.07 | 0.000 / 0.00 |
+| v0 | test_wild | 0.103 / 0.98 | 0.088 / 0.27 |
+| balanced (2048 cands, pos x8) | train | 0.080 / 0.60 | 0.000 / 0.00 |
+| balanced | val | 0.080 / 0.60 | 0.000 / 0.00 |
+| balanced | test_interp | 0.075 / 0.56 | 0.000 / 0.00 |
+| balanced | test_wild | 0.029 / 0.22 | 0.088 / 0.27 |
 
-The naive value head is much worse than enumeration. With positive
-oversampling it trades a little solved rate for roughly twice the distinct
-witnesses in-distribution, but it still loses on the wild split: it has not
-learned the large-denominator arithmetic and over-ranks its training
-distribution. This is a negative OOD result for M2 v0, not a win; the next
-attempt needs scale-aware features (or a checker world model) rather than a
-wider MLP.
+Read honestly: the baseline (complexity order, 64 calls) solves 0.000 on
+train/val/interp because the first 64 grid candidates contain no valid
+witness. The v0 head finds the rare positives on wild (0.103 vs 0.088
+solved; unique 0.98 vs 0.27) but only because 24 wild prompts have
+positives; the balanced head memorizes the 8 train prompts and collapses
+OOD (0.029 wild, -0.059 vs baseline). The pre-fix v0 row (wild 0.103 vs
+baseline 0.559) was inflated by zero-vector positives. This is a negative
+OOD result for M2: with the corrected contract the pure grid is too sparse
+to train a value head, and a useful value model needs scale-aware
+features or a checker world model rather than a wider MLP.
 
 ## M3 checker world model + repair (2026-12-20)
 
 `scripts/gen_world_corpus.py` builds a world-model corpus: 4 prompt
 features + 6 coefficients + scale-aware interactions `[a0*t0^2, b0*t0,
 a1*t0^2, b1*t0]`, target = exact residuals `(r0, r1)` (FEAT 14, OUT 2).
-`scripts/eval_world_repair.py` proposes `(a0,b0,a1,b1)`, predicts residuals,
+`scripts/eval_world_repair.py` proposes `(a0,b0,a1,b1)` from nonzero
+integer pairs (zero components violate the contract), predicts residuals,
 repairs `c = -r_hat`, and lets the exact checker decide. References: exact
 symbolic repair and no repair.
 
@@ -184,8 +237,8 @@ symbolic repair and no repair.
 |---|---|---:|---:|---:|
 | MLP world (`14->64->64->2`, 5,250 params) | test_wild | **0.000** | 0.00 | — |
 | MLP world + linear skip (`--skip`, 5,280 params) | test_wild | **0.000** | 0.00 | — |
-| exact symbolic repair | test_wild | 1.000 | 27.02 | 1.32 |
-| OLS world model (closed form) | test_wild | **1.000** | 15.97 | 1.50 |
+| exact symbolic repair | test_wild | 1.000 | 12.16 | 1.00 |
+| OLS world model (closed form) | test_wild | **0.971** | 11.63 | 1.00 |
 
 The MLP world model reaches val residual MSE 1.53 (raw units) and repairs
 **nothing**: residual cancellation needs near-exact prediction, and the
@@ -195,12 +248,15 @@ backward-compatible with v1) cuts val MSE to 0.233 but test MSE explodes
 (1.27e14) on huge-`t0` extrapolation and repair is still 0.000. The
 diagnostic least-squares fit on the same features recovers the relation
 exactly (weights 1 on `c0, a0*t0^2, b0*t0` and `c1, a1*t0^2, b1*t0`,
-everything else ~1e-15) and solves 204/204 wild tasks. So the interaction
-features are sufficient; the failure is the MLP's ability to represent an
-exact linear map at scale (spectral bias / tanh saturation), and a skip
-connection improves the fit but not enough for exactness. Exact symbolic
-repair is the declared tool-assisted ceiling (100%) and is not a creation
-score.
+everything else ~1e-15). With the corrected proposal set and a 64-call
+budget the OLS repair solves 198/204 wild tasks (0.971): on 6 huge-`t0`
+prompts its float prediction, snapped with `limit_denominator(10^6)`,
+misses the exact rational constant and every check fails. The declared
+exact symbolic repair solves 204/204 (tool-assisted ceiling, not a
+creation score). So the interaction features are sufficient and the
+failure is the MLP's ability to represent an exact linear map at scale
+(spectral bias / tanh saturation); even a linear fit needs exact
+arithmetic to convert its prediction into an exact witness.
 
 ## M4 second grammar: `poly_vector_zero` (2026-12-20)
 
@@ -326,7 +382,7 @@ syntax.
 ```
 generation_2/2MC/2MC3/
   README.md                  # this contract
-  scripts/                   # task spec, generator, eval (to be added)
+  scripts/                   # task spec, evaluators, policy/world/value/library scripts
   corpus_*/                  # gitignored generated corpora
   training_*/                # gitignored checkpoints/logs
   models/                    # gitignored exports
@@ -353,39 +409,55 @@ leaves  t | p | q | 0 | 1 | 2        ops  add | sub | mul | pow2
 witness = <P0, P1>   (valid iff the slot counter returns to zero)
 ```
 
-The policy is a masked-softmax `64->64->11` MLP over the derivation state
-(prompt features, component, slots, completed-subtree coefficients, op
-counts, last four tokens). The exact checker decides acceptance; the
-curriculum rejects trivial zero-polynomial witnesses (the contract itself
-still accepts them).
+The policy is a masked-softmax `64->64->11` MLP (`13` outputs with the two
+library tokens) over the derivation state (prompt features, component,
+slots, completed-subtree coefficients, op counts, last four tokens). The
+exact checker decides acceptance: both components must be nonzero and, for
+`distinct = 1`, they must not be scalar multiples of each other. The
+curriculum's separate zero-component rejection is now redundant belt-and-
+braces.
+
+`corpus_wild/program_policy*.json`, re-run 2026-12-23 under the corrected
+contract (seed 1, masked `64->64` MLP, batch 8 prompts x group 8):
 
 | method | val acc | test_interp | test_wild |
 |---|---:|---:|---:|
-| uniform-random policy | 0.000 | 0.000 | 0.020 |
-| behavior cloning on verified seeds | 0.580 | — | — |
-| + expert iteration (STaR) | 0.560 | 0.537 | 0.490 |
-| + KL-anchored exact-reward GRPO | 0.620 | 0.588 | 0.446 |
-| + library abstractions `A0/A1` in the grammar | **1.000** | **1.000** | **0.863** |
+| uniform-random policy (base grammar) | 0.020 | 0.000 | 0.010 |
+| behavior cloning on verified seeds (40 iters) | 0.520 | 0.519 | 0.520 |
+| + expert iteration (STaR, 40 iters) | 0.840 | 0.831 | 0.701 |
+| + KL-anchored exact-reward GRPO (300 iters, on top of expert) | 0.840 | 0.875 | 0.672 |
+| + library abstractions `A0/A1` in the grammar (40+40) | **1.000** | **1.000** | **0.863** |
 
 All numbers are 16-sample acceptance (i.e. best-of-16 over the policy, the
 same as `lancius_generate_best_of` with the exact checker as the score
 callback); expert iteration is rejection-sampling self-training
-(`lancius_rejection_sample` pattern). The library row is the headline: M5's
-learned abstractions `A0(a,b)=a*t+b` and `A1=A0*(1+t)` as grammar tokens
-raise wild acceptance from 0.446-0.490 to **0.863** at the same token
-budget, with more distinct witnesses (1.17-1.52 vs ~0.6). This is the first
-measured loop where a learned abstraction improves creation itself.
+(`lancius_rejection_sample` pattern). Distinct accepted witnesses per
+prompt (projective classes) are 1.00/0.94/0.75 for the expert-iteration
+row, 0.98/0.96/0.71 for GRPO and 1.00/1.00/0.91 for the library row; the
+uniform policy reaches 0.000/0.000/0.054 under the library grammar. The
+library row is the headline: M5's learned abstractions `A0(a,b)=a*t+b` and
+`A1=A0*(1+t)` as grammar tokens raise wild acceptance from 0.701 (0.672
+with GRPO) to **0.863** at the same token budget, with more distinct
+witnesses (0.91 vs 0.71-0.75). This is the first measured loop where a
+learned abstraction improves creation itself. Unique counts are lower than
+the pre-fix numbers because proportional "distinct" outputs are now
+rejected.
 
 Seeds are checker-verified constructions (`p0 = q*t-p`,
-`p1 = p0*(1+t)`, or `p0+t` when `t0=0`). Expert iteration samples programs,
-keeps only exact accepts, and retrains by cross-entropy. It plateaus at
-~0.6 acceptance with ~1 distinct witness per solved prompt.
+`p1 = p0*(1+t)`; in the base grammar at `t0 = 0` the distinct seed is
+`p0 + t^2`, because `p0 + t` would be a scalar multiple of `p0 = q*t` and
+is rejected). Expert iteration samples programs, keeps only exact accepts
+and retrains by cross-entropy: behavior cloning 0.52 -> expert iteration
+0.84 val / 0.70 wild.
 
-Negative result: GRPO with a dense verifier-shaped reward drove val
-acceptance from 0.54 to **0.00**. With exact 0/1 reward, a KL anchor to the
-BC policy and clipped advantages it no longer collapses, but it only ties
-the expert-iteration policy (0.62/0.588/0.446), so expert iteration plus the
-library is the recorded method. Two real bugs were found while
+Negative result: an earlier dense verifier-shaped reward run collapsed val
+acceptance. The policy-gradient routine had an inverted sign (it descended
+on the reward objective); the sign is fixed and verified against finite
+differences of the advantage, entropy and KL terms by
+`tools/audit/test_2mc_contract.py` (`make check-2mc`). With exact 0/1
+reward and a KL anchor, the 300-iteration GRPO loop trades wild accuracy
+(0.701 -> 0.672) for interpolation (0.831 -> 0.875), so expert iteration
+plus the library stays the recorded method. Two further bugs found while
 building this: the degree-2 polynomial product was mis-indexed (it
 truncated the wrong terms), and appending tokens after a complete prefix
 expression composes inside its last operand rather than forming a new
@@ -393,35 +465,40 @@ subtree. Both are fixed in the script.
 
 Honest limit: the policy learns to imitate and vary symbolic constructions;
 it does not learn the arithmetic itself, and the seed program is
-tool-assisted. The 0.49 wild acceptance is real exact-checker acceptance,
-not a decoder-injected root.
+tool-assisted. The 0.701 base and 0.863 library wild acceptances are real
+exact-checker acceptance, not a decoder-injected root.
 
 ### Stopping analysis: SPRT and conformal (2026-12-21)
 
 Post-hoc on fresh 16-sample runs of the library policy (`sp = 0.5`, `p1 =
-0.8`, `alpha = 0.05`, `beta = 0.1`; conformal cap `K` = first-accept quantile
-at `1-alpha` on val):
+0.8`, `alpha = 0.05`, `beta = 0.1`; conformal cap `K` calibrated on **val**
+only at `1-alpha` over all val prompts and then applied unchanged to every
+split; the JSON records `conformal_calibrated_on = "val"`, so the val row is
+in-sample):
 
 | split | fixed solved | SPRT mean n | SPRT solved | SPRT false-neg | conformal K | conformal mean n | missed |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| val | 1.000 | 8.76 | 1.000 | 0 | 2 | 1.10 | 1 |
-| test_interp | 1.000 | 9.14 | 0.956 | 7 | 2 | 1.06 | 3 |
-| test_wild | 0.853 | 8.26 | 0.588 | 54 | 7 | 2.53 | 8 |
+| val | 1.000 | 7.00 | 1.000 | 0 | 1 | 1.00 | 0 |
+| test_interp | 1.000 | 7.05 | 1.000 | 0 | 1 | 1.00 | 1 |
+| test_wild | 0.853 | 6.84 | 0.730 | 25 | 1 | 1.00 | 16 |
 
-Both schemes roughly halve or better the checker calls, but both pay in false
-negatives, and the cost explodes off-distribution: SPRT drops wild solved
-rate to 0.588 (54 prompts lost) and the conformal cap calibrated on val
-(K=2) misses 8 wild prompts. This is the honest stopping trade-off: with a
-stochastic policy that solves some prompts rarely, no sequential test can
-save compute without a controlled miss rate, and val-calibrated conformal
-coverage does not transfer to the wild split. A conservative `p1` or a
-per-family cap would trade samples back for misses.
+`K = 1` because at least 95% of val prompts accept on the first sample.
+Both schemes cut checker calls (conformal to 1.00, SPRT mean 6.8-7.0), but
+both pay in false negatives, and the cost grows off-distribution: SPRT
+drops the wild solved rate to 0.730 (25 prompts lost) and the val-calibrated
+conformal cap misses 16 wild prompts (and 1 interp prompt). A larger K
+removes misses at the cost of samples. This is the honest stopping
+trade-off: with a stochastic policy that solves some prompts rarely, no
+sequential test can save compute without a controlled miss rate, and a
+val-calibrated conformal cap on first-accept time does not transfer its
+coverage to the wild split. A conservative `p1` or a per-family cap would
+trade samples back for misses.
 
 Fisher note: the trainer's optimizer already applies the diagonal empirical
 Fisher preconditioner through Adam/AdamW's second moment; a full-matrix
 Fisher/K-FAC step is the remaining piece and is not implemented.
 
-## M7 scale-equivariant representation (2026-12-21)
+## M7 scale-equivariant representation (2026-12-21; re-run 2026-12-23)
 
 The root condition is invariant under the joint action
 
@@ -436,10 +513,10 @@ then repairs `c' = c - r_hat` and lets the exact checker decide:
 
 | representation | train residual MSE | wild repair acceptance | unique |
 |---|---:|---:|---:|
-| raw-scale MLP (M3 baseline) | 1.25680 | **0.000** | 0.00 |
-| log-polar MLP | **0.00011** | **0.000** | 0.00 |
+| raw-scale MLP (M3 baseline) | 11.00578 | **0.000** | 0.00 |
+| log-polar MLP | **0.00009** | **0.000** | 0.00 |
 
-The equivariant coordinate improves the regression error by four orders of
+The equivariant coordinate improves the regression error by five orders of
 magnitude, confirming that signed-log canonicalization is the right
 representation for scale extrapolation. It still repairs nothing: exact
 acceptance requires exact residual cancellation, and any finite-precision
@@ -450,20 +527,27 @@ is therefore a useful proposal/ranking prior, not an acceptor.
 
 ### Expanded-budget rerun (2026-12-21)
 
-Same policy, `--pretrain-iters 200 --expert-iters 20`:
+Same policy, `--pretrain-iters 200 --expert-iters 20`
+(`corpus_wild/program_policy_base_big.json`, `..._library_big.json`):
 
 | grammar | val acc | test_interp | test_wild | wild unique |
 |---|---:|---:|---:|---:|
-| base tokens | 0.720 | 0.688 | 0.642 | ~1.0 |
-| library `A0/A1` | **1.000** | **1.000** | **0.858** | 0.98 |
+| base tokens | 0.520 | 0.506 | 0.490 | 0.49 |
+| library `A0/A1` | **1.000** | **1.000** | **0.877** | 0.94 |
 
-More budget raises the base grammar substantially (wild 0.49 -> 0.64) but
-barely moves the library grammar (0.863 -> 0.858, within noise) while
-reducing witness diversity (unique 1.17-1.52 -> ~1.0). The library advantage
-survives a 2.5x budget increase on both sides; extra training mostly
-sharpens the policy rather than finding new witnesses.
+Compared with the standard budget (pretrain 40 + expert 40: base
+0.840/0.831/0.701, library 1.000/1.000/0.863), the longer pretrain with
+fewer expert iterations hurts the base grammar (0.520/0.506/0.490): longer
+cross-entropy pretraining on the small seed set overfits and 20 expert
+iterations do not recover it. The library grammar is insensitive (val and
+interp stay 1.000; wild moves 0.863 -> 0.877, within noise; wild unique
+0.94), so the library advantage survives the changed budget. Stopping on
+the base-big run gives fixed solved 0.500/0.506/0.539 and SPRT 0.500/0.500/
+0.466; the library-big run gives fixed 1.000/1.000/0.882 and SPRT
+1.000/1.000/0.848 (conformal K=16 for base-big, 0 missed; K=1 for
+library-big, which misses 10 wild prompts under its cap).
 
-## M8 activation and Newton-loss study (2026-12-22)
+## M8 activation and Newton-loss study (2026-12-22; policy rows re-run 2026-12-23)
 
 `train_create --act tanh|relu|gelu` and the program-policy `--act` make the
 hidden activation a controlled variable. Results (same shape, seed, lr,
@@ -474,8 +558,8 @@ Program policy on the library grammar (16-sample exact acceptance):
 | activation | val | test_interp | test_wild |
 |---|---:|---:|---:|
 | tanh | 1.000 | 1.000 | **0.863** |
-| gelu | 1.000 | 1.000 | 0.755 |
-| relu | 1.000 | 1.000 | 0.716 |
+| gelu | 1.000 | 1.000 | 0.814 |
+| relu | 1.000 | 1.000 | 0.647 |
 
 World model (residual -> repair):
 

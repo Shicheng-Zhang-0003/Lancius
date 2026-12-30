@@ -183,12 +183,12 @@ int lancius_create_run(int family, const double *in65, double *out65) {
             lancius_clear_error();
         } else {
             lancius_node *out = m->out_node;
-            if (!out || !out->runtime_data) {
+            if (!out || !out->rt->buffer) {
                 m->out_node = find_output_node(m->graph);
                 out = m->out_node;
             }
-            if (out && out->runtime_data) {
-                memcpy(out65, out->runtime_data, FEAT_DIM * sizeof(double));
+            if (out && out->rt->buffer) {
+                memcpy(out65, out->rt->buffer, FEAT_DIM * sizeof(double));
                 rc = 0;
             }
         }
